@@ -247,3 +247,37 @@ func TestRenameLiveSession(t *testing.T) {
 		t.Fatalf("подпись живой: %+v", label)
 	}
 }
+
+// Подпись Atrice переживает resume: разговор продолжен в новой сессии tmux,
+// а подпись записана ещё с прежней, и строка показывает то же имя уже живой.
+// Рядом три статуса — «живая» (Online), «завершена» (Offline) и «статус
+// неизвестен» (Unknown) — различимы текстом. Enter на живой подключается к
+// её сессии tmux, а не к одноимённому завершённому разговору.
+func TestRenamedNameSurvivesResumeAndStatusesDiffer(t *testing.T) {
+	const resumed = "claude-0123456789abcdef"
+	root, _ := runningGuest(t, liveFixture(liveLive, `{"name":"`+resumed+`","created":1764000200,`+
+		`"attached":false,"command":"claude"}`))
+	fakeDirect(t, root, directReady)
+	fakeHistory(t, root, historyFixture(
+		conversationJSON(firstAudit, conversationLive, resumed, "Аудит Git-шлюза", 1764000300),
+		conversationJSON(secondAudit, conversationFinished, "", "Аудит Git-шлюза", 1764000010),
+		conversationJSON(liveTalk, conversationUnknown, "", "", 1764000005),
+	))
+	writeSessionLabel(vmDir(t), firstAudit, &sessionLabel{Name: "Ревью шлюза", Origin: labelRenamed,
+		Session: "20261123T0915-9f3c"})
+	_, screen := namedChoice(t, root, []string{"\x1b[B", "\x1b[B", "\x1b"})
+	for _, selected := range []string{
+		"выбрано: «Ревью шлюза» (подпись Atrice) · живая\r\n  разговор " + firstAudit,
+		"выбрано: «Аудит Git-шлюза» (имя Claude) · завершена\r\n  разговор " + secondAudit,
+		"выбрано: без имени · статус неизвестен\r\n  разговор " + liveTalk,
+	} {
+		if !strings.Contains(screen, selected) {
+			t.Fatalf("нет строки %q:\n%s", selected, screen)
+		}
+	}
+	choice, _ := namedChoice(t, root, []string{"\r"})
+	expected := sessionChoice{target: "vm-session-direct", session: resumed}
+	if choice != expected {
+		t.Fatalf("выбрано %+v, ожидалось %+v", choice, expected)
+	}
+}

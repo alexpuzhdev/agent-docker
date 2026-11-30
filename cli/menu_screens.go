@@ -45,7 +45,7 @@ func vmActions(vm VM) []choiceItem {
 		items = append(items, choiceItem{"Запустить", "поднять ВМ и шлюз", "vm-up"})
 	}
 	items = append(items,
-		choiceItem{"Прокси", "сменить upstream-прокси; шлюз перезапустится, ВМ — нет", "vm-proxy"},
+		choiceItem{"Прокси", "статус, проверка и смена upstream-прокси", "vm-proxy"},
 		choiceItem{"Git-шлюз", "статус, режим и настройка репозитория", "vm-git-status"},
 		choiceItem{"Имя в списке", "подпись рядом с " + vm.Name, "alias"},
 		choiceItem{"Вход Claude Code", "авторизация агента внутри ВМ", "claude-auth"},
@@ -74,7 +74,9 @@ func choiceIndex(items []choiceItem, targets ...string) int {
 // choiceScreen — список выбора: заголовок, пункты, подсвеченный пункт и
 // строка сообщения под списком.
 type choiceScreen struct {
-	title  string
+	title string
+	// header — необязательные строки состояния между заголовком и пунктами.
+	header []string
 	items  []choiceItem
 	cursor int
 	notice string
@@ -95,7 +97,8 @@ func (screen choiceScreen) choose(feed *keyFeed, console streams) (int, error) {
 	notice := screen.notice
 	for {
 		height, width := terminalSize()
-		fmt.Fprint(console.output, clearFrame+renderChoice(screen.title, screen.items, cursor, notice, width, height))
+		fmt.Fprint(console.output, clearFrame+renderChoiceWith(screen.title, screen.header, screen.items, cursor, notice,
+			width, height))
 		event := feed.next()
 		if event.err != nil {
 			return -1, event.err
@@ -118,10 +121,22 @@ func (screen choiceScreen) choose(feed *keyFeed, console streams) (int, error) {
 
 // renderChoice рисует список выбора с пояснением под подсвеченным пунктом.
 func renderChoice(title string, items []choiceItem, cursor int, notice string, width, height int) string {
+	return renderChoiceWith(title, nil, items, cursor, notice, width, height)
+}
+
+// renderChoiceWith — то же со строками состояния над пунктами.
+func renderChoiceWith(title string, header []string, items []choiceItem, cursor int, notice string,
+	width, height int) string {
 	if width < 20 {
 		width = 20
 	}
 	lines := []string{truncate(colors.accent(title), width), ""}
+	for _, row := range header {
+		lines = append(lines, truncate(row, width))
+	}
+	if len(header) > 0 {
+		lines = append(lines, "")
+	}
 	labelWidth := 0
 	for _, item := range items {
 		if visibleWidth(item.label) > labelWidth {

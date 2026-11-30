@@ -229,10 +229,12 @@ func TestSettingsNavigation(t *testing.T) {
 			}
 		})
 	}
-	// /proxy открывает пункт «Прокси» сразу: это его цель, не первая попавшаяся.
+	// /proxy открывает пункт «Прокси» сразу: его экран в кадре меню, а не
+	// первую попавшуюся цель вне кадра.
 	run := driveMenu(t, "/", "proxy\r")
-	if len(run.targets) != 1 || run.targets[0] != "vm-proxy" {
-		t.Fatalf("/proxy открыл %v", run.targets)
+	if frame := run.lastFrame(); len(run.targets) != 0 || !strings.Contains(frame, "vm-01: прокси") ||
+		!strings.Contains(frame, "upstream: proxy.invalid:3128 · без авторизации") {
+		t.Fatalf("/proxy открыл %v:\n%s", run.targets, frame)
 	}
 }
 

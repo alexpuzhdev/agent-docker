@@ -137,7 +137,7 @@ func (settings settingsScreen) open(name string, start []string) (string, error)
 }
 
 // openItem открывает пункт /settings и возвращает сообщение для строки под
-// списком. Git-шлюз, имя и подтверждение остановки живут в кадре меню,
+// списком. Git-шлюз, прокси, имя и подтверждение остановки живут в кадре меню,
 // остальное — цели manage.sh вне кадра.
 func (settings settingsScreen) openItem(vm VM, item choiceItem) (string, error) {
 	launcher := settings.launcher
@@ -149,6 +149,11 @@ func (settings settingsScreen) openItem(vm VM, item choiceItem) (string, error) 
 			return "", err
 		}
 		return launcher.launch(vm, next, "", nil)
+	case "vm-proxy":
+		// Смена прокси настроенной ВМ живёт в кадре меню: форма, проверка
+		// и подтверждение. Первая настройка ненастроенной ВМ остаётся целью
+		// vm-setup со своим запросом в терминале.
+		return proxyScreen{launcher: launcher}.open(vm)
 	case "alias":
 		alias, ok, err := aliasScreen(vm, launcher.console)
 		if err != nil || !ok {

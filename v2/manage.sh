@@ -12,6 +12,15 @@ if [[ -n ${GIT_TOKEN_FD:-} ]]; then
     IFS= read -r git_token <&"$GIT_TOKEN_FD" || test -n "$git_token" || fail 'Токен Git не передан.'
     exec {GIT_TOKEN_FD}<&-
 fi
+# Форма прокси в меню atrice передаёт адрес так же, через PROXY_URL_FD.
+# Без него адрес по-прежнему спрашивается в терминале.
+proxy_url=
+if [[ -n ${PROXY_URL_FD:-} ]]; then
+    set +x
+    [[ $PROXY_URL_FD =~ ^[3-9]$ ]] || fail 'PROXY_URL_FD задаёт дескриптор от 3 до 9.'
+    IFS= read -r proxy_url <&"$PROXY_URL_FD" || test -n "$proxy_url" || fail 'Адрес прокси не передан.'
+    exec {PROXY_URL_FD}<&-
+fi
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
 state_root=${V2_STATE_DIR:-$root/.v2-state}
@@ -94,22 +103,103 @@ ensure_base_image() {
         fail 'Для загрузки базового образа настройте HTTPS-прокси Docker daemon либо загрузите образ из доверенной среды.'
     docker pull "$base_image"
 }
+# write_proxy_candidate записывает новый адрес прокси в файл-кандидат: из
+# PROXY_URL_FD, если его передало меню, иначе из скрытого запроса в терминале.
+write_proxy_candidate() {
+    local candidate=$1 response=$proxy_url
+    if [[ -z $response ]]; then
+        if ! IFS= read -rs -p "HTTP-прокси для $VM_NAME, включая логин и пароль при необходимости: " response </dev/tty; then
+            fail 'Для настройки прокси нужен интерактивный терминал или готовый файл upstream.'
+        fi
+        printf '\n' >&2
+    fi
+    test -n "$response" || fail 'Адрес прокси обязателен.'
+    if [[ $response != *://* ]]; then response="http://$response"; fi
+    printf '%s\n' "$response" > "$candidate"
+}
 configure_proxy() (
     local candidate
     candidate=$(mktemp "$state_root/.upstream.XXXXXX")
     trap 'rm -f -- "$candidate"' EXIT
-    local response
-    if ! IFS= read -rs -p "HTTP-прокси для $VM_NAME, включая логин и пароль при необходимости: " response </dev/tty; then
-        fail 'Для настройки прокси нужен интерактивный терминал или готовый файл upstream.'
-    fi
-    printf '\n' >&2
-    test -n "$response" || fail 'Адрес прокси обязателен.'
-    if [[ $response != *://* ]]; then response="http://$response"; fi
-    printf '%s\n' "$response" > "$candidate"
+    write_proxy_candidate "$candidate"
     ensure_base_image "$candidate"
     verify_proxy "$candidate"
     mkdir -p "$VM_STATE"
     mv -f "$candidate" "$VM_STATE/upstream"
+)
+# check_proxy проверяет прокси, ничего не записывая: новый адрес из
+# PROXY_URL_FD или сохранённый upstream ВМ. Шлюз не трогается.
+check_proxy() (
+    local candidate=$VM_STATE/upstream
+    if [[ -n $proxy_url ]]; then
+        candidate=$(mktemp "$state_root/.upstream.XXXXXX")
+        trap 'rm -f -- "$candidate"' EXIT
+        write_proxy_candidate "$candidate"
+    else
+        test -f "$candidate" || fail "Прокси $VM_NAME не настроен."
+    fi
+    ensure_base_image "$candidate"
+    verify_proxy "$candidate"
+    printf 'Прокси %s отвечает.\n' "$VM_NAME"
+)
+# gateway_healthy ждёт, что пересозданный шлюз работает и не перезапускается:
+# шлюз читает upstream при старте и с негодным адресом сразу завершается.
+gateway_healthy() {
+    local id state attempt
+    for attempt in 1 2 3; do
+        sleep 1
+        id=$(compose ps -q proxy 2>/dev/null) || return 1
+        id=${id%%$'\n'*}
+        test -n "$id" || return 1
+        state=$(docker inspect --format '{{.State.Running}} {{.State.Restarting}}' "$id" 2>/dev/null) || return 1
+        [[ $state = 'true false' ]] || return 1
+    done
+}
+restart_gateway() {
+    compose up -d --no-build --pull never --force-recreate proxy && gateway_healthy
+}
+# replace_proxy меняет прокси настроенной ВМ под блокировкой. Новый адрес
+# проверяется до записи; прежний сохраняется в upstream.previous. Если шлюз
+# с новым адресом не поднялся, прежний возвращается и шлюз пересоздаётся
+# снова. Шлюз пересоздаётся, только если он работал.
+replace_proxy() (
+    # Блокировка лежит в корне состояния: каталог ВМ появляется только после
+    # успешной проверки, как и при первой настройке.
+    exec 8>"$state_root/.proxy-$VM_NAME.lock"
+    flock -n 8 || fail "Прокси $VM_NAME уже меняется другой командой. Повторите позже."
+    local candidate restored=0
+    candidate=$(mktemp "$state_root/.upstream.XXXXXX")
+    trap 'rm -f -- "$candidate"' EXIT
+    write_proxy_candidate "$candidate"
+    ensure_base_image "$candidate"
+    verify_proxy "$candidate"
+    mkdir -p "$VM_STATE"
+    if test -f "$VM_STATE/upstream"; then
+        cp -p -- "$VM_STATE/upstream" "$VM_STATE/upstream.previous"
+        restored=1
+    fi
+    mv -f -- "$candidate" "$VM_STATE/upstream"
+    if ! test -f "$VM_STATE/resources" || ! docker image inspect "$image" >/dev/null 2>&1; then
+        printf 'Прокси %s сохранён. Он вступит в силу при запуске.\n' "$VM_NAME"
+        exit 0
+    fi
+    load_config
+    if test -z "$(compose ps -q proxy)"; then
+        printf 'Прокси %s сохранён. Шлюз не запущен: настройка вступит в силу при запуске.\n' "$VM_NAME"
+        exit 0
+    fi
+    if restart_gateway; then
+        printf 'Прокси %s сменён, шлюз перезапущен.\n' "$VM_NAME"
+        exit 0
+    fi
+    if (( restored )); then
+        cp -p -- "$VM_STATE/upstream.previous" "$VM_STATE/upstream"
+        if restart_gateway; then
+            fail "Шлюз $VM_NAME не поднялся с новым прокси. Восстановлена прежняя настройка, шлюз работает."
+        fi
+        fail "Шлюз $VM_NAME не поднялся с новым прокси. Прежняя настройка восстановлена, но шлюз не запущен: make vm-logs VM=$VM_NAME LOG_SERVICE=proxy"
+    fi
+    fail "Шлюз $VM_NAME не поднялся с новым прокси: make vm-logs VM=$VM_NAME LOG_SERVICE=proxy"
 )
 git_settings() {
     provider=${GIT_PROVIDER:-github}
@@ -782,15 +872,8 @@ case "$target" in
         fi
         ;;
     vm-git-status) git_status ;;
-    vm-proxy)
-        configure_proxy
-        if test -f "$VM_STATE/resources" && docker image inspect "$image" >/dev/null 2>&1; then
-            load_config
-            if test -n "$(compose ps -q proxy)"; then
-                compose up -d --no-build --pull never --force-recreate proxy
-            fi
-        fi
-        ;;
+    vm-proxy) replace_proxy ;;
+    vm-proxy-check) check_proxy ;;
     vm-list)
         for profile in "$state_root"/vm-*; do
             test -d "$profile" && ! test -f "$profile/removed" || continue

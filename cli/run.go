@@ -34,7 +34,7 @@ type streams struct {
 // VCPU иначе незаметно изменила бы поведение цели.
 var managed = []string{"VM", "VCPU", "RAM_MB", "DISK_GB", "REPO", "GIT_PROVIDER", "GIT_URL",
 	"GIT_WRITE", "GIT_WRITE_BRANCH", "GIT_READ_BRANCHES", "PROJECT", "RESUME", "LOG_TAIL", "LOG_SERVICE",
-	"LOG_FOLLOW", "DISK_KEEP", "GATEWAY_SNI_LOG", "GIT_TOKEN_FD", "CONVERSATION", "CONVERSATION_DIR", "SESSION_ID", "SESSION_TITLE"}
+	"LOG_FOLLOW", "DISK_KEEP", "GATEWAY_SNI_LOG", "GIT_TOKEN_FD", "PROXY_URL_FD", "CONVERSATION", "CONVERSATION_DIR", "SESSION_ID", "SESSION_TITLE"}
 
 // runManage запускает цель manage.sh, наследуя терминал: консоль гостя и
 // запросы прокси и токена получают тот же tty.
@@ -136,6 +136,60 @@ func runManageSecret(root, target string, environment map[string]string, secret 
 	data := output.Bytes()
 	if err == nil {
 		return data, nil
+	}
+	if deadline.Err() != nil {
+		return data, errors.New(target + ": цель не ответила в отведённый срок")
+	}
+	if reason := lastLine(data); reason != "" {
+		return data, errors.New(reason)
+	}
+	return data, err
+}
+
+// runManageChannel выполняет цель manage.sh без терминала и передаёт ей
+// секрет дескриптором 3, номер которого называет переменная channel — так
+// форма прокси передаёт адрес через PROXY_URL_FD. В отличие от
+// runManageSecret, цель можно прервать через ctx: она идёт своей группой
+// процессов, и отмена завершает всю группу вместе с docker под ней. Вывод
+// stdout и stderr возвращается вместе; отказ — с последней строкой.
+func runManageChannel(ctx context.Context, root, target string, environment map[string]string, channel, secret string,
+	limit time.Duration) ([]byte, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	// Секрет короче буфера канала, поэтому запись не ждёт читателя.
+	_, err = writer.WriteString(secret + "\n")
+	writer.Close()
+	if err != nil {
+		return nil, err
+	}
+	deadline, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	command := exec.CommandContext(deadline, "bash", filepath.Join(root, manageScript), target)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }
+	command.WaitDelay = 2 * time.Second
+	command.Dir = root
+	values := make(map[string]string, len(environment)+1)
+	for key, value := range environment {
+		values[key] = value
+	}
+	values[channel] = "3"
+	command.Env = append(os.Environ(), flatten(values)...)
+	command.Stdin = nil
+	command.ExtraFiles = []*os.File{reader}
+	var output bytes.Buffer
+	command.Stdout = &output
+	command.Stderr = &output
+	err = command.Run()
+	data := output.Bytes()
+	if err == nil {
+		return data, nil
+	}
+	if ctx.Err() != nil {
+		return data, errCanceled
 	}
 	if deadline.Err() != nil {
 		return data, errors.New(target + ": цель не ответила в отведённый срок")

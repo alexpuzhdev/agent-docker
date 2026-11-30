@@ -409,10 +409,13 @@ class AtriceScreenTest(unittest.TestCase):
         # После настройки /settings показывает пункты настроенной ВМ.
         self.read_until(descriptor, "> Запустить".encode())
         self.back_to_list(descriptor)
+        # Настроенной ВМ /proxy открывает экран «Прокси» в кадре меню; Esc
+        # возвращает в /settings на его пункт.
         self.command(descriptor, b"proxy vm-09\r")
-        result = self.read_until(descriptor, "Нажмите Enter".encode())
-        self.assertIn(b"FIXTURE_PROXY vm-proxy", result)
-        os.write(descriptor, b"\r")
+        result = self.read_until(descriptor, "> Сменить прокси".encode())
+        self.assertIn("vm-09: прокси".encode(), result)
+        self.assertNotIn(LEAVE_SCREEN, result)
+        os.write(descriptor, b"\x1b")
         self.read_until(descriptor, "> Прокси".encode())
         self.back_to_list(descriptor)
         # Esc закрывает строку без действия, /quit выходит.
@@ -449,11 +452,12 @@ class AtriceScreenTest(unittest.TestCase):
         # Прокси и вход Claude Code — пункты /settings (прежде e и i).
         self.open_settings(descriptor, "Запустить")
         current = "Запустить"
+        # «Прокси» открывает свой экран в кадре меню, вход — цель вне кадра.
         self.choose_setting(descriptor, CONFIGURED_ITEMS, current, "Прокси")
         os.write(descriptor, b"\r")
-        proxy = self.read_until(descriptor, "Нажмите Enter".encode())
-        self.assertIn(b"FIXTURE_PROXY vm-proxy", proxy)
-        os.write(descriptor, b"\r")
+        proxy = self.read_until(descriptor, "> Сменить прокси".encode())
+        self.assertNotIn(LEAVE_SCREEN, proxy)
+        os.write(descriptor, b"\x1b")
         self.read_until(descriptor, "> Прокси".encode())
         self.choose_setting(descriptor, CONFIGURED_ITEMS, "Прокси", "Вход Claude Code")
         os.write(descriptor, b"\r")
@@ -518,17 +522,24 @@ class AtriceScreenTest(unittest.TestCase):
         self.assertNotIn("Enter выполнить".encode(), drawn)
         self.assertEqual(self.manage_actions(), before)
 
-        # Повторный Enter открывает первый пункт с настройкой прокси.
+        # Путь 2: Enter команды и повторные Enter. Первый пункт запущенной
+        # ВМ — «Прокси»: повторный Enter открывает его экран, затем форму, а
+        # в пустой форме только показывает ошибку у поля. Ни одной цели.
         for command in (b"vm\r", b"settings\r"):
             self.command(descriptor, command)
             self.read_until(descriptor, "> Прокси".encode())
             os.write(descriptor, b"\r")
-            result = self.read_until(descriptor, "Нажмите Enter".encode())
-            self.assertIn(b"FIXTURE_PROXY vm-proxy", result)
+            self.read_until(descriptor, "> Сменить прокси".encode())
             os.write(descriptor, b"\r")
+            self.read_until(descriptor, ": новый прокси".encode())
+            for _ in range(2):
+                os.write(descriptor, b"\r")
+                self.read_until(descriptor, "укажите адрес".encode())
+            os.write(descriptor, b"\x1b")
+            self.read_until(descriptor, "> Сменить прокси".encode())
+            os.write(descriptor, b"\x1b")
             self.read_until(descriptor, "> Прокси".encode())
             self.back_to_list(descriptor)
-        before += ["vm-proxy", "vm-proxy"]
         self.assertNotIn("vm-stop", self.manage_actions())
         self.assertEqual(self.manage_actions(), before)
 
@@ -572,6 +583,71 @@ class AtriceScreenTest(unittest.TestCase):
         os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
         self.assertEqual(self.manage_actions().count("vm-stop"), 1)
+
+    def type_proxy(self, descriptor: int, address: str) -> None:
+        """Набирает адрес в форме прокси и доходит до подтверждения."""
+        os.write(descriptor, address.encode())
+        # Значение видно при наборе: так решил пользователь.
+        self.read_until(descriptor, address.split("@")[0].encode())
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "> [ Проверить и сохранить ]".encode())
+        os.write(descriptor, b"\r")
+
+    def test_proxy_form_checks_confirms_and_hides_secret(self) -> None:
+        # Экран «Прокси»: новый адрес проверяется до записи, замена всегда
+        # идёт через подтверждение с фокусом на «Отмене», а секрет виден
+        # только в кадре формы — не в подтверждении, статусе и окружении.
+        self.configure_vm()
+        state = self.root / ".v2-state/vm-09"
+        (state / "upstream").write_text("http://proxy.invalid:3128\n")
+        self.addCleanup((state / "proxy-check.json").unlink, missing_ok=True)
+        address = "pty-user:pty-secret@proxy.pty.test:3128"
+        descriptor = self.open_menu()
+        self.read_until(descriptor, b"> vm-09")
+        self.open_settings(descriptor, "Запустить")
+        self.choose_setting(descriptor, CONFIGURED_ITEMS, "Запустить", "Прокси")
+        os.write(descriptor, b"\r")
+        status = self.read_until(descriptor, "> Сменить прокси".encode())
+        self.assertIn("upstream: proxy.invalid:3128 · без авторизации".encode(), status)
+        self.assertNotIn(LEAVE_SCREEN, status)
+
+        # Enter в подтверждении — «Отмена»: проверка была, записи нет.
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, ": новый прокси".encode())
+        self.type_proxy(descriptor, address)
+        after = self.read_until(descriptor, "> [ Отмена ]".encode())
+        self.assertIn(": заменить прокси?".encode(), after)
+        self.assertIn("proxy.pty.test:3128 · с авторизацией".encode(), after)
+        os.write(descriptor, b"\r")
+        after += self.read_until(descriptor, "замена отменена".encode())
+        self.assertEqual((state / "upstream").read_text(), "http://proxy.invalid:3128\n")
+        self.assertEqual(self.manage_actions(), ["vm-proxy-check"])
+
+        # Явный выбор: стрелкой на «Заменить» и Enter.
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, ": новый прокси".encode())
+        self.type_proxy(descriptor, address)
+        after += self.read_until(descriptor, "> [ Отмена ]".encode())
+        os.write(descriptor, b"\x1b[C")
+        after += self.read_until(descriptor, "> [ Заменить ]".encode())
+        os.write(descriptor, b"\r")
+        # Итог — строка под пунктами экрана «Прокси»: шапка со статусом в том
+        # же кадре выше.
+        after += self.read_until(descriptor, "FIXTURE_PROXY vm-proxy".encode())
+        self.assertIn("upstream: proxy.pty.test:3128 · с авторизацией".encode(), self.last_frame(after))
+        self.assertEqual((state / "upstream").read_text(), "http://" + address + "\n")
+        self.assertEqual(self.manage_actions(), ["vm-proxy-check", "vm-proxy-check", "vm-proxy"])
+        os.write(descriptor, b"\x1b")
+        after += self.read_until(descriptor, "> Прокси".encode())
+        after += self.back_to_list(descriptor)
+        os.write(descriptor, b"\x04")
+        self.read_until(descriptor, LEAVE_SCREEN)
+        # Вне кадров формы секрета нет нигде: ни в подтверждении, ни в
+        # статусе, ни в /settings и списке.
+        for frame in after.split(CLEAR_FRAME):
+            if ": новый прокси".encode() not in frame:
+                self.assertNotIn(b"pty-secret", frame)
+                self.assertNotIn(b"pty-user", frame)
 
     @unittest.skipUnless(shutil.which("node"), "нужен node для проверки адреса прокси")
     def test_proxy_setup_accepts_copy_pasted_credentials(self) -> None:
