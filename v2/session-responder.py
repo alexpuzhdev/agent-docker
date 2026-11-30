@@ -33,7 +33,8 @@ create и resume не пользуются new-session -A. Создание — 
 attach-session без создания, и только к сессии, которой владеет разговор по
 реестру Claude Code. Ответ ok уходит, лишь когда list-clients показал наш
 клиент в этой сессии; иначе — отказ, без ложного ok. open сохраняет прежнее
-поведение (-A) ради совместимости. create отвечает полем applied — какие из
+поведение (-A) ради совместимости, кроме зарезервированных имён resume-<uuid>:
+к ним open только подключается по точному идентификатору сессии. create отвечает полем applied — какие из
 имени и ID установленный Claude принял; ping сообщает features.
 
 Ответ — одна строка JSON: {"api":1,"ok":true,"session":...,"created":bool}
@@ -305,15 +306,26 @@ def registry_place(conversation):
     '' вне tmux или None, если разговор не идёт. Без реестра (прежняя версия
     Claude Code, ссылка вместо каталога) живость не подтверждается ничем.
     """
+    available, place, _ = registry_owner(conversation)
+    return available, place
+
+
+def registry_owner(conversation):
+    """То же, что registry_place, и pid живого процесса Claude из записи.
+
+    Тройка (доступен ли реестр, место, pid): pid — None, если разговор не
+    идёт. Формат записей прежний; имя сессии в записи — только её слова, а
+    принадлежность процесса сессии проверяет owner_problem.
+    """
     directory = storage('sessions')
     if directory is None:
-        return False, None
+        return False, None, None
     try:
         names = [entry.name for entry in os.scandir(directory)
                  if entry.name.endswith('.json') and entry.is_file(follow_symlinks=False)]
     except OSError:
         os.close(directory)
-        return False, None
+        return False, None, None
     try:
         for entry in names:
             content = read_regular(directory, entry, RECORD_LIMIT)
@@ -328,10 +340,78 @@ def registry_place(conversation):
                 continue
             if process_alive(pid, record.get('procStart')):
                 place = record.get('tmux')
-                return True, place.split(':', 1)[0] if isinstance(place, str) else ''
+                return True, place.split(':', 1)[0] if isinstance(place, str) else '', pid
     finally:
         os.close(directory)
-    return True, None
+    return True, None, None
+
+
+def parent_pid(pid):
+    """pid родителя процесса pid или None, если процесса нет."""
+    try:
+        descriptor = os.open(os.path.join(PROC_DIR, str(pid), 'stat'),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fields = os.read(descriptor, 4096).rsplit(b')', 1)[1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    finally:
+        os.close(descriptor)
+
+
+# Сколько предков процесса проверять, поднимаясь к панели сессии.
+ANCESTRY_LIMIT = 32
+
+
+def pane_pids(target):
+    """pid процессов панелей сессии с точным идентификатором target.
+
+    None — опросить tmux не удалось или сессии уже нет.
+    """
+    try:
+        result = subprocess.run([TMUX, '-N', '-S', SOCKET_PATH, 'list-panes', '-s', '-t', target,
+                                 '-F', '#{pane_pid}'], capture_output=True, text=True, timeout=2,
+                                env=tmux_environment(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    pids = set()
+    for line in result.stdout.split():
+        if not line.isdigit():
+            return None
+        pids.add(int(line))
+    return pids or None
+
+
+def owner_problem(conversation, name, target):
+    """Причина не считать разговор владельцем сессии target или None.
+
+    Владелец доказывается не именем: живой процесс Claude из реестра должен
+    быть процессом панели именно этой сессии (точный идентификатор tmux) или
+    его потомком. Имя из записи реестра проверяется тоже, но само по себе
+    ничего не доказывает: сессию под тем же именем могли заменить, а запись
+    устареть. Непроверяемый владелец — отказ.
+    """
+    available, place, pid = registry_owner(conversation)
+    if not available:
+        return 'нельзя подтвердить владельца сессии ' + name + ': реестр Claude Code недоступен'
+    if pid is None or place != name:
+        return 'владелец сессии ' + name + ' не подтверждён реестром Claude Code'
+    panes = pane_pids(target)
+    if panes is None:
+        return 'нельзя проверить владельца сессии ' + name + ': tmux не перечислил её панели'
+    current = pid
+    for _ in range(ANCESTRY_LIMIT):
+        if current in panes:
+            return None
+        current = parent_pid(current)
+        if current is None or current <= 1:
+            break
+    return 'владелец сессии ' + name + ' не подтверждён: разговор идёт не в ней'
 
 
 def tmux_names():
@@ -508,8 +588,8 @@ def start_client(name, rows, cols):
 
     new-session -A подключается к сессии с этим именем, если она есть, и
     создаёт её, если нет. Так open работал всегда, и ради совместимости это
-    поведение сохранено. create и resume так не делают: см. create_detached
-    и attach_client.
+    поведение сохранено для обычных имён. Зарезервированные имена resume-,
+    create и resume так не делают: см. create_detached и attach_client.
     """
     child, descriptor = pty.fork()
     if child == 0:                                    # pragma: no cover - в ребёнке
@@ -842,10 +922,19 @@ def serve(port):
         if any(key in message for key in ('resume', 'cwd', 'conversation', 'title')):
             refuse('open не продолжает разговоры и не задаёт имя: нужны resume или create')
             return
-        if name.startswith(RESUME_PREFIX) and not tmux_check('has-session', '-t', '=' + name):
-            # Иначе open создал бы под именем возобновления обычный claude.
-            refuse('сессии ' + name + ' нет: разговор продолжают операцией resume')
-            return
+        if name.startswith(RESUME_PREFIX):
+            # Имя возобновления зарезервировано: open к нему только
+            # подключается, по точному идентификатору и без new-session -A.
+            # Иначе исчезновение сессии между проверкой и подключением
+            # создало бы под этим именем обычный claude.
+            target = session_id(name)
+            if target is None:
+                refuse('сессии ' + name + ' нет: разговор продолжают операцией resume')
+                return
+            if not target:
+                refuse('не удалось опросить сессии tmux: подключение не выполнено')
+                return
+            mode = 'attach'
     elif operation == 'resume':
         conversation, cwd = message.get('resume'), message.get('cwd')
         problem, attach = resume_problem(name, conversation, cwd)
@@ -877,33 +966,38 @@ def serve(port):
         reply['applied'] = applied
         mode = 'create'
     rows, cols = window(message)
-    if operation == 'open':
+    if operation == 'open' and not name.startswith(RESUME_PREFIX):
         created = not tmux_check('has-session', '-t', '=' + name)
         child, descriptor = start_client(name, rows, cols)
     else:
         try:
-            if mode == 'create':
+            if operation == 'open':
+                # target зафиксирован выше: подключение только к нему.
+                pass
+            elif mode == 'create':
                 target = create_detached(name, rows, cols, agent, cwd)
             else:
-                # Сессия, которой владеет разговор, фиксируется по точному
-                # идентификатору: если имя тем временем пересоздадут, вход в
-                # новую сессию не случится, а повторная сверка ниже откажет.
+                # Сначала фиксируется точный идентификатор сессии, затем по
+                # нему проверяется владелец: так проверка и подключение
+                # относятся к одной и той же сессии, даже если имя тем
+                # временем пересоздадут.
                 target = session_id(name)
                 if target is None:
                     raise Refused('сессии ' + name + ' уже нет: подключаться не к чему')
                 if not target:
                     raise Refused('не удалось опросить сессии tmux: подключение не выполнено')
+                problem = owner_problem(conversation, name, target)
+                if problem:
+                    raise Refused(problem)
             child, descriptor = attach_client(name, target, rows, cols)
         except Refused as problem:
             refuse(str(problem))
             return
-        if mode == 'attach':
-            # Окно между проверкой владельца и подключением закрывается
-            # повторной сверкой уже после подключения: если за это время
-            # сессию под тем же именем занял не этот разговор, клиент
+        if operation == 'resume' and mode == 'attach':
+            # Повторная сверка уже после подключения: если за это время
+            # владелец ушёл из этой сессии или имя заняла другая, клиент
             # отключается, и хосту уходит отказ, а не ok.
-            available, place = registry_place(conversation)
-            if not available or place != name or session_id(name) != target:
+            if owner_problem(conversation, name, target) or session_id(name) != target:
                 finish(child, descriptor)
                 refuse('владелец сессии ' + name + ' сменился во время подключения: '
                        'подключение отменено')

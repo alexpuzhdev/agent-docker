@@ -89,23 +89,6 @@ def resolve(target):
     target = target[1:] if target.startswith('=') else target
     return target if known(target) else None
 
-if 'show-options' in sys.argv:
-    raise SystemExit(0 if (work / 'server').exists() else 1)
-
-if 'list-sessions' in sys.argv:
-    # Опрос имён сессий; файл list-fails изображает сбой сервера tmux.
-    if (work / 'list-fails').exists():
-        sys.stderr.write('server exited unexpectedly\\n')
-        raise SystemExit(1)
-    # Формат как у настоящего: с #{session_id} — «$N имя», иначе только имя.
-    with_id = '#{session_id} #{session_name}' in sys.argv
-    sys.stdout.write(''.join(('%s %s' % (id_of(name), name) if with_id else name) + '\\n'
-                             for name in names))
-    raise SystemExit(0)
-
-if 'has-session' in sys.argv:
-    raise SystemExit(0 if resolve(sys.argv[-1]) else 1)
-
 def spawn_agent(name):
     # Сессия с живущим в ней агентом: он переживает уход клиента. Как у
     # настоящего сервера tmux, у агента нет каналов вызвавшего процесса.
@@ -122,6 +105,42 @@ def spawn_agent(name):
     names.append(name)
     registry.write_text('\\n'.join(names) + '\\n')
     return remember(name)
+
+if 'show-options' in sys.argv:
+    raise SystemExit(0 if (work / 'server').exists() else 1)
+
+if 'list-sessions' in sys.argv:
+    # Опрос имён сессий; файл list-fails изображает сбой сервера tmux.
+    if (work / 'list-fails').exists():
+        sys.stderr.write('server exited unexpectedly\\n')
+        raise SystemExit(1)
+    # Формат как у настоящего: с #{session_id} — «$N имя», иначе только имя.
+    with_id = '#{session_id} #{session_name}' in sys.argv
+    rename = work / 'rename-before-id'
+    if with_id and rename.exists():
+        # Гонка подмены: прежнюю сессию увели из-под имени — её процесс жив,
+        # и запись реестра о нём по-прежнему называет это имя, — а под тем же
+        # именем тут же создали другую сессию с другим агентом.
+        moved = rename.read_text().strip()
+        rename.unlink()
+        names.remove(moved)
+        registry.write_text(''.join(item + '\\n' for item in names))
+        spawn_agent(moved)
+    sys.stdout.write(''.join(('%s %s' % (id_of(name), name) if with_id else name) + '\\n'
+                             for name in names))
+    raise SystemExit(0)
+
+if 'has-session' in sys.argv:
+    raise SystemExit(0 if resolve(sys.argv[-1]) else 1)
+
+if 'list-panes' in sys.argv:
+    # pid процесса единственной панели сессии — её агента.
+    name = resolve(sys.argv[sys.argv.index('-t') + 1])
+    if not name:
+        sys.stderr.write("can't find session\\n")
+        raise SystemExit(1)
+    sys.stdout.write((work / ('agent-%s.pid' % name)).read_text().strip() + '\\n')
+    raise SystemExit(0)
 
 if 'list-clients' in sys.argv:
     target = resolve(sys.argv[sys.argv.index('-t') + 1])
@@ -1188,6 +1207,86 @@ class DirectSessionTest(unittest.TestCase):
         self.assertIn('сменился во время подключения', answer.get('error', ''))
         self.assertTrue(self.wait_gone(lambda: not self.attached(name)))
         self.assertTrue(self.alive(name))
+
+    def test_race_reserved_open_never_creates(self):
+        """open имени resume-<uuid> только подключается к точному ID сессии.
+
+        Сессия есть — подключение к ней по идентификатору, без new-session -A.
+        Сессия исчезла между проверкой и подключением — отказ, а не новый
+        claude под зарезервированным именем.
+        """
+        self.start_guest()
+        conversation = '56565656-7777-4777-8777-777777777777'
+        resume = self.resumable(conversation)
+        name = resume['session']
+        process, terminal = self.open_session(name, resume=(conversation, resume['cwd']))
+        self.read_until(process, (' %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        before = self.argv_log()
+        again, terminal = self.open_session(name)
+        self.read_until(again, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(again.wait(timeout=15), 0)
+        log = self.argv_log()[len(before):]
+        self.assertIn('attach-session -t $0', log)
+        self.assertNotIn('new-session', log)
+        (self.state / 'vanish-before-attach').touch()
+        before = self.argv_log()
+        answer = self.ask({'api': 1, 'op': 'open', 'session': name})
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('уже нет', answer.get('error', ''))
+        self.assertNotIn('new-session', self.argv_log()[len(before):])
+        self.assertNotIn(name, self.sessions())
+
+    def test_race_same_name_replacement_before_id_is_refused(self):
+        """Одноимённая подмена до считывания ID: отказ, к чужой сессии не подключаемся.
+
+        Владелец по реестру ещё жив и в записи стоит то же имя, но сессию под
+        этим именем уже заменили другой. Совпадение имени — не доказательство:
+        владелец проверяется по процессу точного ID сессии, к которой идёт
+        подключение.
+        """
+        self.start_guest()
+        conversation = '67676767-8888-4888-8888-888888888888'
+        resume = self.resumable(conversation)
+        name = resume['session']
+        process, terminal = self.open_session(name, resume=(conversation, resume['cwd']))
+        self.read_until(process, (' %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        owner = int((self.state / ('agent-%s.pid' % name)).read_text())
+        self.addCleanup(lambda: os.kill(owner, signal.SIGKILL))
+        self.register(conversation, owner, name)
+        (self.state / 'rename-before-id').write_text(name)
+        before = self.argv_log()
+        answer = self.ask(resume)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('владел', answer.get('error', ''))
+        self.assertNotIn('attach-session', self.argv_log()[len(before):])
+        self.assertFalse(self.attached(name))
+
+    def test_resume_owner_outside_target_session_is_refused(self):
+        """Устаревший реестр: живой владелец не в этой сессии — отказ без подключения."""
+        self.start_guest()
+        conversation = '78787878-9999-4999-8999-999999999999'
+        resume = self.resumable(conversation)
+        name = resume['session']
+        process, terminal = self.open_session(name, resume=(conversation, resume['cwd']))
+        self.read_until(process, (' %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        # Запись реестра называет эту сессию, но процесс — не её агент.
+        stranger = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(stranger.wait, timeout=5)
+        self.addCleanup(stranger.kill)
+        self.register(conversation, stranger.pid, name)
+        before = self.argv_log()
+        answer = self.ask(resume)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('владел', answer.get('error', ''))
+        self.assertNotIn('attach-session', self.argv_log()[len(before):])
+        self.assertNotIn('new-session', self.argv_log()[len(before):])
 
     def test_resume_finds_deep_cwd_in_short_folder(self):
         """Глубокий cwd: ключ каталога длиннее 255 байт, транскрипт в короткой папке."""
