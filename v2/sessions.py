@@ -14,6 +14,11 @@
   hello   — {"ok": true, "api": 1, "tmux": "3.5a" | null};
   sessions— {"ok": true, "api": 1, "sessions": [
               {"name": str, "created": int, "attached": bool, "command": str}]};
+  history — {"ok": true, "api": 1, "liveKnown": bool, "history": [
+              {"id": uuid, "cwd": str, "updated": int, "status":
+               "live" | "finished" | "unknown", "session": str, "name": str}]}
+            (добавка в рамках api 1; служба прежней сборки отвечает
+            unknown-op, и это состояние unsupported, а не пустая история);
   отказ   — {"ok": false, "error": "no-tmux" | "unknown-op" | ...}.
 
 Коды возврата различают причины, потому что подсказки для них разные:
@@ -291,10 +296,108 @@ def diagnose():
     return report('live' if collected['sessions'] else 'empty', collected)
 
 
+# История разговоров (операция history). Её поля — единственное, что гость
+# сообщает о прошлых разговорах: идентификатор, рабочий каталог, время, статус,
+# сессия tmux живого и имя от пользователя. Каталог потом уходит в запуск
+# claude --resume, поэтому запись с непечатным символом в нём отбрасывается
+# целиком, а не чистится: подменённый каталог хуже пропущенной записи.
+CONVERSATION_ID = re.compile(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+TMUX_SESSION = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,63}$')
+HISTORY_STATUSES = ('live', 'finished', 'unknown')
+# Предел пути — 1024 байта UTF-8, общий с гостем и с кадром управления.
+PATH_LIMIT = 1024
+HISTORY_HINTS = {
+    'history': 'История разговоров получена из гостя.',
+    'no-history': 'В госте ещё нет истории разговоров Claude.',
+    'unsupported': 'Служба канала в госте прежней сборки и истории не отдаёт: '
+                   'живые сессии видны, завершённые — нет. Обновите образ гостя.',
+    'unreadable': 'Каталог истории Claude в госте есть, но служба не может его прочитать.',
+}
+
+
+def checked_history(entries):
+    """Проверенные записи истории и число отброшенных."""
+    if not isinstance(entries, list) or len(entries) > SESSION_LIMIT:
+        fail(5, 'Ответ канала не содержит пригодной истории.')
+    listed = []
+    dropped = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            dropped += 1
+            continue
+        conversation = entry.get('id')
+        cwd = entry.get('cwd')
+        updated = entry.get('updated')
+        status = entry.get('status')
+        session = entry.get('session', '')
+        name = text(entry.get('name', ''))
+        if not isinstance(conversation, str) or not CONVERSATION_ID.match(conversation) or \
+                not isinstance(cwd, str) or not cwd.startswith('/') or \
+                len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT or \
+                CONTROL.search(cwd) or \
+                not isinstance(updated, int) or isinstance(updated, bool) or updated < 0 or \
+                status not in HISTORY_STATUSES or not isinstance(session, str) or \
+                (session and not TMUX_SESSION.match(session)) or name is None:
+            dropped += 1
+            continue
+        listed.append({'id': conversation, 'cwd': cwd, 'updated': updated,
+                       'status': status, 'session': session if status == 'live' else '',
+                       'name': name.strip()[:64]})
+    return listed, dropped
+
+
+def history_report():
+    """Отчёт об истории: состояние всегда есть, отказ тоже состояние."""
+    collected = {'api': API, 'history': [], 'liveKnown': False}
+    if not os.path.exists(CONTROL_SOCKET):
+        collected['state'] = 'old-image'
+        collected['hint'] = HINTS['old-image']
+        return collected
+    try:
+        reply = ask('history')
+    except Failure as failure:
+        state = CODE_STATES.get(failure.code, 'broken')
+        collected.update(state=state, hint=HINTS.get(state, ''), detail=failure.message)
+        return collected
+    if not isinstance(reply, dict) or reply.get('api') != API:
+        collected.update(state='broken', hint=HINTS['broken'])
+        return collected
+    if reply.get('ok') is not True:
+        error = text(reply.get('error')) or ''
+        state = {'unknown-op': 'unsupported', 'no-tmux': 'unsupported',
+                 'history-unreadable': 'unreadable'}.get(error, 'broken')
+        collected.update(state=state, hint=HISTORY_HINTS.get(state) or HINTS['broken'])
+        return collected
+    try:
+        listed, dropped = checked_history(reply.get('history'))
+    except Failure as failure:
+        collected.update(state='broken', hint=HINTS['broken'], detail=failure.message)
+        return collected
+    skipped = reply.get('skipped')
+    if isinstance(skipped, int) and not isinstance(skipped, bool) and skipped > 0:
+        dropped += skipped
+    collected['history'] = listed
+    collected['liveKnown'] = reply.get('liveKnown') is True
+    truncated = reply.get('truncated')
+    if isinstance(truncated, int) and not isinstance(truncated, bool) and truncated > 0:
+        # Записи есть, но в ответ не уместились: список неполный, и это видно.
+        collected['truncated'] = truncated
+    if dropped:
+        collected['skipped'] = dropped
+    state = 'history' if listed else 'no-history'
+    collected.update(state=state, hint=HISTORY_HINTS[state])
+    return collected
+
+
 def main():
     operation = sys.argv[1] if len(sys.argv) > 1 else 'sessions'
-    if operation not in ('sessions', 'hello', 'diagnose'):
-        fail(2, 'Канал принимает только sessions, hello и diagnose.')
+    if operation not in ('sessions', 'hello', 'diagnose', 'history'):
+        fail(2, 'Канал принимает только sessions, hello, diagnose и history.')
+    if operation == 'history':
+        # Как и диагноз, отчёт об истории — успех при любом состоянии.
+        print(json.dumps(history_report(), ensure_ascii=False))
+        return
     if operation == 'diagnose':
         # Диагноз поставлен — это успех, каким бы ни было состояние: показать
         # его должен список на хосте, а не код возврата.

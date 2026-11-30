@@ -1,5 +1,17 @@
 #!/bin/bash
 set -euo pipefail
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+# Форма Git в меню atrice передаёт токен отдельным дескриптором: в аргументы
+# и окружение он не попадает. Дескриптор читается сразу и закрывается, чтобы
+# его не унаследовали docker и другие дочерние процессы. Без GIT_TOKEN_FD
+# токен по-прежнему спрашивается в терминале со скрытым вводом.
+git_token=
+if [[ -n ${GIT_TOKEN_FD:-} ]]; then
+    set +x
+    [[ $GIT_TOKEN_FD =~ ^[3-9]$ ]] || fail 'GIT_TOKEN_FD задаёт дескриптор от 3 до 9.'
+    IFS= read -r git_token <&"$GIT_TOKEN_FD" || test -n "$git_token" || fail 'Токен Git не передан.'
+    exec {GIT_TOKEN_FD}<&-
+fi
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
 state_root=${V2_STATE_DIR:-$root/.v2-state}
@@ -16,7 +28,6 @@ cp -n .env.example .env
 value() {
     awk -F= -v key="$1" '$1==key { sub(/^[^=]*=/, ""); print; exit }' .env
 }
-fail() { printf '%s\n' "$*" >&2; exit 1; }
 positive() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]]; }
 compose() {
     local GIT_CONTAINER_CONFIG="$VM_STATE/git" GIT_CONTAINER_MIRROR="$VM_STATE/git-mirror" GIT_HOST_PUBLISHED_ROOT= GIT_HOST_PUBLISH_SOCKET=
@@ -167,10 +178,13 @@ git_read_mapping() {
 write_git_config() (
     local token candidate label=GitHub pattern='^[a-zA-Z0-9_-]{10,512}$' field=repository mapping=''
     if [[ $provider = gitlab ]]; then label=GitLab pattern='^[a-zA-Z0-9_.-]{10,512}$' field=project; fi
-    if ! IFS= read -rs -p "Отдельный токен $label для $repository: " token </dev/tty; then
+    if [[ -n ${GIT_TOKEN_FD:-} ]]; then
+        token=$git_token
+    elif ! IFS= read -rs -p "Отдельный токен $label для $repository: " token </dev/tty; then
         fail 'Для настройки Git нужен интерактивный терминал.'
+    else
+        printf '\n' >&2
     fi
-    printf '\n' >&2
     [[ $token =~ $pattern ]] || fail "Недопустимый формат токена $label."
     mkdir -p "$VM_STATE/git"
     candidate=$(mktemp "$VM_STATE/git/.repository.XXXXXX")
@@ -252,6 +266,97 @@ host_git_proxy_active() {
         grep -Fxq "/mirror $VM_STATE/git-host-empty/mirror true" <<<"$binds"
 }
 
+# git_gateway_state описывает созданный контейнер шлюза: в каком режиме он
+# создан и работает ли. Режим виден по точкам монтирования — переменные и
+# тома compose() выбирает вместе, поэтому монтирования точно говорят, что
+# обслуживает шлюз. Ответы: mirror-running, mirror-stopped, direct-running,
+# direct-stopped, absent или unknown, если Docker не ответил.
+git_gateway_state() {
+    local id report kind=direct
+    if ! id=$(docker ps --all --quiet \
+        --filter "label=com.docker.compose.project=$project_prefix-$VM_NAME" \
+        --filter 'label=com.docker.compose.service=proxy' 2>/dev/null); then
+        printf 'unknown\n'
+        return
+    fi
+    id=${id%%$'\n'*}
+    if test -z "$id"; then
+        printf 'absent\n'
+        return
+    fi
+    if ! report=$(docker inspect --format '{{.State.Running}}{{println}}{{range .Mounts}}{{println .Destination .Source .RW}}{{end}}' "$id" 2>/dev/null); then
+        printf 'unknown\n'
+        return
+    fi
+    if grep -Fxq "/host-git $VM_STATE/git-host-public false" <<<"$report" &&
+        grep -Fxq "/config/git $VM_STATE/git-host-empty/config false" <<<"$report" &&
+        grep -Fxq "/mirror $VM_STATE/git-host-empty/mirror true" <<<"$report"; then
+        kind=mirror
+    fi
+    if [[ ${report%%$'\n'*} = true ]]; then
+        printf '%s-running\n' "$kind"
+    else
+        printf '%s-stopped\n' "$kind"
+    fi
+}
+# git_writer_running сообщает, держит ли обработчик публикации свою
+# блокировку. Читающая цель не создаёт файл блокировки: его нет — значит,
+# обработчик не запускался.
+git_writer_running() {
+    test -S "$VM_STATE/git-host-ipc/publish.sock" &&
+        test -f "$VM_STATE/git-host-private/writer.lock" &&
+        ! flock -n "$VM_STATE/git-host-private/writer.lock" -c ':'
+}
+git_direct_mode() {
+    if [[ $saved_writable = true && -n $saved_branch ]]; then
+        printf 'Режим: чтение и запись\nРазрешённая ветка: %s\n' "$saved_branch"
+    elif [[ $saved_writable = true ]]; then
+        printf 'Режим: только чтение, запись включена без допустимой ветки\nРазрешённая ветка: нет\n'
+    else
+        printf 'Режим: только чтение\nРазрешённая ветка: нет\n'
+    fi
+}
+# git_mirror_status печатает режим опубликованного зеркала так, как его видит
+# агент: доступность Git решает работающий шлюз, а не наличие публикации.
+git_mirror_status() {
+    local gateway
+    gateway=$(git_gateway_state)
+    case $gateway in
+        mirror-running)
+            if git_writer_running; then
+                printf 'Режим: зеркало хоста, чтение и публикация в work.\n'
+            else
+                printf 'Режим: зеркало хоста, только чтение.\n'
+                if [[ $saved_writable = true && -n $saved_branch ]]; then
+                    printf 'Публикация в work выключена. Включить: atrice git host-writer %s.\n' "$VM_NAME"
+                fi
+            fi
+            printf 'Git в госте: доступен.\n'
+            ;;
+        mirror-stopped)
+            printf 'Режим: зеркало хоста подключено, шлюз остановлен.\n'
+            printf 'Git в госте: недоступен. Запустите ВМ: atrice up %s.\n' "$VM_NAME"
+            ;;
+        direct-running|direct-stopped)
+            printf 'Зеркало хоста опубликовано, но не подключено: шлюз работает по обычной настройке.\n'
+            git_direct_mode
+            printf 'Для подключения выполните atrice git host-activate %s.\n' "$VM_NAME"
+            if [[ $gateway = direct-running ]]; then
+                printf 'Git в госте: доступен по обычной настройке.\n'
+            else
+                printf 'Git в госте: недоступен, шлюз остановлен.\n'
+            fi
+            ;;
+        absent)
+            printf 'Зеркало хоста опубликовано. Шлюз ещё не создан: он подключит зеркало при запуске ВМ.\n'
+            printf 'Git в госте: недоступен. Запустите ВМ: atrice up %s.\n' "$VM_NAME"
+            ;;
+        *)
+            printf 'Зеркало хоста опубликовано. Состояние шлюза проверить не удалось: Docker не ответил.\n'
+            ;;
+    esac
+}
+
 git_status() {
     local current saved_provider saved_origin saved_repository saved_writable saved_branch saved_reads
     if ! test -e "$VM_STATE/git/repository.json" && ! test -L "$VM_STATE/git/repository.json"; then
@@ -271,26 +376,15 @@ git_status() {
         printf 'Git-шлюз %s\nПровайдер: GitHub\nРепозиторий: %s\n' "$VM_NAME" "$saved_repository"
     fi
     if test -f "$VM_STATE/git-host-public/current"; then
-        if host_git_proxy_active; then
-            if test -S "$VM_STATE/git-host-ipc/publish.sock" &&
-                ! flock -n "$VM_STATE/git-host-private/writer.lock" -c ':'; then
-                printf 'Режим: зеркало хоста, чтение и публикация в work.\n'
-            else
-                printf 'Режим: зеркало хоста, только чтение.\n'
-            fi
-        else
-            printf 'Зеркало опубликовано. Для подключения выполните atrice git host-activate %s.\n' "$VM_NAME"
-        fi
+        git_mirror_status
     elif test -f "$VM_STATE/git-host-private/filter-required"; then
         printf 'Фильтр включён. Проверенное зеркало пока не опубликовано.\n'
+        printf 'Git в госте: недоступен до публикации зеркала.\n'
     elif test -d "$VM_STATE/git-host-empty/config" && host_git_proxy_active; then
         printf 'Зеркало хоста отключено. Пересоздайте контейнер шлюза для возврата к обычному режиму.\n'
-    elif [[ $saved_writable = true && -n $saved_branch ]]; then
-        printf 'Режим: чтение и запись\nРазрешённая ветка: %s\n' "$saved_branch"
-    elif [[ $saved_writable = true ]]; then
-        printf 'Режим: только чтение, запись включена без допустимой ветки\nРазрешённая ветка: нет\n'
+        printf 'Git в госте: недоступен до пересоздания шлюза.\n'
     else
-        printf 'Режим: только чтение\nРазрешённая ветка: нет\n'
+        git_direct_mode
     fi
     if test -n "$saved_reads"; then printf 'Ветки чтения: %s\n' "$saved_reads"; fi
 }
@@ -786,6 +880,35 @@ case "$target" in
         vm_running || fail "$VM_NAME остановлена: прямого пути в её сессии нет."
         compose exec -T vm python3 /opt/agent-docker/session.py probe
         ;;
+    vm-sessions-history)
+        configured
+        # История разговоров Claude из гостя: идентификатор, каталог, время,
+        # статус и имя от пользователя, без содержимого. Читающая, как и
+        # диагностика: на любом состоянии отвечает одной строкой JSON.
+        vm_running || fail "$VM_NAME остановлена: история читается из запущенного гостя."
+        compose exec -T vm python3 /opt/agent-docker/sessions.py history
+        ;;
+    vm-session-resume)
+        configured
+        # Возобновление завершённого разговора прямым путём: claude --resume с
+        # точным идентификатором в его рабочем каталоге. Имя сессии tmux
+        # выводится из идентификатора, поэтому повторный запуск подключается к
+        # уже возобновлённой сессии. Живой ли разговор, проверяет гость.
+        vm_running || fail "$VM_NAME остановлена: возобновить разговор можно в запущенной ВМ."
+        [[ ${CONVERSATION:-} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+            fail "Укажите разговор: CONVERSATION=<идентификатор> CONVERSATION_DIR=<каталог> VM=$VM_NAME bash v2/manage.sh vm-session-resume."
+        [[ ${CONVERSATION_DIR:-} = /* ]] || fail 'CONVERSATION_DIR должен быть абсолютным путём из истории гостя.'
+        RESUME="resume-$CONVERSATION"
+        sample=$(LC_ALL=C od -An -vtx1 -N16 /dev/urandom)
+        token=${sample//[^0-9a-f]/}
+        test ${#token} -eq 32 || fail 'Не удалось получить токен входа в сессию.'
+        trap "compose exec -T vm python3 /opt/agent-docker/session.py --release '' $token || true
+            reset_terminal" HUP TERM EXIT
+        compose exec -e AGENT_DOCKER_SESSION_TIMEOUT="${SESSION_TIMEOUT:-5}" \
+            -e AGENT_DOCKER_CONSOLE_MOUSE="${MOUSE:-app}" \
+            -e AGENT_DOCKER_SESSION_TOKEN="$token" vm \
+            python3 /opt/agent-docker/session.py open '' "$RESUME" "$CONVERSATION" "$CONVERSATION_DIR"
+        ;;
     vm-session-direct|vm-session-new)
         configured
         # Прямой вход в управляемую сессию: отдельный порт virtio-serial и
@@ -804,6 +927,20 @@ case "$target" in
         fi
         test -n "${RESUME:-}" ||
             fail "Укажите сессию: RESUME=<имя> VM=$VM_NAME bash v2/manage.sh vm-session-direct."
+        # Имя и идентификатор новой сессии необязательны и уходят гостю только
+        # при создании: там их получают claude --name и --session-id.
+        if test "$target" = vm-session-new; then
+            if test -n "${SESSION_ID:-}" &&
+                ! [[ $SESSION_ID =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+                fail 'SESSION_ID должен быть UUID.'
+            fi
+            # Длину проверяют CLI и гость: в C-локали bash считал бы байты.
+            if [[ ${SESSION_TITLE:-} =~ [[:cntrl:]] ]]; then
+                fail 'Имя сессии должно состоять из печатных символов.'
+            fi
+        else
+            SESSION_ID= SESSION_TITLE=
+        fi
         # Токен этого входа — тем же способом без конвейера, что и у консоли.
         # Ушедший клиент docker exec изнутри контейнера не виден: реле
         # оставалось работать и подтверждать путь keepalive, сессия висела
@@ -817,6 +954,8 @@ case "$target" in
             reset_terminal" HUP TERM EXIT
         compose exec -e AGENT_DOCKER_SESSION_TIMEOUT="${SESSION_TIMEOUT:-5}" \
             -e AGENT_DOCKER_CONSOLE_MOUSE="${MOUSE:-app}" \
+            -e AGENT_DOCKER_SESSION_ID="${SESSION_ID:-}" \
+            -e AGENT_DOCKER_SESSION_TITLE="${SESSION_TITLE:-}" \
             -e AGENT_DOCKER_SESSION_TOKEN="$token" vm \
             python3 /opt/agent-docker/session.py open '' "$RESUME"
         ;;

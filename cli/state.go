@@ -36,6 +36,9 @@ type Git struct {
 	Repository string
 	Write      bool
 	Branch     string
+
+	// ReadBranches — ветки чтения как имя=ветка, по возрастанию имени.
+	ReadBranches []string
 }
 
 // VM — состояние одного гостя на хосте.
@@ -54,6 +57,12 @@ type VM struct {
 	// Live — отчёт канала сессий. Пустое значение означает, что канал не
 	// спрашивали: у остановленного гостя живых сессий нет по определению.
 	Live *Live
+	// History — история разговоров Claude из гостя. Её читает только экран
+	// сессий: список гостей ради неё docker не опрашивает.
+	History *History
+	// Labels — подписи разговоров Atrice из каталога ВМ: имена при создании
+	// и переименования, по точному идентификатору.
+	Labels map[string]sessionLabel
 }
 
 // Configured сообщает, прошла ли VM первоначальную настройку.
@@ -194,12 +203,13 @@ func readGit(path string) (*Git, error) {
 		return nil, errors.New("не удалось прочитать настройку Git")
 	}
 	var stored struct {
-		Provider    string `json:"provider"`
-		Origin      string `json:"origin"`
-		Repository  string `json:"repository"`
-		Project     string `json:"project"`
-		Write       bool   `json:"write"`
-		WriteBranch string `json:"writeBranch"`
+		Provider     string          `json:"provider"`
+		Origin       string          `json:"origin"`
+		Repository   string          `json:"repository"`
+		Project      string          `json:"project"`
+		Write        bool            `json:"write"`
+		WriteBranch  string          `json:"writeBranch"`
+		ReadBranches json.RawMessage `json:"readBranches"`
 	}
 	if err := json.Unmarshal(content, &stored); err != nil {
 		return nil, errors.New("настройка Git повреждена")
@@ -222,6 +232,19 @@ func readGit(path string) (*Git, error) {
 	}
 	if !assignment.Write {
 		assignment.Branch = ""
+	}
+	// Ветки чтения нужны только форме, чтобы не набирать их заново. Их
+	// проверяет шлюз, поэтому необычное значение здесь не делает настройку
+	// повреждённой — оно просто не подставляется.
+	var branches map[string]string
+	if len(stored.ReadBranches) > 0 && json.Unmarshal(stored.ReadBranches, &branches) == nil {
+		for alias, branch := range branches {
+			entry := clean(alias) + "=" + clean(branch)
+			if branchAlias.MatchString(alias) && branchName.MatchString(branch) {
+				assignment.ReadBranches = append(assignment.ReadBranches, entry)
+			}
+		}
+		sort.Strings(assignment.ReadBranches)
 	}
 	return assignment, nil
 }

@@ -282,7 +282,23 @@ def relay(channel, descriptor, wakeup):
     """
     beat = 0.0
     stream = Stream(os.environ.get('AGENT_DOCKER_CONSOLE_MOUSE') == 'off')
+
+    def drain():
+        # Кадры, пришедшие вместе с ответом на open, уже лежат в буфере: их
+        # разбирают сразу, не дожидаясь новой активности сокета, иначе первый
+        # вывод сессии висел бы до следующего кадра службы.
+        while True:
+            taken = channel.take()
+            if taken is None:
+                return
+            kind, payload = taken
+            if kind == FRAME_DATA:
+                os.write(sys.stdout.fileno(), stream.clean(payload))
+            elif kind == FRAME_CONTROL:
+                raise Gone
+
     while True:
+        drain()
         now = time.monotonic()
         if now - beat >= KEEPALIVE:
             # Уход клиента изнутри гостя не виден, поэтому путь подтверждается
@@ -305,15 +321,7 @@ def relay(channel, descriptor, wakeup):
                 pass
         if channel.link in readable:
             channel.fill()
-            while True:
-                taken = channel.take()
-                if taken is None:
-                    break
-                kind, payload = taken
-                if kind == FRAME_DATA:
-                    os.write(sys.stdout.fileno(), stream.clean(payload))
-                elif kind == FRAME_CONTROL:
-                    raise Gone
+            drain()
         if descriptor in readable:
             try:
                 data = os.read(descriptor, 1024)
@@ -348,9 +356,38 @@ def resized(descriptor, wakeup):
     return handler
 
 
-def open_session(name):
+# Отказы и подписи гостя печатаются в терминал хоста, поэтому управляющие
+# символы, включая C1 (CSI \x9b), вырезаются, а длина ограничивается.
+UNSAFE = re.compile('[\x00-\x1f\x7f-\x9f]')
+PATH_LIMIT = 1024
+UNSUPPORTED = 'операция не поддержана'
+
+
+def safe(text, limit=300):
+    return UNSAFE.sub('', str(text))[:limit]
+
+
+def ask_once(channel, request):
+    """Один запрос с меткой и ответ на него (None — ответа нет).
+
+    Размер проверяется по готовому кадру в байтах: служба не разбирает
+    управление длиннее CONTROL_LIMIT и ответила бы непонятным отказом.
+    """
+    label = os.urandom(8).hex()
+    payload = control_frame(dict(request, id=label))
+    if len(payload) - 5 > CONTROL_LIMIT:
+        raise SystemExit('Запрос прямого входа длиннее %d байт: сократите путь или имя. '
+                         'Ничего не запущено.' % CONTROL_LIMIT)
+    channel.send(payload)
+    return channel.control(OPEN_DEADLINE, label)
+
+
+def open_session(name, conversation='', cwd=''):
     if not SESSION_NAME.match(name or ''):
         raise SystemExit('Имя сессии не подходит: ожидались буквы, цифры и дефис.')
+    if conversation and len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT:
+        raise SystemExit('Каталог разговора длиннее %d байт UTF-8: такой путь протокол '
+                         'прямого входа не передаёт. Ничего не запущено.' % PATH_LIMIT)
     if not sys.stdin.isatty():
         raise SystemExit('Прямой вход в сессию требует интерактивного терминала.')
     try:
@@ -364,16 +401,49 @@ def open_session(name):
         channel = Link(link)
         descriptor = sys.stdin.fileno()
         rows, cols = size(descriptor)
-        label = os.urandom(8).hex()
-        channel.send(control_frame({'api': API, 'op': 'open', 'session': name,
-                                    'rows': rows, 'cols': cols, 'id': label}))
-        answer = channel.control(OPEN_DEADLINE, label)
+        base = {'api': API, 'session': name, 'rows': rows, 'cols': cols}
+        notes = []
+        created = os.environ.get('AGENT_DOCKER_SESSION_ID', '')
+        title = os.environ.get('AGENT_DOCKER_SESSION_TITLE', '')
+        if conversation:
+            # Возобновление — своя операция: служба прежней сборки откажет ей
+            # до запуска, а не выполнит как open с лишними полями.
+            answer = ask_once(channel, dict(base, op='resume', resume=conversation, cwd=cwd))
+            if answer is not None and answer.get('error') == UNSUPPORTED:
+                raise SystemExit('Служба прямого входа в госте прежней сборки не умеет '
+                                 'продолжать разговоры: обновите образ гостя. Ничего не запущено.')
+        elif created or title:
+            request = dict(base, op='create')
+            if created:
+                request['conversation'] = created
+            if title:
+                request['title'] = title
+            answer = ask_once(channel, request)
+            if answer is not None and answer.get('error') == UNSUPPORTED:
+                # Служба прежней сборки: имя и ID ей не передать. Сессия
+                # создаётся как прежде, и об этом говорится прямо.
+                notes.append('Служба гостя прежней сборки: имя и идентификатор не переданы Claude.')
+                answer = ask_once(channel, dict(base, op='open'))
+            elif answer is not None and answer.get('ok') is True:
+                applied = answer.get('applied') if isinstance(answer.get('applied'), dict) else {}
+                if title and applied.get('name') is not True:
+                    notes.append('Claude в госте не знает --name: имя не передано Claude.')
+                if created and applied.get('id') is not True:
+                    notes.append('Claude в госте не знает --session-id: идентификатор не передан.')
+        else:
+            answer = ask_once(channel, dict(base, op='open'))
         if answer is None:
             raise SystemExit('Служба прямого входа не ответила: она не установлена '
                              'или не запущена в этом госте.')
+        if answer.get('event') == 'closed':
+            # Служба не смогла передать ответ и уже закрыла клиент: это не
+            # отказ по существу, а обрыв на пути, и вход можно повторить.
+            raise SystemExit('Служба закрыла вход, не успев подтвердить его: повторите вход.')
         if answer.get('ok') is not True:
             raise SystemExit('Прямой вход отказал: %s' %
-                             (answer.get('error') or 'причина не названа'))
+                             safe(answer.get('error') or 'причина не названа'))
+        for note in notes:
+            print(note, flush=True)
         saved = termios.tcgetattr(descriptor)
         read_end, write_end = os.pipe()
         os.set_blocking(write_end, False)
@@ -420,7 +490,10 @@ def main():
         # Третий аргумент — токен того входа, чьё реле просят завершить.
         return release(sys.argv[3] if len(sys.argv) > 3 else '')
     if operation == 'open':
-        return open_session(sys.argv[3] if len(sys.argv) > 3 else '')
+        # Четвёртый и пятый аргументы есть только у возобновления разговора.
+        return open_session(sys.argv[3] if len(sys.argv) > 3 else '',
+                            sys.argv[4] if len(sys.argv) > 4 else '',
+                            sys.argv[5] if len(sys.argv) > 5 else '')
     raise SystemExit('Неизвестная операция прямого входа: %s' % operation)
 
 

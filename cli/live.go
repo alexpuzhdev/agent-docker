@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -219,8 +220,8 @@ func parseLive(output []byte) (*Live, error) {
 // shellState опрашивает состояние serial-оболочки гостя читающей целью
 // vm-shell-check. Отказ опроса не выдумывает ответа: состояние неизвестно, и
 // свободной оболочкой оно не подменяется.
-func shellState(root, vm string) string {
-	output, err := captureManage(root, "vm-shell-check", map[string]string{"VM": vm}, liveTimeout)
+func shellState(ctx context.Context, root, vm string) string {
+	output, err := captureManageContext(ctx, root, "vm-shell-check", map[string]string{"VM": vm}, liveTimeout)
 	if err != nil {
 		return shellUnknown
 	}
@@ -243,8 +244,8 @@ func shellState(root, vm string) string {
 
 // directState опрашивает прямой путь в сессии читающей целью
 // vm-session-direct-check. Отказ опроса ответа не выдумывает.
-func directState(root, vm string) string {
-	output, err := captureManage(root, "vm-session-direct-check",
+func directState(ctx context.Context, root, vm string) string {
+	output, err := captureManageContext(ctx, root, "vm-session-direct-check",
 		map[string]string{"VM": vm}, liveTimeout)
 	if err != nil {
 		return directUnknown
@@ -271,13 +272,13 @@ func directState(root, vm string) string {
 // liveReport опрашивает канал сессий одного гостя. Отказ опроса не
 // смешивается с ответом канала: он отдаётся состоянием no-report, потому что
 // про сессии в этом случае неизвестно ничего.
-func liveReport(root, vm string) *Live {
-	output, err := captureManage(root, "vm-sessions-check",
+func liveReport(ctx context.Context, root, vm string) *Live {
+	output, err := captureManageContext(ctx, root, "vm-sessions-check",
 		map[string]string{"VM": vm}, liveTimeout)
 	report, parseErr := parseLive(output)
 	if parseErr == nil {
-		report.Shell = shellState(root, vm)
-		report.Direct = directState(root, vm)
+		report.Shell = shellState(ctx, root, vm)
+		report.Direct = directState(ctx, root, vm)
 		return report
 	}
 	trouble := parseErr
@@ -286,8 +287,8 @@ func liveReport(root, vm string) *Live {
 		trouble = err
 	}
 	return &Live{State: liveNoReport, Hint: "Канал сессий не опрошен: о живых сессиях ничего не известно.",
-		Detail: liveField(trouble.Error()), Shell: shellState(root, vm),
-		Direct: directState(root, vm)}
+		Detail: liveField(trouble.Error()), Shell: shellState(ctx, root, vm),
+		Direct: directState(ctx, root, vm)}
 }
 
 // liveCache помнит отчёты канала: опрос идёт не чаще liveTTL и только для
@@ -344,6 +345,12 @@ func (cache *liveCache) clear() {
 // хост знает сам. Гости опрашиваются одновременно, иначе список ждал бы
 // каждого по очереди.
 func applyLive(root string, vms []VM, cache *liveCache, now time.Time) {
+	applyLiveContext(context.Background(), root, vms, cache, now)
+}
+
+// applyLiveContext — то же с отменой. Прерванный опрос ничего не узнал,
+// поэтому его отчёт не попадает в кэш и не подменяет следующий.
+func applyLiveContext(ctx context.Context, root string, vms []VM, cache *liveCache, now time.Time) {
 	var wait sync.WaitGroup
 	for index := range vms {
 		if !vms[index].Running() {
@@ -356,7 +363,10 @@ func applyLive(root string, vms []VM, cache *liveCache, now time.Time) {
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			report := liveReport(root, vms[index].Name)
+			report := liveReport(ctx, root, vms[index].Name)
+			if ctx.Err() != nil {
+				return
+			}
 			cache.remember(root, vms[index].Name, report, time.Now())
 			vms[index].Live = report
 		}(index)

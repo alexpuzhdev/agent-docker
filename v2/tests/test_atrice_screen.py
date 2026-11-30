@@ -36,8 +36,10 @@ class AtriceScreenTest(unittest.TestCase):
             '  vm-proxy|claude-auth) printf "FIXTURE_ROUTE %s %s\\n" "$1" "$VM";;\n'
             '  vm-git-audit) printf "FIXTURE_AUDIT %s\\n" "$VM";;\n'
             '  vm-git-status) printf "FIXTURE_GIT_STATUS\\n";;\n'
-            '  vm-git) printf "FIXTURE_TOKEN_PROMPT\\n"; IFS= read -rs token </dev/tty;\n'
-            '    test "$token" = fixture_token_hidden || exit 1;\n'
+            '  vm-git) IFS= read -r token <&"$GIT_TOKEN_FD";\n'
+            '    test "$token" = fixture_token_hidden || { echo "FIXTURE_BAD_TOKEN" >&2; exit 1; };\n'
+            '    if env | grep -q fixture_token_hidden; then echo FIXTURE_TOKEN_IN_ENV; exit 1; fi;\n'
+            '    if [[ $* == *fixture_token_hidden* ]]; then echo FIXTURE_TOKEN_IN_ARGV; exit 1; fi;\n'
             '    printf "FIXTURE_GIT_SAVED %s %s %s %s\\n" "$REPO" "$GIT_PROVIDER" "$GIT_READ_BRANCHES" "$GIT_WRITE_BRANCH";;\n'
             '  *) printf "ACTION_ON_PRIMARY\\n";;\n'
             'esac\n'
@@ -132,6 +134,51 @@ class AtriceScreenTest(unittest.TestCase):
         finally:
             release.touch()
 
+    def collect(self, descriptor: int, seconds: float) -> bytes:
+        """Читает всё, что меню напечатает за отведённое время."""
+        deadline = time.monotonic() + seconds
+        output = bytearray()
+        while (remaining := deadline - time.monotonic()) > 0:
+            if select.select([descriptor], [], [], remaining)[0]:
+                output.extend(os.read(descriptor, 65536))
+        return bytes(output)
+
+    def test_long_refresh_animates_until_done(self) -> None:
+        # Долгое обновление: docker ps висит, пока нет файла release. Иконка
+        # движется только в это время, тик не очищает экран и не спрашивает
+        # docker, стрелки работают, а по завершении остаётся неподвижный итог.
+        second = self.root / ".v2-state/vm-10"
+        second.mkdir()
+        self.addCleanup(second.rmdir)
+        calls = self.root / "docker-calls"
+        release = self.root / "docker-release-animate"
+        self.addCleanup(lambda: release.unlink(missing_ok=True))
+        start = calls.read_text() if calls.exists() else ""
+        descriptor = self.open_menu(release)
+        try:
+            self.read_until(descriptor, "обновляются статусы".encode())
+            moving = self.collect(descriptor, 1.2)
+            frames = {icon for icon in ("▰▱▱", "▱▰▱", "▱▱▰") if icon.encode() in moving}
+            self.assertGreaterEqual(len(frames), 2, moving[-600:])
+            self.assertNotIn(b"\x1b[2J", moving)
+            # Обновление спрашивает docker по разу на ВМ, и процессы
+            # стартуют параллельно; тики за 1,2 с не добавили ни одного.
+            during = calls.read_text()[len(start):].splitlines()
+            self.assertLessEqual(len(during), 2, during)
+            before = calls.read_text()
+            os.write(descriptor, b"\x1b[B")
+            self.read_until(descriptor, b"> vm-10")
+            self.collect(descriptor, 0.3)
+            self.assertEqual(calls.read_text(), before)
+        finally:
+            release.touch()
+        self.read_until(descriptor, "✓ статусы обновлены".encode())
+        still = self.collect(descriptor, 0.6)
+        for icon in ("▰▱▱", "▱▰▱", "▱▱▰"):
+            self.assertNotIn(icon.encode(), still)
+        os.write(descriptor, b"q")
+        self.read_until(descriptor, LEAVE_SCREEN)
+
     def test_end_of_input_restores_screen(self) -> None:
         self.run_menu(b"\x04", False)
 
@@ -145,8 +192,9 @@ class AtriceScreenTest(unittest.TestCase):
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
         os.write(descriptor, b"g")
-        status = self.read_until(descriptor, "Проверить, что видно агенту в Git".encode())
+        status = self.read_until(descriptor, "Проверить, что видно агенту".encode())
         self.assertIn(b"FIXTURE_GIT_STATUS", status)
+        self.assertIn(b"host-disable vm-09", status)
         self.assertNotIn(LEAVE_SCREEN, status)
         os.write(descriptor, b"\r")
         result = self.read_until(descriptor, "Нажмите Enter".encode())
@@ -156,64 +204,118 @@ class AtriceScreenTest(unittest.TestCase):
         os.write(descriptor, b"q")
         self.read_until(descriptor, LEAVE_SCREEN)
 
-    def test_git_retry_stays_on_a_clean_alternate_screen(self) -> None:
+    def command(self, descriptor: int, text: bytes) -> None:
+        # Слеш открывает строку отдельным нажатием: остаток той же порции
+        # ввода список не разбирает, как и остальные клавиши.
+        os.write(descriptor, b"/")
+        self.read_until(descriptor, "Enter выполнить".encode())
+        os.write(descriptor, text)
+
+    def configure_vm(self) -> None:
+        state = self.root / ".v2-state/vm-09"
+        (state / "resources").write_text("2 4096 12\n")
+        (state / "upstream").touch()
+        for name in ("resources", "upstream", "alias"):
+            self.addCleanup((state / name).unlink, missing_ok=True)
+
+    def test_git_errors_stay_in_place_on_a_clean_alternate_screen(self) -> None:
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
         for attempt in range(2):
-            os.write(descriptor, b"g")
-            status = self.read_until(descriptor, "Репозиторий для новой настройки".encode())
-            self.assertNotIn(LEAVE_SCREEN, status)
-            self.assertLess(status.rindex(b"\x1b[2J\x1b[H"), status.index(b"FIXTURE_GIT_STATUS"))
-            self.assertNotIn(b"invalid value", status)
+            # Первый раз /git набирается командой, второй — прежним сокращением.
             if attempt == 0:
-                for value, prompt in (
-                    (b"owner/project", "Провайдер"),
-                    (b"github", "Ветки чтения"),
-                    (b"branch-without-alias", "Ветка записи"),
-                ):
-                    os.write(descriptor, value + b"\r")
-                    self.read_until(descriptor, prompt.encode())
-                os.write(descriptor, b"\r")
-                error = self.read_until(descriptor, "Нажмите Enter".encode())
-                self.assertIn(b"invalid value", error)
-                self.assertNotIn(LEAVE_SCREEN, error)
+                self.command(descriptor, b"git\r")
+            else:
+                os.write(descriptor, b"g")
+            status = self.read_until(descriptor, "Новая настройка".encode())
+            self.assertNotIn(LEAVE_SCREEN, status)
+            self.assertIn(b"FIXTURE_GIT_STATUS", status)
             os.write(descriptor, b"\r")
-            if attempt == 1:
-                self.read_until(descriptor, "Нажмите Enter".encode())
-                os.write(descriptor, b"\r")
-            menu = self.read_until(descriptor, b"vm-09")
+            self.read_until(descriptor, "например owner/name".encode())
+            # Ошибка показывается у поля, и экран никуда не уходит.
+            os.write(descriptor, b"https://github.com/owner/project\r")
+            error = self.read_until(descriptor, "без адреса: owner/name".encode())
+            self.assertNotIn(LEAVE_SCREEN, error)
+            self.assertNotIn("Нажмите Enter".encode(), error)
+            # Каждый кадр начинается с очистки: форма не ложится поверх старого.
+            self.assertIn(b"\x1b[2J\x1b[H", error)
+            os.write(descriptor, b"\x1b")
+            menu = self.read_until(descriptor, b"> vm-09")
             self.assertNotIn(ENTER_SCREEN, menu)
+            self.assertNotIn(LEAVE_SCREEN, menu)
         os.write(descriptor, b"q")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_git_configuration_routes_to_host_and_keeps_token_hidden(self) -> None:
+        self.configure_vm()
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"g")
-        status = self.read_until(descriptor, "Репозиторий для новой настройки".encode())
+        self.command(descriptor, b"git\r")
+        status = self.read_until(descriptor, "Новая настройка".encode())
         self.assertIn(b"FIXTURE_GIT_STATUS", status)
-        for value, next_prompt in (
-            (b"group/project", "Провайдер"),
-            (b"gitlab", "HTTPS-адрес GitLab"),
-            (b"https://gitlab.fixture.invalid", "Ветки чтения"),
-            (b"reference=release/test", "Ветка записи"),
+        for value, shown in (
+            (b"\x1b[C", "Адрес GitLab"),
+            (b"\r", "https://gitlab.example.com"),
+            (b"https://gitlab.fixture.invalid\r", "group/subgroup/project"),
+            (b"group/project\r", "Доступ агента"),
+            (b" ", "Ветка записи"),
+            (b"\r", "например agent/task-1"),
+            (b"agent/task\r", "reference=release/test"),
+            (b"reference=release/test\r", "ввод скрыт"),
         ):
-            os.write(descriptor, value + b"\r")
-            self.read_until(descriptor, next_prompt.encode())
-        os.write(descriptor, b"agent/task\r")
-        self.read_until(descriptor, b"FIXTURE_TOKEN_PROMPT")
-        deadline = time.monotonic() + 2
-        while termios.tcgetattr(descriptor)[3] & termios.ECHO:
-            if time.monotonic() >= deadline:
-                self.fail("Ввод токена остался видимым")
-            time.sleep(0.01)
-        os.write(descriptor, b"fixture_token_hidden\r")
-        result = self.read_until(descriptor, "Нажмите Enter".encode())
+            os.write(descriptor, value)
+            self.read_until(descriptor, shown.encode())
+        os.write(descriptor, b"fixture_token_hidden")
+        frames = self.read_until(descriptor, "•".encode() * 20)
+        os.write(descriptor, b"\r")
+        frames += self.read_until(descriptor, "> [ Сохранить ]".encode())
+        os.write(descriptor, b"\r")
+        result = self.read_until(descriptor, "Сохранено.".encode())
         self.assertIn(b"FIXTURE_GIT_SAVED group/project gitlab reference=release/test agent/task", result)
-        self.assertNotIn(b"fixture_token_hidden", result)
+        self.assertNotIn(LEAVE_SCREEN, result)
+        frames += result
+        os.write(descriptor, b"\x1b")
+        frames += self.read_until(descriptor, b"> vm-09")
+        os.write(descriptor, b"q")
+        frames += self.read_until(descriptor, LEAVE_SCREEN)
+        self.assertNotIn(b"fixture_token_hidden", frames)
+
+    def test_slash_commands_reach_settings_without_letter_keys(self) -> None:
+        calls = self.root / "docker-calls"
+        descriptor = self.open_menu()
+        self.read_until(descriptor, "не настроена".encode())
+        before = calls.read_text()
+        # Набор в строке команд не спрашивает docker и не ждёт его.
+        os.write(descriptor, b"/")
+        self.read_until(descriptor, "/proxy".encode())
+        os.write(descriptor, b"v")
+        self.read_until(descriptor, b"> /v")
+        os.write(descriptor, b"m")
+        self.read_until(descriptor, b"> /vm")
+        self.assertEqual(calls.read_text(), before)
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "Настроить".encode())
+        state = self.root / ".v2-state/vm-09"
+        for name in ("resources", "upstream", "alias"):
+            self.addCleanup((state / name).unlink, missing_ok=True)
+        os.write(descriptor, b"\r")
+        result = self.read_until(descriptor, "Нажмите Enter".encode())
+        self.assertIn(b"FIXTURE_SETUP vm-09", result)
         os.write(descriptor, b"\r")
         self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"q")
+        # Настроенной ВМ /proxy меняет прокси на чистом кадре меню.
+        self.command(descriptor, b"proxy vm-09\r")
+        result = self.read_until(descriptor, "Нажмите Enter".encode())
+        self.assertIn(b"FIXTURE_ROUTE vm-proxy vm-09", result)
+        self.assertNotIn(LEAVE_SCREEN, result)
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, b"vm-09")
+        # Esc закрывает строку без действия, /quit выходит.
+        os.write(descriptor, b"/")
+        self.read_until(descriptor, "Enter выполнить".encode())
+        os.write(descriptor, b"\x1b")
+        self.read_until(descriptor, "/git /vm /proxy".encode())
+        self.command(descriptor, b"quit\r")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_vm_menu_repairs_setup_and_opens_claude_auth(self) -> None:
@@ -227,12 +329,13 @@ class AtriceScreenTest(unittest.TestCase):
         self.assertIn(b"FIXTURE_SETUP vm-09", result)
         os.write(descriptor, b"\r")
         self.read_until(descriptor, b"vm-09")
+        # Имя вводится в кадре меню и сразу видно в списке.
         os.write(descriptor, b"m")
-        self.read_until(descriptor, "Имя для списка".encode())
+        prompt = self.read_until(descriptor, "имя в списке".encode())
+        self.assertNotIn(LEAVE_SCREEN, prompt)
         os.write(descriptor, "Проверка Git\r".encode())
-        self.read_until(descriptor, "Нажмите Enter".encode())
-        os.write(descriptor, b"\r")
-        self.read_until(descriptor, "vm-09 (Проверка Git)".encode())
+        listed = self.read_until(descriptor, "vm-09 (Проверка Git)".encode())
+        self.assertNotIn("Нажмите Enter".encode(), listed)
         for key, target in ((b"e", b"vm-proxy"), (b"i", b"claude-auth")):
             os.write(descriptor, key)
             result = self.read_until(descriptor, "Нажмите Enter".encode())

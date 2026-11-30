@@ -227,5 +227,56 @@ check 'цель отказала' "$code" 1
 contains 'отказ просит указать сессию' 'Укажите живую сессию' "$work/out.log"
 missing 'ничего не запускалось' 'console.py' "$work/docker.log"
 
+printf '== vm-session-resume: точный разговор и его каталог ==\n'
+conversation=aaaaaaaa-1111-4111-8111-111111111111
+code=$(CONVERSATION=$conversation CONVERSATION_DIR=/home/agent/projects/atrice target vm-session-resume 1)
+check 'цель завершилась успешно' "$code" 0
+if grep -q "session.py open  *resume-$conversation $conversation /home/agent/projects/atrice\$" "$work/docker.log"; then
+    ok 'идентификатор и каталог дошли без изменений'
+else
+    bad 'возобновление не дошло до прямого входа с точным разговором'
+fi
+given=$(grep -o 'AGENT_DOCKER_SESSION_TOKEN=[0-9a-f]*' "$work/docker.log" | head -1 | cut -d= -f2)
+if grep -F -- '--release' "$work/docker.log" | grep -qF -- "$given"; then
+    ok 'реле возобновления освобождается тем же токеном'
+else
+    bad "освобождение не пришло с токеном «$given»"
+fi
+missing 'ВМ не поднималась' ' up ' "$work/docker.log"
+missing 'консоль не открывалась' 'console.py' "$work/docker.log"
+code=$(CONVERSATION='aaaa; rm -rf /' CONVERSATION_DIR=/w target vm-session-resume 1)
+check 'неверный идентификатор отказан' "$code" 1
+missing 'ничего не запускалось' 'session.py' "$work/docker.log"
+code=$(CONVERSATION=$conversation CONVERSATION_DIR=relative target vm-session-resume 1)
+check 'относительный каталог отказан' "$code" 1
+missing 'ничего не запускалось' 'session.py' "$work/docker.log"
+code=$(CONVERSATION=$conversation CONVERSATION_DIR=/w target vm-session-resume 0)
+check 'на остановленной ВМ цель отказала' "$code" 1
+missing 'ничего не запускалось' 'session.py' "$work/docker.log"
+
+printf '== vm-session-new: имя и идентификатор новой сессии ==\n'
+code=$(RESUME=claude-0123456789abcdef SESSION_ID=dddddddd-4444-4444-8444-444444444444 \
+    SESSION_TITLE='Аудит Git-шлюза' target vm-session-new 1)
+check 'цель завершилась успешно' "$code" 0
+contains 'идентификатор ушёл гостю' 'AGENT_DOCKER_SESSION_ID=dddddddd-4444-4444-8444-444444444444' "$work/docker.log"
+contains 'имя ушло гостю целиком' 'AGENT_DOCKER_SESSION_TITLE=Аудит Git-шлюза' "$work/docker.log"
+code=$(RESUME=claude-0123456789abcdef SESSION_ID='x; rm -rf /' target vm-session-new 1)
+check 'неверный идентификатор отказан' "$code" 1
+missing 'ничего не запускалось' 'session.py open' "$work/docker.log"
+code=$(RESUME=claude-0123456789abcdef SESSION_TITLE=$'a\nb' target vm-session-new 1)
+check 'имя с переводом строки отказано' "$code" 1
+code=$(RESUME=claude-0123456789abcdef SESSION_TITLE=чужое target vm-session-direct 1)
+check 'вход в существующую сессию не переименовывает' "$code" 0
+contains 'имя у входа пустое' 'AGENT_DOCKER_SESSION_TITLE= ' "$work/docker.log"
+
+printf '== vm-sessions-history: читающая цель ==\n'
+code=$(target vm-sessions-history 1)
+check 'цель завершилась успешно' "$code" 0
+contains 'история читается через sessions.py' 'sessions.py history' "$work/docker.log"
+missing 'ВМ не поднималась' ' up ' "$work/docker.log"
+missing 'консоль не открывалась' 'console.py' "$work/docker.log"
+code=$(target vm-sessions-history 0)
+check 'на остановленной ВМ цель отказала' "$code" 1
+
 printf '=== Итог: неудачных проверок %d ===\n' "$failures"
 test "$failures" -eq 0

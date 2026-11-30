@@ -1082,3 +1082,308 @@ class SeedInstallTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HistoryResponderTest(unittest.TestCase):
+    """Гостевой источник истории: только чтение и только метаданные."""
+
+    FIRST = 'aaaaaaaa-1111-4111-8111-111111111111'
+    SECOND = 'bbbbbbbb-2222-4222-8222-222222222222'
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.claude = self.directory / 'claude'
+        self.responder = load_responder()
+        self.responder.CLAUDE_DIR = str(self.claude)
+
+    def transcript(self, conversation, cwd, mtime, title=None, ai_title=None):
+        folder = self.claude / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', cwd)
+        folder.mkdir(parents=True, exist_ok=True)
+        records = [{'type': 'user', 'cwd': cwd, 'sessionId': conversation,
+                    'message': {'content': 'СЕКРЕТ переписки sk-ant-test'}}]
+        if ai_title:
+            records.append({'type': 'ai-title', 'aiTitle': ai_title, 'sessionId': conversation})
+        if title:
+            records.append({'type': 'custom-title', 'customTitle': 'старое', 'sessionId': conversation})
+            records.append({'type': 'custom-title', 'customTitle': title, 'sessionId': conversation})
+        path = folder / (conversation + '.jsonl')
+        path.write_text(''.join(json.dumps(record, ensure_ascii=False) + '\n' for record in records))
+        os.utime(path, (mtime, mtime))
+
+    def registry(self, conversation, pid, started, session):
+        folder = self.claude / 'sessions'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ('%d.json' % pid)).write_text(json.dumps(
+            {'pid': pid, 'sessionId': conversation, 'procStart': started,
+             'tmux': session + ':@4.%4', 'name': 'производное имя'}))
+
+    def test_two_same_names_are_told_apart_by_id_without_content(self):
+        self.transcript(self.FIRST, '/home/agent/projects/atrice', 2000, title='Аудит Git-шлюза',
+                        ai_title='заголовок по содержимому')
+        self.transcript(self.SECOND, '/home/agent/projects/atrice', 1000, title='Аудит Git-шлюза')
+        (self.claude / 'sessions').mkdir(parents=True)
+        reply = self.responder.answer({'op': 'history'})
+        self.assertIs(reply['ok'], True)
+        self.assertIs(reply['liveKnown'], True)
+        self.assertEqual([entry['id'] for entry in reply['history']], [self.FIRST, self.SECOND])
+        for entry in reply['history']:
+            self.assertEqual(set(entry), {'id', 'cwd', 'updated', 'name', 'status'})
+            self.assertEqual(entry['name'], 'Аудит Git-шлюза')
+            self.assertEqual(entry['status'], 'finished')
+        text = json.dumps(reply, ensure_ascii=False)
+        for secret in ('СЕКРЕТ', 'sk-ant', 'заголовок по содержимому', 'старое'):
+            self.assertNotIn(secret, text)
+
+    def test_live_conversation_is_tied_to_its_tmux_session(self):
+        self.transcript(self.FIRST, '/w', 2000)
+        self.transcript(self.SECOND, '/w', 1000)
+        started = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]
+        self.registry(self.FIRST, os.getpid(), started, 'claude-1111222233334444')
+        # Номер процесса тот же, но запущен он в другое время: запись умершего.
+        self.registry(self.SECOND, 1, '1', 'claude-5555666677778888')
+        entries = {entry['id']: entry for entry in self.responder.answer({'op': 'history'})['history']}
+        self.assertEqual(entries[self.FIRST]['status'], 'live')
+        self.assertEqual(entries[self.FIRST]['session'], 'claude-1111222233334444')
+        self.assertEqual(entries[self.SECOND]['status'], 'finished')
+
+    def test_old_claude_without_registry_reports_unknown(self):
+        self.transcript(self.FIRST, '/w', 2000)
+        reply = self.responder.answer({'op': 'history'})
+        self.assertIs(reply['liveKnown'], False)
+        self.assertEqual(reply['history'][0]['status'], 'unknown')
+
+    def test_missing_history_is_empty_not_failure(self):
+        reply = self.responder.answer({'op': 'history'})
+        self.assertEqual((reply['ok'], reply['history']), (True, []))
+
+    def test_unreadable_history_is_a_failure(self):
+        projects = self.claude / 'projects'
+        projects.mkdir(parents=True)
+        projects.chmod(0)
+        self.addCleanup(projects.chmod, 0o700)
+        if os.access(projects, os.R_OK):
+            self.skipTest('права не ограничивают этого пользователя')
+        reply = self.responder.answer({'op': 'history'})
+        self.assertEqual((reply['ok'], reply['error']), (False, 'history-unreadable'))
+
+    def test_history_does_not_need_tmux(self):
+        self.responder.version = lambda: None
+        self.assertIs(self.responder.answer({'op': 'history'})['ok'], True)
+
+    def test_transcript_without_cwd_is_skipped(self):
+        folder = self.claude / 'projects' / '-w'
+        folder.mkdir(parents=True)
+        (folder / (self.FIRST + '.jsonl')).write_text('{"type":"user"}\n')
+        (folder / 'not-a-conversation.jsonl').write_text('{"cwd":"/w"}\n')
+        reply = self.responder.answer({'op': 'history'})
+        self.assertEqual((reply['history'], reply['skipped']), ([], 1))
+
+
+class HistoryReaderTest(unittest.TestCase):
+    """Сторона контейнера: sessions.py history проверяет ответ гостя."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.guest = None
+
+    def tearDown(self):
+        if self.guest is not None:
+            self.guest.close()
+
+    def report(self, reply=None, socket_path=None):
+        if reply is not None:
+            self.guest = FakeGuest(self.directory, reply)
+            socket_path = self.guest.path
+        run = subprocess.run([sys.executable, '-I', str(READER), 'history'],
+                             capture_output=True, text=True, timeout=30,
+                             env=dict(os.environ, AGENT_DOCKER_CONTROL_SOCK=socket_path,
+                                      AGENT_DOCKER_CONTROL_DEADLINE='1'))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_old_guest_service_is_unsupported(self):
+        report = self.report({'ok': False, 'api': 1, 'error': 'unknown-op'})
+        self.assertEqual(report['state'], 'unsupported')
+        self.assertEqual(report['history'], [])
+
+    def test_missing_channel_is_old_image(self):
+        report = self.report(socket_path=os.path.join(self.directory, 'нет.sock'))
+        self.assertEqual(report['state'], 'old-image')
+
+    def test_entries_are_validated(self):
+        good = {'id': 'aaaaaaaa-1111-4111-8111-111111111111', 'cwd': '/w', 'updated': 5,
+                'status': 'finished', 'name': 'Аудит', 'message': 'текст'}
+        report = self.report({'ok': True, 'api': 1, 'liveKnown': True, 'history': [
+            good,
+            dict(good, cwd='/w\x1b[2J'),
+            dict(good, id='../../etc'),
+            dict(good, status='live', session='bad name'),
+        ]})
+        self.assertEqual(report['state'], 'history')
+        self.assertEqual(report['skipped'], 3)
+        self.assertEqual(report['history'], [{'id': good['id'], 'cwd': '/w', 'updated': 5,
+                                              'status': 'finished', 'session': '',
+                                              'name': 'Аудит'}])
+
+    def test_empty_history_has_its_own_state(self):
+        report = self.report({'ok': True, 'api': 1, 'liveKnown': True, 'history': []})
+        self.assertEqual(report['state'], 'no-history')
+
+
+class HistoryReviewTest(HistoryResponderTest):
+    """Регрессии хостового ревью: что и как служба истории читает."""
+
+    def run_limited(self, seconds=3):
+        """Ответ службы с пределом времени: специальный файл не должен вешать её."""
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(self.responder.answer({'op': 'history'})),
+                                  daemon=True)
+        thread.start()
+        thread.join(seconds)
+        self.assertFalse(thread.is_alive(), 'служба зависла на специальном файле')
+        return result
+
+    def test_links_out_of_storage_are_not_followed(self):
+        outside = self.directory / 'outside'
+        self.transcript(self.FIRST, '/w', 2000)
+        (self.claude / 'sessions').mkdir(parents=True)
+        # Каталог проекта — ссылка наружу, транскрипт — ссылка на чужой файл.
+        foreign = outside / 'projects' / '-x'
+        foreign.mkdir(parents=True)
+        (foreign / (self.SECOND + '.jsonl')).write_text(json.dumps({'cwd': '/x', 'sessionId': self.SECOND}) + '\n')
+        (self.claude / 'projects' / '-linked').symlink_to(foreign)
+        (self.claude / 'projects' / '-w' / ('cccccccc-3333-4333-8333-333333333333.jsonl')).symlink_to(
+            foreign / (self.SECOND + '.jsonl'))
+        reply = self.run_limited()
+        self.assertEqual([entry['id'] for entry in reply['history']], [self.FIRST])
+
+    def test_special_files_do_not_block(self):
+        self.transcript(self.FIRST, '/w', 2000)
+        os.mkfifo(self.claude / 'projects' / '-w' / (self.SECOND + '.jsonl'))
+        (self.claude / 'sessions').mkdir(parents=True)
+        os.mkfifo(self.claude / 'sessions' / '123.json')
+        reply = self.run_limited()
+        self.assertEqual([entry['id'] for entry in reply['history']], [self.FIRST])
+        self.assertIs(reply['liveKnown'], True)
+
+    def test_linked_registry_is_not_trusted(self):
+        self.transcript(self.FIRST, '/w', 2000)
+        elsewhere = self.directory / 'registry'
+        elsewhere.mkdir()
+        (self.claude / 'sessions').symlink_to(elsewhere)
+        reply = self.run_limited()
+        self.assertIs(reply['liveKnown'], False)
+
+    def test_descriptors_are_closed(self):
+        for index in range(20):
+            self.transcript('%08d-1111-4111-8111-111111111111' % index, '/w', 1000 + index, title='имя')
+        (self.claude / 'sessions').mkdir(parents=True)
+        before = len(os.listdir('/proc/self/fd'))
+        for _ in range(5):
+            self.run_limited()
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+
+    def test_name_survives_long_transcript(self):
+        self.transcript(self.FIRST, '/w', 2000, title='Аудит Git-шлюза')
+        path = self.claude / 'projects' / '-w' / (self.FIRST + '.jsonl')
+        with path.open('a') as handle:
+            for index in range(3000):
+                handle.write(json.dumps({'type': 'assistant', 'sessionId': self.FIRST,
+                                         'message': 'x' * 100}) + '\n')
+        os.utime(path, (2000, 2000))
+        reply = self.run_limited()
+        self.assertEqual(reply['history'][0]['name'], 'Аудит Git-шлюза')
+
+    def test_record_must_match_exact_conversation(self):
+        folder = self.claude / 'projects' / '-w'
+        folder.mkdir(parents=True)
+        (folder / (self.FIRST + '.jsonl')).write_text(
+            json.dumps({'type': 'user', 'cwd': '/w', 'sessionId': self.SECOND}) + '\n' +
+            json.dumps({'type': 'user', 'cwd': '/w'}) + '\n')
+        reply = self.run_limited()
+        self.assertEqual(reply['history'], [])
+
+    def test_reply_fits_protocol_limits(self):
+        (self.claude / 'sessions').mkdir(parents=True)
+        # Длинный путь не помещается в имя каталога, поэтому записи лежат в
+        # коротком: служба берёт каталог из записи, а не из имени папки.
+        folder = self.claude / 'projects' / '-long'
+        folder.mkdir(parents=True)
+
+        def write(conversation, cwd, mtime):
+            path = folder / (conversation + '.jsonl')
+            path.write_text(json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': conversation}) + '\n' +
+                            json.dumps({'type': 'custom-title', 'customTitle': 'я' * 48,
+                                        'sessionId': conversation}, ensure_ascii=False) + '\n')
+            os.utime(path, (mtime, mtime))
+
+        for index in range(50):
+            write('%08d-1111-4111-8111-111111111111' % index, '/' + 'd' * 1000, 1000 + index)
+        write(self.FIRST, '/' + 'l' * 1100, 5000)
+        reply = self.run_limited()
+        encoded = json.dumps(reply, ensure_ascii=False).encode()
+        self.assertLessEqual(len(encoded), self.responder.REPLY_BUDGET)
+        self.assertGreater(reply.get('truncated', 0), 0)
+        self.assertNotIn(self.FIRST, [entry['id'] for entry in reply['history']])
+        self.assertGreaterEqual(reply['skipped'], 1)
+
+
+class HistoryReviewTwoTest(HistoryResponderTest):
+    """Повторное ревью: продолжение просмотра имени и предел пути в байтах."""
+
+    def test_name_scan_continues_over_requests(self):
+        self.responder.SCAN_BUDGET = 4096
+        self.responder.TAIL_LIMIT = 1024
+        self.responder.TITLE_CACHE.clear()
+        self.transcript(self.FIRST, '/w', 2000, title='Аудит Git-шлюза')
+        path = self.claude / 'projects' / '-w' / (self.FIRST + '.jsonl')
+        with path.open('a') as handle:
+            for _ in range(200):
+                handle.write(json.dumps({'type': 'assistant', 'sessionId': self.FIRST,
+                                         'message': 'x' * 100}) + '\n')
+        os.utime(path, (2000, 2000))
+        size = path.stat().st_size
+        self.assertGreater(size, 4 * self.responder.SCAN_BUDGET)
+        seen = []
+        for _ in range(12):
+            reply = self.responder.answer({'op': 'history'})
+            seen.append(reply['history'][0]['name'])
+        # Имя стоит в начале: его находит уже первый запрос, а дальнейшие
+        # дочитывают файл до конца, не теряя его.
+        self.assertEqual(seen[0], 'Аудит Git-шлюза')
+        self.assertEqual(set(seen), {'Аудит Git-шлюза'})
+        key = (path.stat().st_dev, path.stat().st_ino)
+        self.assertEqual(self.responder.TITLE_CACHE[key][0], size)
+
+    def test_later_name_found_after_budget_runs_out(self):
+        self.responder.SCAN_BUDGET = 4096
+        self.responder.TAIL_LIMIT = 1024
+        self.responder.TITLE_CACHE.clear()
+        self.transcript(self.FIRST, '/w', 2000)
+        path = self.claude / 'projects' / '-w' / (self.FIRST + '.jsonl')
+        with path.open('a') as handle:
+            for _ in range(60):
+                handle.write(json.dumps({'type': 'assistant', 'sessionId': self.FIRST,
+                                         'message': 'x' * 100}) + '\n')
+            handle.write(json.dumps({'type': 'custom-title', 'customTitle': 'Позднее имя',
+                                     'sessionId': self.FIRST}, ensure_ascii=False) + '\n')
+            for _ in range(60):
+                handle.write(json.dumps({'type': 'assistant', 'sessionId': self.FIRST,
+                                         'message': 'x' * 100}) + '\n')
+        os.utime(path, (2000, 2000))
+        names = [self.responder.answer({'op': 'history'})['history'][0]['name'] for _ in range(6)]
+        self.assertEqual(names[0], '')
+        self.assertEqual(names[-1], 'Позднее имя')
+
+    def test_path_limit_is_utf8_bytes(self):
+        folder = self.claude / 'projects' / '-c'
+        folder.mkdir(parents=True)
+        (self.claude / 'sessions').mkdir(parents=True)
+        (folder / (self.FIRST + '.jsonl')).write_text(json.dumps(
+            {'type': 'user', 'cwd': '/' + 'ж' * 600, 'sessionId': self.FIRST}, ensure_ascii=False) + '\n')
+        (folder / (self.SECOND + '.jsonl')).write_text(json.dumps(
+            {'type': 'user', 'cwd': '/' + 'ж' * 500, 'sessionId': self.SECOND}, ensure_ascii=False) + '\n')
+        reply = self.responder.answer({'op': 'history'})
+        self.assertEqual([entry['id'] for entry in reply['history']], [self.SECOND])
+        self.assertEqual(reply['skipped'], 1)

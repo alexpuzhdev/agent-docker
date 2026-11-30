@@ -27,7 +27,11 @@ func typeKeys(t *testing.T, typed ...string) {
 		position++
 		return key, nil
 	}
-	t.Cleanup(func() { readMenuKey = saved })
+	// Клавиши нажимаются после опроса, когда экран их уже ждёт: пока опрос
+	// идёт, ввода нет. Прерывание опроса проверяется в activity_test.go.
+	savedReady := inputReady
+	inputReady = func(time.Duration) bool { time.Sleep(time.Millisecond); return false }
+	t.Cleanup(func() { readMenuKey = saved; inputReady = savedReady })
 }
 
 // runningGuest готовит проект с одним запущенным гостем и отчётом канала.
@@ -518,8 +522,10 @@ func TestDirectPathOpensSessionsWithBusySerial(t *testing.T) {
 		expected string
 		session  string
 	}{
-		{"новая сессия прямым путём", directReady, []string{"a"}, "vm-session-new", ""},
-		{"новая сессия по русской ф", directReady, []string{"ф"}, "vm-session-new", ""},
+		// Прямым путём a сначала спрашивает имя; Enter — без имени, а имя
+		// сессии tmux теперь даёт CLI вместе с идентификатором разговора.
+		{"новая сессия прямым путём", directReady, []string{"a"}, "vm-session-new", "claude-*"},
+		{"новая сессия по русской ф", directReady, []string{"ф"}, "vm-session-new", "claude-*"},
 		{"подключённая сессия прямым путём", directReady, []string{"\r"},
 			"vm-session-direct", "20261123T0915-9f3c"},
 		{"без прямого пути — через консоль", directAbsent, []string{"a"}, "vm-session-claude", ""},
@@ -534,11 +540,16 @@ func TestDirectPathOpensSessionsWithBusySerial(t *testing.T) {
 			fakeShell(t, root, shellBusy)
 			fakeDirect(t, root, test.direct)
 			typeKeys(t, test.keys...)
+			typeInput(t, "\r")
 			output := &strings.Builder{}
 			console := streams{output: output, errors: io.Discard}
 			target, session, err := sessionsScreen(root, "vm-01", console, quiet)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if test.session == "claude-*" && tmuxSessionName.MatchString(session) &&
+				strings.HasPrefix(session, "claude-") {
+				session = test.session
 			}
 			if target != test.expected || session != test.session {
 				t.Fatalf("выбрана цель %q сессии %q, ожидались %q и %q",

@@ -15,6 +15,7 @@ Serial-консоли в стенде нет вовсе: её сокет соз�
 """
 import importlib.util
 import json
+import re
 import os
 import pty
 import select
@@ -36,6 +37,9 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 RESPONDER = ROOT / 'v2' / 'session-responder.py'
+# Служба прямого входа сборки 0.1.0 как есть: так проверяется, что новый
+# хост не принимает её молчаливое согласие за поддержку новых операций.
+RESPONDER_010 = ROOT / 'v2' / 'tests' / 'fixtures' / 'session-responder-0.1.0.py'
 HOST = ROOT / 'v2' / 'session.py'
 FRAME_DATA = 1
 FRAME_CONTROL = 2
@@ -59,18 +63,130 @@ names = registry.read_text().split() if registry.exists() else []
 def known(name):
     return name in names
 
+# Точные идентификаторы сессий, как у настоящего tmux: «$» и номер, который
+# не переиспользуется. Строка файла ids — «$N имя», последняя для имени — её.
+ids_file = work / 'ids'
+
+def id_of(name):
+    found = None
+    for row in (ids_file.read_text().splitlines() if ids_file.exists() else []):
+        identifier, _, owner = row.partition(' ')
+        if owner == name:
+            found = identifier
+    return found if known(name) else None
+
+def remember(name):
+    counter = work / 'next-id'
+    number = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(number + 1))
+    ids_file.open('a').write('$%d %s\\n' % (number, name))
+    return '$%d' % number
+
+def resolve(target):
+    """Имя живой сессии по цели «=имя» или «$N»; None — такой нет."""
+    if target.startswith('$'):
+        return next((name for name in names if id_of(name) == target), None)
+    target = target[1:] if target.startswith('=') else target
+    return target if known(target) else None
+
 if 'show-options' in sys.argv:
     raise SystemExit(0 if (work / 'server').exists() else 1)
 
-if 'has-session' in sys.argv:
-    target = sys.argv[-1].lstrip('=')
-    raise SystemExit(0 if known(target) else 1)
+if 'list-sessions' in sys.argv:
+    # Опрос имён сессий; файл list-fails изображает сбой сервера tmux.
+    if (work / 'list-fails').exists():
+        sys.stderr.write('server exited unexpectedly\\n')
+        raise SystemExit(1)
+    # Формат как у настоящего: с #{session_id} — «$N имя», иначе только имя.
+    with_id = '#{session_id} #{session_name}' in sys.argv
+    sys.stdout.write(''.join(('%s %s' % (id_of(name), name) if with_id else name) + '\\n'
+                             for name in names))
+    raise SystemExit(0)
 
-if 'new-session' not in sys.argv:
+if 'has-session' in sys.argv:
+    raise SystemExit(0 if resolve(sys.argv[-1]) else 1)
+
+def spawn_agent(name):
+    # Сессия с живущим в ней агентом: он переживает уход клиента. Как у
+    # настоящего сервера tmux, у агента нет каналов вызвавшего процесса.
+    agent = os.fork()
+    if agent == 0:
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(devnull, descriptor)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        while True:
+            time.sleep(3600)
+    (work / ('agent-%s.pid' % name)).write_text(str(agent))
+    names.append(name)
+    registry.write_text('\\n'.join(names) + '\\n')
+    return remember(name)
+
+if 'list-clients' in sys.argv:
+    target = resolve(sys.argv[sys.argv.index('-t') + 1])
+    clients = work / 'clients'
+    for row in (clients.read_text().splitlines() if clients.exists() else []):
+        owner, _, tty_name = row.partition(' ')
+        if owner == target:
+            sys.stdout.write(tty_name + '\\n')
+    raise SystemExit(0)
+
+if 'new-session' in sys.argv and '-d' in sys.argv:
+    # Атомарное создание без подключения. Файл occupy-before-create
+    # изображает гонку: имя заняли между проверкой службы и созданием.
+    name = sys.argv[sys.argv.index('-s') + 1]
+    if (work / 'occupy-before-create').exists() and not known(name):
+        spawn_agent(name)
+    if known(name):
+        sys.stderr.write('duplicate session: %s\\n' % name)
+        raise SystemExit(1)
+    identifier = spawn_agent(name)
+    if '-P' in sys.argv:
+        sys.stdout.write(identifier + '\\n')
+    raise SystemExit(0)
+
+attaching = 'attach-session' in sys.argv
+if not attaching and 'new-session' not in sys.argv:
     raise SystemExit('подставной tmux такого не умеет: %s' % sys.argv[1:])
 
-name = sys.argv[sys.argv.index('-s') + 1]
-if not known(name):
+if attaching:
+    # Подключение без создания. Файл vanish-before-attach изображает
+    # обратную гонку: подтверждённая сессия исчезла перед подключением.
+    target = sys.argv[sys.argv.index('-t') + 1]
+    name = resolve(target)
+    if (work / 'vanish-before-attach').exists() and name:
+        names.remove(name)
+        registry.write_text(''.join(item + '\\n' for item in names))
+    if (work / 'replace-before-attach').exists() and name:
+        # Имя освободили и тут же заняли заново: у новой сессии другой
+        # идентификатор, и вход по прежнему не должен в неё попасть.
+        os.kill(int((work / ('agent-%s.pid' % name)).read_text()), signal.SIGKILL)
+        names.remove(name)
+        spawn_agent(name)
+    name = resolve(target)
+    if not name:
+        sys.stderr.write("can't find session: %s\\n" % target)
+        raise SystemExit(1)
+    if (work / 'client-fails').exists():
+        # Сессия жива, а клиент вышел сам, не подключившись.
+        sys.stderr.write('open terminal failed\\n')
+        raise SystemExit(1)
+    (work / 'clients').open('a').write('%s %s\\n' % (name, os.ttyname(0)))
+    swap = work / 'swap-owner-on-attach'
+    if swap.exists():
+        # Третья гонка: пока шло подключение, владельца в реестре не стало.
+        Path(swap.read_text().strip()).unlink(missing_ok=True)
+    first = '[подключена %s]\\r\\n' % name
+else:
+    name = sys.argv[sys.argv.index('-s') + 1]
+    if (work / 'vanish-before-attach').exists() and known(name):
+        # Та же гонка для new-session -A: сессии не стало до подключения.
+        names.remove(name)
+        registry.write_text(''.join(item + '\\n' for item in names))
+if attaching:
+    pass
+elif not known(name):
     # Сессия с живущим в ней агентом: он переживает уход клиента.
     agent = os.fork()
     if agent == 0:
@@ -81,6 +197,7 @@ if not known(name):
     (work / ('agent-%s.pid' % name)).write_text(str(agent))
     names.append(name)
     registry.write_text('\\n'.join(names) + '\\n')
+    remember(name)
     first = '[создана %s]\\r\\n' % name
 else:
     first = '[подключена %s]\\r\\n' % name
@@ -101,7 +218,17 @@ def attach_note(add):
     path.write_text('\\n'.join(names) + ('\\n' if names else ''))
 
 
+def forget_client():
+    # Имена pty переиспользуются: ушедший клиент не должен подтверждать чужой.
+    clients = work / 'clients'
+    if attaching and clients.exists():
+        mine = '%s %s' % (name, os.ttyname(0))
+        rows = [row for row in clients.read_text().splitlines() if row != mine]
+        clients.write_text(''.join(row + '\\n' for row in rows))
+
+
 def hangup(number, frame):
+    forget_client()
     attach_note(False)
     (work / 'client.log').open('a').write('hup %s\\n' % name)
     raise SystemExit(0)
@@ -120,6 +247,7 @@ while True:
     except (OSError, InterruptedError):
         continue
     if not data:
+        forget_client()
         break
     if data == b'MOUSE':
         os.write(sys.stdout.fileno(), b'\\x1b[?7;10')
@@ -142,10 +270,14 @@ class Bridge:
         self.master, self.slave = pty.openpty()
         for descriptor in (self.master, self.slave):
             tty.setraw(descriptor)
+        # Без блокировки: иначе pump, пишущий в pty, который служба перестала
+        # читать, повис бы в write и не заметил stop.
+        os.set_blocking(self.master, False)
         self.device = os.ttyname(self.slave)
         self.stop = threading.Event()
         self.link = None
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.server = threading.Thread(target=self.serve, daemon=True)
+        self.server.start()
 
     def serve(self):
         # Соединения обслуживаются по одному, как и у порта virtio: второй
@@ -158,6 +290,7 @@ class Bridge:
                 continue
             except OSError:
                 return
+            link.setblocking(False)
             self.link = link
             closed = threading.Event()
             threads = [threading.Thread(target=self.pump, args=(link, closed), daemon=True),
@@ -179,15 +312,30 @@ class Bridge:
                 continue
             try:
                 data = link.recv(65536)
+            except BlockingIOError:
+                continue
             except OSError:
                 break
             if not data:
                 break
-            try:
-                os.write(self.master, data)
-            except OSError:
+            if not self.write_all(data, closed):
                 break
         closed.set()
+
+    def write_all(self, data, closed):
+        """Пишет в pty частями, пока не остановили: в write не зависает."""
+        while data:
+            if self.stop.is_set() or closed.is_set():
+                return False
+            if not select.select([], [self.master], [], 0.2)[1]:
+                continue
+            try:
+                data = data[os.write(self.master, data):]
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+        return True
 
     def drain(self, link, closed):
         while not (self.stop.is_set() or closed.is_set()):
@@ -196,18 +344,41 @@ class Bridge:
                 continue
             try:
                 data = os.read(self.master, 65536)
+            except BlockingIOError:
+                continue
             except OSError:
                 break
             if not data:
                 break
-            try:
-                link.sendall(data)
-            except OSError:
+            while data and not (self.stop.is_set() or closed.is_set()):
+                if not select.select([], [link], [], 0.2)[1]:
+                    continue
+                try:
+                    data = data[link.send(data):]
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    closed.set()
+            if data:
                 break
         closed.set()
 
     def close(self):
+        """Останавливает мост и только потом закрывает его дескрипторы.
+
+        Раньше дескрипторы закрывались, пока потоки pump и drain ещё крутились
+        в своих select. Освободившийся номер тут же получал мост или сокет
+        следующего теста, и поток старого моста читал из него чужие байты:
+        запрос пропадал по дороге, служба ждала его в fill, а тест падал
+        «служба не ответила». Потоки замечают stop не позже чем за 0,2 с:
+        ни чтение, ни запись в них не блокируются. Если поток всё же не
+        остановился, дескрипторы не закрываются вовсе — утечка лучше чужих
+        байтов, — а тест падает с понятной причиной.
+        """
         self.stop.set()
+        self.server.join(timeout=5)
+        if self.server.is_alive():
+            raise AssertionError('мост не остановился: дескрипторы оставлены открытыми')
         for closing in (self.listener, self.link):
             try:
                 if closing:
@@ -240,19 +411,35 @@ class DirectSessionTest(unittest.TestCase):
         self.bridge = None
         self.responder = None
 
-    def start_guest(self, timeout='5', server=True):
-        """Поднимает мост и настоящую гостевую службу на его устройстве."""
+    def start_guest(self, timeout='5', server=True, responder=RESPONDER, *, tmux=None,
+                    environment=None, without_login_tty=False):
+        """Поднимает мост и настоящую гостевую службу на его устройстве.
+
+        without_login_tty запускает службу так, будто у Python нет
+        os.login_tty (он появился только в 3.11): хост может гонять стенд на
+        интерпретаторе старше гостевого.
+        """
         if server:
             (self.state / 'server').touch()
         self.bridge = Bridge(self.socket_path)
         self.addCleanup(self.bridge.close)
+        command = [sys.executable, '-I', str(responder)]
+        if without_login_tty:
+            command = [sys.executable, '-I', '-c',
+                       'import os, runpy, sys\n'
+                       'if hasattr(os, "login_tty"): del os.login_tty\n'
+                       'sys.argv = [sys.argv[1]]\n'
+                       'runpy.run_path(sys.argv[0], run_name="__main__")\n',
+                       str(responder)]
         self.responder = subprocess.Popen(
-            [sys.executable, '-I', str(RESPONDER)],
+            command,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=dict(os.environ, AGENT_DOCKER_SESSION_PORT=self.bridge.device,
-                     AGENT_DOCKER_TMUX=str(self.tmux),
+            env=dict(environment or os.environ, AGENT_DOCKER_SESSION_PORT=self.bridge.device,
+                     AGENT_DOCKER_TMUX=str(tmux or self.tmux),
                      AGENT_DOCKER_TMUX_SOCKET_PATH=str(self.state / 'atrice'),
                      AGENT_DOCKER_SESSION_TIMEOUT=timeout,
+                     AGENT_DOCKER_CLAUDE_DIR=str(self.work / 'claude'),
+                     AGENT_DOCKER_CLAUDE=str(self.claude_stub()),
                      FAKE_TMUX_STATE=str(self.state)))
         self.addCleanup(self.responder.stdout.close)
         self.addCleanup(self.stop_guest)
@@ -271,16 +458,26 @@ class DirectSessionTest(unittest.TestCase):
     def environment(self):
         return dict(os.environ, AGENT_DOCKER_SESSION_SOCKET=self.socket_path)
 
-    def open_session(self, name, token='', *, mouse='app'):
+    def claude_stub(self, flags=('--name', '--session-id', '--resume')):
+        """Подставной claude: только справка с перечнем флагов."""
+        stub = self.work / 'claude-stub'
+        if not stub.exists():
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" ' +
+                            ' '.join(shlex.quote('  %s <value>' % flag) for flag in flags) + '\n')
+            stub.chmod(0o755)
+        return stub
+
+    def open_session(self, name, token='', *, mouse='app', resume=(), extra=None):
         """Запускает хостовую половину на своём pty."""
         terminal, child = pty.openpty()
         self.resize(terminal, 40, 120)
         values = self.environment()
+        values.update(extra or {})
         values['AGENT_DOCKER_CONSOLE_MOUSE'] = mouse
         if token:
             values['AGENT_DOCKER_SESSION_TOKEN'] = token
         process = subprocess.Popen(
-            [sys.executable, '-E', '-s', str(HOST), 'open', '', name],
+            [sys.executable, '-E', '-s', str(HOST), 'open', '', name, *resume],
             stdin=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=values)
         os.close(child)
@@ -586,6 +783,455 @@ class DirectSessionTest(unittest.TestCase):
                           ('операция не поддержана', 'версия протокола не та'), answer)
         self.assertEqual((self.state / 'argv.log').read_text().splitlines(), calls)
 
+    def conversation(self, conversation, cwd):
+        """Транскрипт разговора там, где его держит Claude Code."""
+        folder = self.work / 'claude' / 'projects' / ''.join(
+            ch if ch.isascii() and ch.isalnum() else '-' for ch in cwd)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / (conversation + '.jsonl')).write_text(
+            json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': conversation,
+                        'message': 'текст переписки'}) + '\n')
+        (self.work / 'claude' / 'sessions').mkdir(parents=True, exist_ok=True)
+
+    def register(self, conversation, pid, session):
+        """Запись реестра живого Claude Code для процесса pid."""
+        started = Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[19]
+        (self.work / 'claude' / 'sessions' / ('%d.json' % pid)).write_text(json.dumps(
+            {'pid': pid, 'sessionId': conversation, 'procStart': started,
+             'tmux': session + ':@1.%1'}))
+
+    def test_resume_runs_exact_conversation_in_its_directory(self):
+        """Возобновление: claude --resume с точным ID в каталоге разговора.
+
+        Повторный вход подключается к той же сессии, а не запускает второй
+        claude --resume; разговор, идущий в другой сессии, не дублируется.
+        """
+        self.start_guest()
+        conversation = 'aaaaaaaa-1111-4111-8111-111111111111'
+        cwd = self.work / 'projects' / 'atrice.audit'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        name = 'resume-' + conversation
+        process, terminal = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        socket_path = str(self.state / 'atrice')
+        calls = (self.state / 'argv.log').read_text().splitlines()
+        # Создание без -A, затем подключение без создания — по точному
+        # идентификатору созданной сессии, а не по имени.
+        self.assertIn('-N -S %s new-session -d -P -F #{session_id} -s %s -x 120 -y 40 -c %s '
+                      '-- claude --resume %s' % (socket_path, name, cwd, conversation), calls)
+        self.assertIn('-N -S %s attach-session -t $0' % socket_path, calls)
+        self.assertFalse([call for call in calls if 'new-session -A' in call])
+        # Повторный вход, пока разговор идёт в этой же сессии: подключение
+        # к той же сессии по её идентификатору.
+        agent = int(next(self.state.glob('agent-*.pid')).read_text())
+        self.register(conversation, agent, name)
+        again, terminal = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(again, ('[подключена %s]' % name).encode())
+        self.assertEqual(self.sessions(), [name])
+        os.write(terminal, b'\x1d')
+        self.assertEqual(again.wait(timeout=15), 0)
+        calls = (self.state / 'argv.log').read_text().splitlines()
+        self.assertEqual(calls.count('-N -S %s attach-session -t $0' % socket_path), 2)
+        # Тот же разговор идёт в другой сессии: второго запуска нет.
+        self.register(conversation, agent, 'claude-1111222233334444')
+        before = (self.state / 'argv.log').read_text()
+        refused, _ = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(refused, 'уже идёт в сессии claude-1111222233334444'.encode())
+        self.assertEqual(refused.wait(timeout=15), 1)
+        self.assertNotIn('new-session', (self.state / 'argv.log').read_text()[len(before):])
+        self.assertSerialUntouched()
+
+    def test_resume_refuses_mismatched_requests(self):
+        """Идентификатор, имя и каталог сверяются гостем до запуска tmux."""
+        self.start_guest()
+        conversation = 'bbbbbbbb-2222-4222-8222-222222222222'
+        cwd = self.work / 'projects' / 'one'
+        cwd.mkdir(parents=True)
+        other = self.work / 'projects' / 'two'
+        other.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        name = 'resume-' + conversation
+        cases = [
+            ({'session': name, 'resume': 'not-an-id', 'cwd': str(cwd)}, 'идентификатор разговора не подходит'),
+            ({'session': 'claude-1111222233334444', 'resume': conversation, 'cwd': str(cwd)},
+             'имя сессии возобновления не совпадает'),
+            ({'session': name, 'resume': conversation, 'cwd': str(other)}, 'не подтверждён'),
+            ({'session': name, 'resume': conversation, 'cwd': 'relative'}, 'каталог разговора не подходит'),
+        ]
+        for request, error in cases:
+            answer = self.ask(dict({'api': 1, 'op': 'resume'}, **request))
+            self.assertIs(answer.get('ok'), False, answer)
+            self.assertIn(error, answer.get('error', ''))
+        # Каталог разговора удалён: это объясняется, а не запускается где придётся.
+        cwd.rmdir()
+        answer = self.ask({'api': 1, 'op': 'resume', 'session': name, 'resume': conversation,
+                           'cwd': str(cwd)})
+        self.assertIn('рабочего каталога разговора больше нет', answer.get('error', ''))
+        self.assertNotIn('new-session', (self.state / 'argv.log').read_text())
+        # Поля возобновления в open — отказ, а не молчаливый новый разговор.
+        answer = self.ask({'api': 1, 'op': 'open', 'session': name, 'resume': conversation,
+                           'cwd': str(other)})
+        self.assertIn('нужны resume или create', answer.get('error', ''))
+
+    def test_new_session_gets_native_name_and_exact_id(self):
+        """Новая сессия: claude --session-id и --name, имя — одним аргументом."""
+        self.start_guest()
+        name = 'claude-0123456789abcdef'
+        created = 'dddddddd-4444-4444-8444-444444444444'
+        process, terminal = self.open_session(name, extra={
+            'AGENT_DOCKER_SESSION_ID': created, 'AGENT_DOCKER_SESSION_TITLE': '-Аудит Git-шлюза'})
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        calls = (self.state / 'argv.log').read_text().splitlines()
+        self.assertIn('-N -S %s new-session -d -P -F #{session_id} -s %s -x 120 -y 40 -- claude '
+                      '--session-id=%s --name=-Аудит Git-шлюза' % (self.state / 'atrice', name, created),
+                      calls)
+
+    def test_old_claude_without_flags_starts_plain(self):
+        """Claude без --name и --session-id запускается как прежде, без флагов."""
+        self.claude_stub(flags=('--resume',))
+        self.start_guest()
+        name = 'claude-fedcba9876543210'
+        process, terminal = self.open_session(name, extra={
+            'AGENT_DOCKER_SESSION_ID': 'dddddddd-4444-4444-8444-444444444444',
+            'AGENT_DOCKER_SESSION_TITLE': 'Аудит'})
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        self.assertIn('-N -S %s new-session -d -P -F #{session_id} -s %s -x 120 -y 40 -- claude'
+                      % (self.state / 'atrice', name),
+                      (self.state / 'argv.log').read_text().splitlines())
+
+    def test_bad_name_or_id_is_refused_before_tmux(self):
+        self.start_guest()
+        for request, error in (
+                ({'title': 'a\x1b[2J'}, 'имя сессии не подходит'),
+                ({'title': 'я' * 49}, 'имя сессии не подходит'),
+                ({'conversation': '../x'}, 'идентификатор новой сессии не подходит')):
+            answer = self.ask(dict({'api': 1, 'op': 'create', 'session': 'claude-0000111122223333'},
+                                   **request))
+            self.assertIs(answer.get('ok'), False, answer)
+            self.assertEqual(answer.get('error'), error)
+        self.assertNotIn('new-session', (self.state / 'argv.log').read_text())
+
+    # --- Регрессии хостового ревью -----------------------------------------
+
+    def argv_log(self):
+        path = self.state / 'argv.log'
+        return path.read_text() if path.exists() else ''
+
+    def test_old_service_refuses_resume_before_starting(self):
+        """Служба 0.1.0: обычный вход работает, resume отказан до запуска."""
+        self.start_guest(responder=RESPONDER_010)
+        conversation = 'aaaaaaaa-1111-4111-8111-111111111111'
+        cwd = self.work / 'projects' / 'one'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        plain = 'claude-1111222233334444'
+        process, terminal = self.open_session(plain)
+        self.read_until(process, ('[создана %s]' % plain).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        before = self.argv_log()
+        refused, _ = self.open_session('resume-' + conversation, resume=(conversation, str(cwd)))
+        self.read_until(refused, 'не умеет продолжать разговоры'.encode())
+        self.assertEqual(refused.wait(timeout=15), 1)
+        self.assertNotIn('new-session', self.argv_log()[len(before):])
+
+    def test_old_service_create_does_not_claim_name(self):
+        """Служба 0.1.0 не знает имени и ID: хост говорит это прямо."""
+        self.start_guest(responder=RESPONDER_010)
+        name = 'claude-0123456789abcdef'
+        process, terminal = self.open_session(name, extra={
+            'AGENT_DOCKER_SESSION_ID': 'dddddddd-4444-4444-8444-444444444444',
+            'AGENT_DOCKER_SESSION_TITLE': 'Аудит'})
+        output = self.read_until(process, ('[создана %s]' % name).encode())
+        self.assertIn('имя и идентификатор не переданы'.encode(), output)
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+
+    def test_resume_checks_transcript_record_not_folder_key(self):
+        """Ключ каталога совпадает у разных путей: решает запись транскрипта."""
+        self.start_guest()
+        conversation = 'bbbbbbbb-2222-4222-8222-222222222222'
+        real = self.work / 'w' / 'a.b'
+        twin = self.work / 'w' / 'a-b'
+        real.mkdir(parents=True)
+        twin.mkdir(parents=True)
+        self.conversation(conversation, str(real))
+        name = 'resume-' + conversation
+        answer = self.ask({'api': 1, 'op': 'resume', 'session': name, 'resume': conversation,
+                           'cwd': str(twin)})
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('не подтверждён', answer.get('error', ''))
+        # Запись с чужим sessionId в файле с нашим именем — тоже не подтверждение.
+        other = 'cccccccc-3333-4333-8333-333333333333'
+        folder = self.work / 'claude' / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(real))
+        (folder / (other + '.jsonl')).write_text(json.dumps(
+            {'type': 'user', 'cwd': str(real), 'sessionId': conversation}) + '\n')
+        answer = self.ask({'api': 1, 'op': 'resume', 'session': 'resume-' + other, 'resume': other,
+                           'cwd': str(real)})
+        self.assertIn('не подтверждён', answer.get('error', ''))
+        # Недоступный транскрипт: подтверждения нет, отказ.
+        transcript = folder / (conversation + '.jsonl')
+        transcript.chmod(0)
+        self.addCleanup(transcript.chmod, 0o600)
+        if not os.access(transcript, os.R_OK):
+            answer = self.ask({'api': 1, 'op': 'resume', 'session': name, 'resume': conversation,
+                               'cwd': str(real)})
+            self.assertIn('не подтверждён', answer.get('error', ''))
+        self.assertNotIn('new-session', self.argv_log())
+
+    def test_resume_needs_confirmed_ownership(self):
+        """Без реестра и при занятом имени с неизвестной связью — отказ."""
+        self.start_guest()
+        conversation = 'eeeeeeee-5555-4555-8555-555555555555'
+        cwd = self.work / 'projects' / 'own'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        name = 'resume-' + conversation
+        request = {'api': 1, 'op': 'resume', 'session': name, 'resume': conversation, 'cwd': str(cwd)}
+        registry = self.work / 'claude' / 'sessions'
+        registry.rmdir()
+        answer = self.ask(request)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('нельзя подтвердить', answer.get('error', ''))
+        registry.mkdir()
+        # Опрос tmux отказал: работающий разговор не исключён.
+        (self.state / 'list-fails').touch()
+        answer = self.ask(request)
+        self.assertIn('tmux', answer.get('error', ''))
+        (self.state / 'list-fails').unlink()
+        # Имя уже занято, а реестр не связывает его с разговором.
+        (self.state / 'sessions').write_text(name + '\n')
+        answer = self.ask(request)
+        self.assertIn('связь с разговором не подтверждена', answer.get('error', ''))
+        self.assertNotIn('new-session', self.argv_log())
+
+    def test_resume_reattaches_by_confirmed_id(self):
+        """Повторный вход по подтверждённому реестром ID подключает, не дублирует."""
+        self.start_guest()
+        conversation = 'ffffffff-6666-4666-8666-666666666666'
+        cwd = self.work / 'projects' / 'again'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        name = 'resume-' + conversation
+        process, terminal = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        agent = int(next(self.state.glob('agent-*.pid')).read_text())
+        self.register(conversation, agent, name)
+        again, terminal = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(again, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(again.wait(timeout=15), 0)
+        # Создана одна сессия, подключений два: второго claude нет.
+        self.assertEqual(self.argv_log().count('new-session'), 1)
+        self.assertEqual(self.argv_log().count('attach-session'), 2)
+        self.assertEqual(self.sessions(), [name])
+
+    def test_resume_rejects_special_and_linked_transcripts(self):
+        """Ссылка вместо транскрипта и FIFO не читаются и не блокируют службу."""
+        self.start_guest()
+        conversation = '99999999-7777-4777-8777-777777777777'
+        cwd = self.work / 'projects' / 'special'
+        cwd.mkdir(parents=True)
+        folder = self.work / 'claude' / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(cwd))
+        folder.mkdir(parents=True)
+        (self.work / 'claude' / 'sessions').mkdir(parents=True, exist_ok=True)
+        outside = self.work / 'outside.jsonl'
+        outside.write_text(json.dumps({'cwd': str(cwd), 'sessionId': conversation}) + '\n')
+        (folder / (conversation + '.jsonl')).symlink_to(outside)
+        request = {'api': 1, 'op': 'resume', 'session': 'resume-' + conversation,
+                   'resume': conversation, 'cwd': str(cwd)}
+        self.assertIn('не подтверждён', self.ask(request).get('error', ''))
+        (folder / (conversation + '.jsonl')).unlink()
+        os.mkfifo(folder / (conversation + '.jsonl'))
+        started = time.monotonic()
+        self.assertIn('не подтверждён', self.ask(request, timeout=5).get('error', ''))
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertNotIn('new-session', self.argv_log())
+
+    def test_long_path_is_refused_with_clear_message(self):
+        """Путь длиннее предела протокола отказан понятно, до службы."""
+        self.start_guest()
+        conversation = 'abababab-8888-4888-8888-888888888888'
+        refused, _ = self.open_session('resume-' + conversation,
+                                       resume=(conversation, '/' + 'x' * 1100))
+        self.read_until(refused, 'длиннее'.encode())
+        self.assertEqual(refused.wait(timeout=15), 1)
+
+    def test_output_sent_with_acknowledgement_is_shown_at_once(self):
+        """Вывод, пришедший одним куском с ok, показывается сразу."""
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(self.socket_path)
+        server.listen(1)
+        self.addCleanup(server.close)
+        hold = threading.Event()
+
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                data = connection.recv(65536)
+                length = struct.unpack('>BI', data[:5])[1]
+                label = json.loads(data[5:5 + length]).get('id')
+                ok = json.dumps({'api': 1, 'ok': True, 'id': label, 'session': 'x',
+                                 'created': False}).encode()
+                screen = 'экран сессии'.encode()
+                connection.sendall(struct.pack('>BI', FRAME_CONTROL, len(ok)) + ok +
+                                   struct.pack('>BI', FRAME_DATA, len(screen)) + screen)
+                hold.wait(10)
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        self.addCleanup(hold.set)
+        process, terminal = self.open_session('claude-0000111122223333')
+        self.read_until(process, 'экран сессии'.encode(), timeout=0.8)
+        os.write(terminal, b'\x1d')
+        hold.set()
+        process.wait(timeout=15)
+
+    def test_guest_refusal_is_sanitized(self):
+        """Управляющие символы из отказа гостя не попадают в терминал хоста."""
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(self.socket_path)
+        server.listen(1)
+        self.addCleanup(server.close)
+
+        def refuse():
+            connection, _ = server.accept()
+            with connection:
+                data = connection.recv(65536)
+                length = struct.unpack('>BI', data[:5])[1]
+                label = json.loads(data[5:5 + length]).get('id')
+                payload = json.dumps({'api': 1, 'ok': False, 'id': label,
+                                      'error': 'плохо\x1b]0;взлом\x07\x1b[2J\x9b31m'}).encode()
+                connection.sendall(struct.pack('>BI', FRAME_CONTROL, len(payload)) + payload)
+
+        thread = threading.Thread(target=refuse, daemon=True)
+        thread.start()
+        process, _ = self.open_session('claude-0000111122223333')
+        output = self.read_until(process, 'отказал'.encode())
+        process.wait(timeout=15)
+        output += process.stdout.read() or b''
+        thread.join(timeout=5)
+        self.assertIn('плохо'.encode(), output)
+        for raw in (b'\x1b]0', b'\x07', b'\x1b[2J', '\x9b'.encode()):
+            self.assertNotIn(raw, output)
+
+    # --- Повторное ревью: гонки, глубокий cwd, предел в байтах -------------
+
+    def resumable(self, conversation, cwd=None):
+        cwd = cwd or self.work / 'projects' / conversation[:8]
+        cwd.mkdir(parents=True, exist_ok=True)
+        self.conversation(conversation, str(cwd))
+        return {'api': 1, 'op': 'resume', 'session': 'resume-' + conversation,
+                'resume': conversation, 'cwd': str(cwd)}
+
+    def test_race_name_taken_after_check_is_refused(self):
+        """Имя заняли между проверкой и запуском: отказ, а не ok к чужой сессии."""
+        self.start_guest()
+        (self.state / 'occupy-before-create').touch()
+        resume = self.resumable('12121212-1111-4111-8111-111111111111')
+        answer = self.ask(resume)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('уже занята', answer.get('error', ''))
+        create = {'api': 1, 'op': 'create', 'session': 'claude-4444555566667777'}
+        answer = self.ask(create)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('уже занята', answer.get('error', ''))
+        log = self.argv_log()
+        self.assertNotIn('attach-session', log)
+        self.assertNotIn('new-session -A', log)
+
+    def test_race_confirmed_session_vanished_is_refused(self):
+        """Подтверждённая сессия исчезла перед подключением: отказ, новой нет."""
+        self.start_guest()
+        conversation = '34343434-2222-4222-8222-222222222222'
+        resume = self.resumable(conversation)
+        name = resume['session']
+        process, terminal = self.open_session(name, resume=(conversation, resume['cwd']))
+        self.read_until(process, (' %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        agent = int(next(self.state.glob('agent-*.pid')).read_text())
+        self.register(conversation, agent, name)
+        (self.state / 'vanish-before-attach').touch()
+        before = self.argv_log()
+        answer = self.ask(resume)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('уже нет', answer.get('error', ''))
+        self.assertNotIn('new-session', self.argv_log()[len(before):])
+        self.assertNotIn(name, self.sessions())
+
+    def test_race_owner_changed_during_attach_is_refused(self):
+        """Владелец сменился между проверкой и подключением: клиент отключён, отказ."""
+        self.start_guest()
+        conversation = '45454545-6666-4666-8666-666666666666'
+        resume = self.resumable(conversation)
+        name = resume['session']
+        process, terminal = self.open_session(name, resume=(conversation, resume['cwd']))
+        self.read_until(process, (' %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        agent = int(next(self.state.glob('agent-*.pid')).read_text())
+        self.register(conversation, agent, name)
+        record = self.work / 'claude' / 'sessions' / ('%d.json' % agent)
+        (self.state / 'swap-owner-on-attach').write_text(str(record))
+        answer = self.ask(resume)
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('сменился во время подключения', answer.get('error', ''))
+        self.assertTrue(self.wait_gone(lambda: not self.attached(name)))
+        self.assertTrue(self.alive(name))
+
+    def test_resume_finds_deep_cwd_in_short_folder(self):
+        """Глубокий cwd: ключ каталога длиннее 255 байт, транскрипт в короткой папке."""
+        self.start_guest()
+        conversation = '56565656-3333-4333-8333-333333333333'
+        cwd = self.work / 'deep'
+        for index in range(4):
+            cwd = cwd / ('уровень-%d-' % index + 'к' * 60)
+        cwd.mkdir(parents=True)
+        self.assertGreater(len(re.sub(r'[^A-Za-z0-9]', '-', str(cwd)).encode()), 255)
+        self.assertLessEqual(len(str(cwd).encode()), 1024)
+        folder = self.work / 'claude' / 'projects' / '-deep-short-1a2b3c'
+        folder.mkdir(parents=True)
+        (folder / (conversation + '.jsonl')).write_text(json.dumps(
+            {'type': 'user', 'cwd': str(cwd), 'sessionId': conversation}, ensure_ascii=False) + '\n')
+        (self.work / 'claude' / 'sessions').mkdir(parents=True, exist_ok=True)
+        name = 'resume-' + conversation
+        process, terminal = self.open_session(name, resume=(conversation, str(cwd)))
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        self.assertIn('-c %s -- claude --resume %s' % (cwd, conversation), self.argv_log())
+
+    def test_path_limit_counts_utf8_bytes(self):
+        """600 кириллических символов — 1200 байт: отказ до службы."""
+        self.start_guest()
+        conversation = '78787878-4444-4444-8444-444444444444'
+        refused, _ = self.open_session('resume-' + conversation,
+                                       resume=(conversation, '/' + 'ж' * 600))
+        self.read_until(refused, 'длиннее 1024 байт'.encode())
+        self.assertEqual(refused.wait(timeout=15), 1)
+        self.assertNotIn('resume', self.argv_log())
+
+    def test_escaped_path_fits_control_frame(self):
+        """Путь в 1024 байта из кавычек удваивается в JSON, но кадр проходит."""
+        self.start_guest()
+        conversation = '89898989-5555-4555-8555-555555555555'
+        cwd = '/' + '"\\' * 511 + 'x'
+        self.assertEqual(len(cwd.encode()), 1024)
+        refused, _ = self.open_session('resume-' + conversation, resume=(conversation, cwd))
+        output = self.read_until(refused, 'не подтверждён'.encode())
+        self.assertNotIn('версия протокола'.encode(), output)
+        self.assertEqual(refused.wait(timeout=15), 1)
+
     def test_absent_and_silent_paths_are_distinct(self):
         """Нет порта и нет службы — разные состояния, и оба не ломают вход."""
         # Порта нет вовсе: гость запущен прежней сборкой.
@@ -606,7 +1252,27 @@ class DirectSessionTest(unittest.TestCase):
         detach = struct.pack('>BI', FRAME_CONTROL, len(payload)) + payload
         self.check_first_request_after_disconnect(detach)
 
-    def check_first_request_after_disconnect(self, preceding=b''):
+    def test_first_create_after_disconnected_host_is_answered(self):
+        self.check_first_request_after_disconnect(request={
+            'api': 1, 'op': 'create', 'session': 'claude-0222333344445555',
+            'conversation': 'dddddddd-4444-4444-8444-444444444444'})
+
+    def test_first_create_buffered_after_detach_is_answered(self):
+        payload = b'{"api":1,"op":"detach"}'
+        detach = struct.pack('>BI', FRAME_CONTROL, len(payload)) + payload
+        self.check_first_request_after_disconnect(detach, request={
+            'api': 1, 'op': 'create', 'session': 'claude-0333444455556666'})
+
+    def test_first_resume_after_disconnected_host_is_answered(self):
+        conversation = 'aaaaaaaa-9999-4999-8999-999999999999'
+        cwd = self.work / 'projects' / 'handoff'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        self.check_first_request_after_disconnect(request={
+            'api': 1, 'op': 'resume', 'session': 'resume-' + conversation,
+            'resume': conversation, 'cwd': str(cwd)})
+
+    def check_first_request_after_disconnect(self, preceding=b'', request=None):
         self.start_guest(timeout='30')
         name = 'claude-0111222233334444'
         process, terminal = self.open_session(name)
@@ -618,10 +1284,12 @@ class DirectSessionTest(unittest.TestCase):
         finally:
             os.close(terminal)
 
-        response = self.ask({'api': 1, 'op': 'ping'}, timeout=4, preceding=preceding)
-        self.assertIs(response.get('ok'), True)
+        response = self.ask(request or {'api': 1, 'op': 'ping'}, timeout=6, preceding=preceding)
+        self.assertIs(response.get('ok'), True, response)
         self.assertTrue(self.alive(name))
         self.assertFalse(self.attached(name))
+        if request:
+            self.assertTrue(self.wait_gone(lambda: request['session'] in self.sessions()))
 
     def test_lost_open_acknowledgement_releases_tmux_client(self):
         spec = importlib.util.spec_from_file_location('session_responder', RESPONDER)
@@ -695,6 +1363,156 @@ class DirectSessionTest(unittest.TestCase):
         self.read_until(again, ('[подключена %s]' % name).encode())
         os.write(terminal, b'\x1d')
         self.assertEqual(again.wait(timeout=15), 0)
+
+    # --- Хостовый прогон: интерпретатор и настоящий tmux -------------------
+
+    def test_create_and_resume_work_without_os_login_tty(self):
+        """Python без os.login_tty (до 3.11): create и повторный resume входят.
+
+        Раньше клиент подключения настраивал терминал через os.login_tty. На
+        интерпретаторе без него ребёнок падал до запуска tmux, а служба
+        принимала его выход за пропажу сессии: «сессии уже нет».
+        """
+        self.start_guest(without_login_tty=True)
+        name = 'claude-0123456789abcdef'
+        process, terminal = self.open_session(name, extra={
+            'AGENT_DOCKER_SESSION_ID': 'dddddddd-4444-4444-8444-444444444444'})
+        self.read_until(process, ('[подключена %s]' % name).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+
+        conversation = 'ffffffff-6666-4666-8666-666666666666'
+        request = self.resumable(conversation)
+        resume = request['session']
+        for attempt in range(2):
+            process, terminal = self.open_session(resume, resume=(conversation, request['cwd']))
+            self.read_until(process, ('[подключена %s]' % resume).encode())
+            os.write(terminal, b'\x1d')
+            self.assertEqual(process.wait(timeout=15), 0)
+            if attempt == 0:
+                agent = int((self.state / ('agent-%s.pid' % resume)).read_text())
+                self.register(conversation, agent, resume)
+        self.assertEqual(self.argv_log().count('new-session'), 2)
+
+    def test_early_client_exit_is_not_reported_as_missing_session(self):
+        """Клиент вышел сразу, а сессия жива: отказ называет это, а не «уже нет»."""
+        self.start_guest()
+        (self.state / 'client-fails').touch()
+        answer = self.ask({'api': 1, 'op': 'create', 'session': 'claude-0123456789abcdef'})
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertNotIn('уже нет', answer.get('error', ''))
+        self.assertIn('клиент tmux', answer.get('error', ''))
+
+    def test_attach_follows_exact_session_id_after_create(self):
+        """Между созданием и входом имя пересоздали: входа в чужую сессию нет."""
+        self.start_guest()
+        (self.state / 'replace-before-attach').touch()
+        name = 'claude-0123456789abcdef'
+        answer = self.ask({'api': 1, 'op': 'create', 'session': name})
+        self.assertIs(answer.get('ok'), False, answer)
+        self.assertIn('уже нет', answer.get('error', ''))
+        log = self.argv_log()
+        self.assertIn('new-session -d -P -F #{session_id} -s %s' % name, log)
+        self.assertNotIn('attach-session -t =%s' % name, log)
+        self.assertFalse(self.attached(name))
+
+    def test_bridge_stops_threads_before_closing_even_when_guest_is_stuck(self):
+        """Служба не читает устройство: мост всё равно останавливается быстро.
+
+        Прежде pump висел в блокирующем write в заполненный pty, join выходил
+        по сроку, и дескрипторы закрывались под живым потоком.
+        """
+        bridge = Bridge(self.socket_path)
+        with socket.socket(socket.AF_UNIX) as link:
+            link.connect(self.socket_path)
+            link.setblocking(False)
+            sent = 0
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    sent += link.send(b'x' * 65536)
+                except BlockingIOError:
+                    time.sleep(0.05)
+            self.assertGreater(sent, 65536)
+            started = time.monotonic()
+            bridge.close()
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(bridge.server.is_alive())
+
+    def real_tmux(self):
+        """Изолированный сервер настоящего tmux и тестовый агент вместо claude.
+
+        Сервер свой: сокет во временном каталоге, без пользовательского
+        конфига, с собственным HOME и без $TMUX вызвавшего. Агент печатает
+        argv, каталог и локаль, а затем отвечает эхом на строки ввода.
+        """
+        binary = shutil.which('tmux')
+        tools = self.work / 'bin'
+        tools.mkdir()
+        agent = tools / 'claude'
+        agent.write_text(
+            '#!/bin/sh\n'
+            'printf "агент [%s] в %s\\n" "$*" "$PWD"\n'
+            'while IFS= read -r line; do printf "эхо:%s\\n" "$line"; done\n')
+        agent.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith(('TMUX', 'LC_'))}
+        environment.update(PATH='%s:%s' % (tools, os.environ.get('PATH', '/usr/bin:/bin')),
+                           HOME=str(self.work), TERM='xterm-256color', LANG='C.UTF-8')
+        server = [binary, '-f', '/dev/null', '-S', str(self.state / 'atrice')]
+        self.addCleanup(subprocess.run, [*server, 'kill-server'], check=False, env=environment,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run([*server, 'start-server', ';', 'set-option', '-s', 'exit-empty', 'off'],
+                       check=True, timeout=5, env=environment, cwd=str(self.work))
+        return binary, server, environment
+
+    @unittest.skipUnless(shutil.which('tmux'), 'нужен настоящий tmux')
+    def test_real_tmux_create_resume_and_reenter(self):
+        """Настоящий tmux: создание, выход, resume и повторный вход в ту же сессию."""
+        binary, server, environment = self.real_tmux()
+        self.start_guest(tmux=binary, environment=environment)
+        host = dict(environment, AGENT_DOCKER_SESSION_ID='dddddddd-4444-4444-8444-444444444444',
+                    AGENT_DOCKER_SESSION_TITLE='Аудит')
+
+        def tmux(*arguments):
+            return subprocess.run([*server, *arguments], capture_output=True, text=True,
+                                  timeout=5, env=environment)
+
+        name = 'claude-0123456789abcdef'
+        process, terminal = self.open_session(name, extra=host)
+        self.read_until(process, 'агент [--session-id=dddddddd-4444-4444-8444-444444444444 '
+                                 '--name=Аудит]'.encode())
+        os.write(terminal, b'hello\r')
+        self.read_until(process, 'эхо:hello'.encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        self.assertEqual(tmux('has-session', '-t', '=' + name).returncode, 0)
+        self.assertTrue(self.wait_gone(lambda: not tmux('list-clients').stdout.strip()))
+
+        conversation = 'ffffffff-6666-4666-8666-666666666666'
+        cwd = self.work / 'projects' / 'again'
+        cwd.mkdir(parents=True)
+        self.conversation(conversation, str(cwd))
+        resume = 'resume-' + conversation
+        process, terminal = self.open_session(resume, resume=(conversation, str(cwd)),
+                                              extra=environment)
+        self.read_until(process, ('агент [--resume %s] в %s' % (conversation, cwd)).encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(process.wait(timeout=15), 0)
+        panes = tmux('list-panes', '-t', '=' + resume, '-F', '#{pane_pid}')
+        self.register(conversation, int(panes.stdout.split()[0]), resume)
+
+        # Повторный вход: подключение к той же сессии, второго агента нет.
+        again, terminal = self.open_session(resume, resume=(conversation, str(cwd)),
+                                            extra=environment)
+        self.read_until(again, 'подключена'.encode())
+        os.write(terminal, b'again\r')
+        self.read_until(again, 'эхо:again'.encode())
+        os.write(terminal, b'\x1d')
+        self.assertEqual(again.wait(timeout=15), 0)
+        sessions = tmux('list-sessions', '-F', '#{session_name}').stdout.split()
+        self.assertEqual(sorted(sessions), sorted([name, resume]))
+        self.assertEqual(len(tmux('list-panes', '-t', '=' + resume).stdout.splitlines()), 1)
 
 
 if __name__ == '__main__':

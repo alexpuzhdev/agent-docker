@@ -41,6 +41,13 @@ func fakeProject(t *testing.T, code int) (string, string) {
 		"  cat " + filepath.Join(root, "direct.json") + " 2>/dev/null ||" +
 		" printf '{\"api\":1,\"direct\":\"absent\"}\\n'\n" +
 		"  exit 0\n" +
+		"fi\n" +
+		// История разговоров тоже читающая: по умолчанию её нет, fakeHistory
+		// подкладывает свою.
+		"if test \"$1\" = vm-sessions-history; then\n" +
+		"  cat " + filepath.Join(root, "history.json") + " 2>/dev/null ||" +
+		" printf '{\"api\":1,\"state\":\"no-history\",\"history\":[],\"liveKnown\":true}\\n'\n" +
+		"  exit 0\n" +
 		"fi\n{\n" +
 		"printf 'target=%s\\n' \"$1\"\n" +
 		"for name in " + strings.Join(managed, " ") + "; do\n" +

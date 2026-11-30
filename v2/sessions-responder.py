@@ -30,6 +30,7 @@ BufferedRandom, которому нужен seek, и на непозициони
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -240,11 +241,352 @@ def sessions():
     return found, skipped
 
 
+# История разговоров Claude Code в этом госте. Источник — файлы самого
+# Claude Code в домашнем каталоге агента, служба их только читает
+# (ProtectHome=read-only). На хост уходит минимум: точный идентификатор,
+# рабочий каталог, время последней записи, статус и имя, заданное
+# пользователем (--name или /rename). Текст переписки, заголовки, которые
+# модель придумала по содержимому, и любые другие поля записей не покидают
+# гостя.
+CLAUDE_DIR = os.environ.get('AGENT_DOCKER_CLAUDE_DIR',
+                            os.path.join(os.path.expanduser('~'), '.claude'))
+PROC_DIR = os.environ.get('AGENT_DOCKER_PROC_DIR', '/proc')
+CONVERSATION_ID = re.compile(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+TMUX_SESSION = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,63}$')
+HISTORY_LIMIT = 50
+# Рабочий каталог ищется в начале транскрипта. Предел пути общий для
+# истории, хоста и кадра управления прямого входа.
+HEAD_LIMIT = 64 * 1024
+RECORD_LIMIT = 64 * 1024
+PATH_LIMIT = 1024
+NAME_LIMIT = 64
+TITLE_MARK = b'"custom-title"'
+# Имя пользователя может стоять задолго до конца длинного транскрипта,
+# поэтому файл просматривается целиком, но один раз: служба помнит, до
+# какого места дочитала каждый файл, и дальше читает только дописанное. За
+# один запрос просматривается не больше SCAN_BUDGET; не уместившийся файл
+# пока смотрится по хвосту, а дочитывается следующими запросами.
+SCAN_BUDGET = 64 * 1024 * 1024
+SCAN_CHUNK = 1024 * 1024
+TAIL_LIMIT = 1024 * 1024
+TITLE_CACHE = {}
+CACHE_LIMIT = 4096
+# Ответ обязан поместиться в предел читателя (65536 байт): записи сверх
+# бюджета не отбрасываются молча, а считаются в поле truncated.
+REPLY_BUDGET = 48 * 1024
+CONTROL_BYTES = re.compile(r'[\x00-\x1f\x7f]')
+OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class Missing(Exception):
+    """Каталога хранилища нет: это не отказ, а пустая история."""
+
+
+def storage(*parts):
+    """Дескриптор каталога хранилища Claude без перехода по ссылкам.
+
+    Корень (~/.claude) открывается как есть, каждая часть ниже — с O_NOFOLLOW
+    относительно предыдущей: подменённый ссылкой каталог не уводит чтение за
+    пределы хранилища. Отсутствие — Missing, прочий отказ — OSError.
+    """
+    try:
+        descriptor = os.open(CLAUDE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError as error:
+        raise Missing from error
+    for part in parts:
+        try:
+            child = os.open(part, OPEN_DIR, dir_fd=descriptor)
+        except FileNotFoundError as error:
+            raise Missing from error
+        finally:
+            os.close(descriptor)
+        descriptor = child
+    return descriptor
+
+
+def open_regular(directory, name):
+    """Дескриптор и stat обычного файла или None.
+
+    O_NONBLOCK не даёт зависнуть на FIFO, O_NOFOLLOW — уйти по ссылке, а
+    fstat отсекает всё, что не обычный файл.
+    """
+    try:
+        descriptor = os.open(name, OPEN_FILE, dir_fd=directory)
+    except OSError:
+        return None
+    try:
+        found = os.fstat(descriptor)
+    except OSError:
+        os.close(descriptor)
+        return None
+    if not stat.S_ISREG(found.st_mode):
+        os.close(descriptor)
+        return None
+    return descriptor, found
+
+
+def read_at(descriptor, offset, limit):
+    try:
+        return os.pread(descriptor, limit, offset)
+    except OSError:
+        return b''
+
+
+def process_alive(pid, started):
+    """Жив ли процесс pid, запущенный в момент started (поле 22 stat).
+
+    Сверка времени запуска отсекает переиспользованный номер: запись реестра
+    умершего агента иначе выглядела бы живой из-за чужого процесса.
+    """
+    try:
+        descriptor = os.open(os.path.join(PROC_DIR, str(pid), 'stat'), OPEN_FILE)
+    except OSError:
+        return False
+    try:
+        fields = os.read(descriptor, 4096).rsplit(b')', 1)[1].split()
+    except (OSError, IndexError):
+        return False
+    finally:
+        os.close(descriptor)
+    return len(fields) > 19 and fields[19].decode('ascii', 'replace') == str(started)
+
+
+def running_conversations():
+    """Живые разговоры по реестру Claude Code: идентификатор → сессия tmux.
+
+    Реестр — ~/.claude/sessions/<pid>.json, его ведёт сам Claude Code. Пустая
+    строка вместо имени означает, что разговор идёт вне tmux Atrice. None —
+    реестра нет или он не обычный каталог (прежняя версия Claude Code,
+    ссылка): живость тогда неизвестна, и выдавать её за «завершён» нельзя.
+    """
+    try:
+        directory = storage('sessions')
+    except (Missing, OSError):
+        return None
+    running = {}
+    try:
+        names = [entry.name for entry in os.scandir(directory)
+                 if entry.name.endswith('.json') and entry.is_file(follow_symlinks=False)]
+        for name in names:
+            opened = open_regular(directory, name)
+            if opened is None:
+                continue
+            descriptor, _ = opened
+            try:
+                content = read_at(descriptor, 0, RECORD_LIMIT)
+            finally:
+                os.close(descriptor)
+            try:
+                record = json.loads(content)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            conversation = record.get('sessionId')
+            pid = record.get('pid')
+            if not isinstance(conversation, str) or not CONVERSATION_ID.match(conversation):
+                continue
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                continue
+            if not process_alive(pid, record.get('procStart')):
+                continue
+            place = record.get('tmux')
+            session = place.split(':', 1)[0] if isinstance(place, str) else ''
+            running[conversation] = session if TMUX_SESSION.match(session) else ''
+    except OSError:
+        return None
+    finally:
+        os.close(directory)
+    return running
+
+
+def transcript_cwd(descriptor, conversation):
+    """Рабочий каталог из первой записи с точно этим sessionId."""
+    for line in read_at(descriptor, 0, HEAD_LIMIT).split(b'\n'):
+        if b'"cwd"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get('sessionId') != conversation:
+            continue
+        cwd = record.get('cwd')
+        if isinstance(cwd, str) and cwd.startswith('/'):
+            return cwd
+        return None
+    return None
+
+
+def scan_titles(descriptor, start, end, conversation, title):
+    """Последнее имя custom-title между start и end и позиция конца строк."""
+    offset = start
+    carry = b''
+    while offset < end:
+        chunk = read_at(descriptor, offset, min(SCAN_CHUNK, end - offset))
+        if not chunk:
+            break
+        offset += len(chunk)
+        lines = (carry + chunk).split(b'\n')
+        carry = lines.pop()
+        for line in lines:
+            if TITLE_MARK not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get('type') == 'custom-title' and \
+                    record.get('sessionId') == conversation and isinstance(record.get('customTitle'), str):
+                title = CONTROL_BYTES.sub(' ', record['customTitle']).strip()[:NAME_LIMIT]
+    return offset - len(carry), title
+
+
+def transcript_name(descriptor, found, conversation, budget):
+    """Имя, заданное пользователем, с продолжением просмотра между запросами.
+
+    Каждый запрос продвигает сохранённую позицию не больше чем на остаток
+    бюджета, поэтому файл больше SCAN_BUDGET дочитывается за несколько
+    запросов. Пока он не дочитан, имя из хвоста главнее найденного раньше:
+    оно записано позже.
+    """
+    key = (found.st_dev, found.st_ino)
+    start, title = 0, ''
+    cached = TITLE_CACHE.get(key)
+    if cached is not None and cached[0] <= found.st_size:
+        start, title = cached
+    step = min(found.st_size - start, budget[0])
+    if step > 0:
+        budget[0] -= step
+        position, title = scan_titles(descriptor, start, start + step, conversation, title)
+        if position <= start:
+            # Строка длиннее бюджета: имени в ней быть не может, она пропускается.
+            position = start + step
+        if len(TITLE_CACHE) > CACHE_LIMIT:
+            TITLE_CACHE.clear()
+        TITLE_CACHE[key] = (position, title)
+        start = position
+    if start >= found.st_size:
+        return title
+    tail = max(found.st_size - TAIL_LIMIT, start)
+    _, recent = scan_titles(descriptor, tail, found.st_size, conversation, '')
+    return recent or title
+
+
+def history():
+    """Последние разговоры гостя с явным статусом, без содержимого.
+
+    Возвращает (записи, пропущено, живость известна, не уместилось) или None,
+    если хранилище есть, но читать его нельзя (нет прав, ссылка вместо
+    каталога). Отсутствие каталога — это пустая история, а не отказ.
+    Читаются только обычные файлы в обычных каталогах хранилища: ссылки,
+    FIFO и устройства пропускаются и не блокируют службу.
+    """
+    try:
+        projects = storage('projects')
+    except Missing:
+        return [], 0, running_conversations() is not None, 0
+    except OSError:
+        return None
+    found = []
+    try:
+        folders = [entry.name for entry in os.scandir(projects)
+                   if entry.is_dir(follow_symlinks=False)]
+        for folder in folders:
+            try:
+                base = os.open(folder, OPEN_DIR, dir_fd=projects)
+            except OSError:
+                continue
+            try:
+                for entry in os.scandir(base):
+                    conversation = entry.name[:-6] if entry.name.endswith('.jsonl') else ''
+                    if not CONVERSATION_ID.match(conversation) or \
+                            not entry.is_file(follow_symlinks=False):
+                        continue
+                    updated = int(entry.stat(follow_symlinks=False).st_mtime)
+                    found.append((updated, conversation, folder))
+            except OSError:
+                pass
+            finally:
+                os.close(base)
+    except OSError:
+        os.close(projects)
+        return None
+    found.sort(reverse=True)
+    running = running_conversations()
+    listed = []
+    skipped = 0
+    truncated = 0
+    size = 200
+    budget = [SCAN_BUDGET]
+    try:
+        for updated, conversation, folder in found[:HISTORY_LIMIT]:
+            if size > REPLY_BUDGET:
+                truncated += 1
+                continue
+            try:
+                base = os.open(folder, OPEN_DIR, dir_fd=projects)
+            except OSError:
+                skipped += 1
+                continue
+            try:
+                opened = open_regular(base, conversation + '.jsonl')
+            finally:
+                os.close(base)
+            if opened is None:
+                skipped += 1
+                continue
+            descriptor, stat_result = opened
+            try:
+                cwd = transcript_cwd(descriptor, conversation)
+                name = transcript_name(descriptor, stat_result, conversation, budget) if cwd else ''
+            finally:
+                os.close(descriptor)
+            if cwd is None or len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT or \
+                    CONTROL_BYTES.search(cwd):
+                skipped += 1
+                continue
+            entry = {'id': conversation, 'cwd': cwd, 'updated': updated, 'name': name}
+            if running is not None and conversation in running:
+                entry['status'] = 'live'
+                entry['session'] = running[conversation]
+            elif running is not None:
+                entry['status'] = 'finished'
+            else:
+                entry['status'] = 'unknown'
+            cost = len(json.dumps(entry, ensure_ascii=False).encode()) + 2
+            if size + cost > REPLY_BUDGET:
+                truncated += 1
+                size = REPLY_BUDGET + 1
+                continue
+            size += cost
+            listed.append(entry)
+    finally:
+        os.close(projects)
+    return listed, skipped, running is not None, truncated
+
+
 def answer(request):
+    operation = request.get('op') if isinstance(request, dict) else None
+    if operation == 'history':
+        # history — добавка в рамках api 1: служба прежней сборки отвечает на
+        # неё unknown-op, и хост показывает это как старый образ гостя.
+        found = history()
+        if found is None:
+            return {'ok': False, 'api': API, 'error': 'history-unreadable'}
+        listed, skipped, known, truncated = found
+        reply = {'ok': True, 'api': API, 'history': listed, 'skipped': skipped,
+                 'liveKnown': known}
+        if truncated:
+            # Не уместившиеся в ответ записи считаются отдельно от
+            # пропущенных: они есть, но в этот ответ не вошли.
+            reply['truncated'] = truncated
+        return reply
     installed = version()
     if installed is None:
         return {'ok': False, 'api': API, 'error': 'no-tmux'}
-    operation = request.get('op') if isinstance(request, dict) else None
     if operation == 'hello':
         # socket — добавка в рамках api 1: состояние сокета видно до запроса
         # списка, и диагностика на хосте различает «сессий нет» и «служба не
