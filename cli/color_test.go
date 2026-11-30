@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -51,10 +52,10 @@ func TestPaletteDisabledByDefault(t *testing.T) {
 func TestPaletteFallsBackToIndexedColors(t *testing.T) {
 	// Терминал без поддержки 24 бит получает ближайший цвет из 256.
 	indexed := palette{mode: colorIndexed}
-	if got := indexed.accent("vm-01"); got != "\x1b[38;5;167mvm-01\x1b[0m" {
+	if got := indexed.accent("vm-01"); got != "\x1b[38;5;173mvm-01\x1b[0m" {
 		t.Fatalf("получено %q", got)
 	}
-	if got := indexed.good("работает"); got != "\x1b[38;5;72mработает\x1b[0m" {
+	if got := indexed.good("работает"); got != "\x1b[38;5;108mработает\x1b[0m" {
 		t.Fatalf("получено %q", got)
 	}
 }
@@ -62,11 +63,11 @@ func TestPaletteFallsBackToIndexedColors(t *testing.T) {
 func TestPaintWrapsAndResets(t *testing.T) {
 	withColors(t)
 	painted := colors.good("работает")
-	if painted != "\x1b[38;2;95;169;127mработает\x1b[0m" {
+	if painted != "\x1b[38;2;121;169;138mработает\x1b[0m" {
 		t.Fatalf("получено %q", painted)
 	}
-	// Акцент — тёплый красный: красный канал ведёт, синий ниже зелёного.
-	if accent := colors.accent("vm-01"); accent != "\x1b[38;2;226;87;68mvm-01\x1b[0m" {
+	// Акцент — приглушённый коралловый: красный канал ведёт, синий ниже зелёного.
+	if accent := colors.accent("vm-01"); accent != "\x1b[38;2;207;122;104mvm-01\x1b[0m" {
 		t.Fatalf("получено %q", accent)
 	}
 	// Ошибка не сливается с акцентом: у неё другой цвет и в 256-цветном режиме.
@@ -76,6 +77,53 @@ func TestPaintWrapsAndResets(t *testing.T) {
 	}
 	if colors.good("") != "" {
 		t.Fatal("пустая строка не красится")
+	}
+}
+
+// contrastRatio — отношение контраста по WCAG 2: от 1 до 21.
+func contrastRatio(first, second tone) float64 {
+	luminance := func(shade tone) float64 {
+		channel := func(value int) float64 {
+			linear := float64(value) / 255
+			if linear <= 0.03928 {
+				return linear / 12.92
+			}
+			return math.Pow((linear+0.055)/1.055, 2.4)
+		}
+		return 0.2126*channel(shade.red) + 0.7152*channel(shade.green) + 0.0722*channel(shade.blue)
+	}
+	lighter, darker := luminance(first), luminance(second)
+	if lighter < darker {
+		lighter, darker = darker, lighter
+	}
+	return (lighter + 0.05) / (darker + 0.05)
+}
+
+// Акцент, зелёный и ошибка читаются на тёмном фоне — и в 24 битах, и в
+// ближайшем цвете 256-цветного режима; акцент держится и на светлом. Ошибка
+// и акцент различаются оттенком, а индекс 256 цветов совпадает с ближайшим
+// цветом куба, как у смешанных тонов перелива.
+func TestPaletteReadableOnDarkBackground(t *testing.T) {
+	dark, light := tone{red: 0x1E, green: 0x1E, blue: 0x1E}, tone{red: 0xFF, green: 0xFF, blue: 0xFF}
+	levels := []int{0, 95, 135, 175, 215, 255}
+	for name, shade := range map[string]tone{"акцент": toneAccent, "зелёный": toneGood, "ошибка": toneBad} {
+		if ratio := contrastRatio(shade, dark); ratio < 3.5 || (name != "ошибка" && ratio < 4.5) {
+			t.Fatalf("%s на тёмном фоне: контраст %.2f", name, ratio)
+		}
+		if nearest := shade.mix(shade, 0).indexed; nearest != shade.indexed {
+			t.Fatalf("%s: индекс %d, ближайший в кубе %d", name, shade.indexed, nearest)
+		}
+		cube := tone{red: levels[(shade.indexed-16)/36], green: levels[(shade.indexed-16)/6%6],
+			blue: levels[(shade.indexed-16)%6]}
+		if ratio := contrastRatio(cube, dark); ratio < 3.5 {
+			t.Fatalf("%s в 256 цветах на тёмном фоне: контраст %.2f", name, ratio)
+		}
+	}
+	if ratio := contrastRatio(toneAccent, light); ratio < 3 {
+		t.Fatalf("акцент на светлом фоне: контраст %.2f", ratio)
+	}
+	if toneAccent.indexed == toneBad.indexed || toneAccent.indexed == toneGood.indexed {
+		t.Fatal("акцент совпал с ошибкой или успехом в 256 цветах")
 	}
 }
 

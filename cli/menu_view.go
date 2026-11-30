@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"time"
 )
@@ -262,7 +263,7 @@ func sessionRows(vm VM, now time.Time) [][]string {
 		}
 		name, place, conversation, age := "без имени", "—", "—", "—"
 		if item.live != nil {
-			name = colors.accent(item.live.Name)
+			name = item.live.Name
 			if item.live.Command != "" {
 				place = item.live.Command
 			}
@@ -271,7 +272,7 @@ func sessionRows(vm VM, now time.Time) [][]string {
 			}
 		}
 		if given, _ := item.itemName(vm.Labels); given != "" {
-			name = colors.accent(given)
+			name = given
 		}
 		if id := item.itemID(); id != "" {
 			conversation = shortID(id)
@@ -290,59 +291,71 @@ func sessionRows(vm VM, now time.Time) [][]string {
 // sessionHeaders — заголовки таблицы экрана сессий.
 var sessionHeaders = []string{"СТАТУС", "ИМЯ", "КАТАЛОГ", "РАЗГОВОР", "ВРЕМЯ"}
 
+// sessionWindowLimit — сколько строк сессий видно одновременно. Это предел
+// только показа: загруженная история и выбор не урезаются, окно прокручивается
+// вслед за курсором. В низком окне строк меньше.
+const sessionWindowLimit = 10
+
 // renderSessions рисует экран живых сессий одного гостя. Всё на нём приходит
 // из канала: состояние и подсказка — как есть, список — таблицей с курсором.
 // Старый образ, пустой список и отказ канала различаются текстом состояния, а
 // не одинаково пустой таблицей.
 func renderSessions(vm VM, cursor int, notice string, width, height int, now time.Time) string {
+	return renderSessionsFrame(vm, cursor, true, notice, width, height, now)
+}
+
+// renderSessionsFrame — кадр экрана сессий. Окно таблицы стоит там, где
+// курсор; highlight показывает выбранную строку и её карточку — во время
+// опроса их нет, но окно не прыгает к началу списка.
+func renderSessionsFrame(vm VM, cursor int, highlight bool, notice string, width, height int,
+	now time.Time) string {
 	if width < 20 {
 		width = 20
 	}
-	lines := []string{
+	top := []string{
 		truncate(colors.accent("atrice "+version+" — "+vm.Name+": живые сессии и история"), width),
 		truncate(colors.muted(liveStateLine(vm)), width),
 	}
 	if text := historyLine(vm); text != "" {
-		lines = append(lines, truncate(colors.muted(text), width))
+		top = append(top, truncate(colors.muted(text), width))
 	}
 	if vm.Live != nil && vm.Live.Hint != "" {
-		lines = append(lines, truncate(colors.muted(vm.Live.Hint), width))
+		top = append(top, truncate(colors.muted(vm.Live.Hint), width))
 	}
 	if vm.Live != nil && vm.Live.Detail != "" {
-		lines = append(lines, truncate(colors.muted(vm.Live.Detail), width))
+		top = append(top, truncate(colors.muted(vm.Live.Detail), width))
 	}
-	lines = append(lines, "")
-	rows := sessionRows(vm, now)
-	if len(rows) == 0 {
-		lines = append(lines, truncate("  "+liveText(vm), width))
-	} else {
-		table := strings.Split(strings.TrimRight(renderTable(sessionHeaders, rows), "\n"), "\n")
-		lines = append(lines, truncate("  "+table[0], width))
-		for index, row := range table[1:] {
-			prefix := "  "
-			if index == cursor {
-				prefix = colors.accent("> ")
-			}
-			lines = append(lines, truncate(prefix+row, width))
-		}
-	}
-	if item, ok := selectedItem(sessionItems(vm), cursor); ok {
-		lines = append(lines, "")
+	top = append(top, "")
+	var bottom []string
+	if item, ok := selectedItem(sessionItems(vm), cursor); ok && highlight {
+		bottom = append(bottom, "")
 		for _, row := range strings.Split(selectedLine(vm, item), "\n") {
-			lines = append(lines, truncate(colors.muted(row), width))
+			bottom = append(bottom, truncate(colors.muted(row), width))
 		}
 	}
-	if attached(liveSessions(vm), cursor) {
-		lines = append(lines, "", truncate(colors.muted(sessionAttachNote), width))
+	if highlight && attached(liveSessions(vm), cursor) {
+		bottom = append(bottom, "", truncate(colors.muted(sessionAttachNote), width))
 	}
 	if vm.Live != nil && vm.Live.consoleBusy() {
-		lines = append(lines, "", truncate(colors.muted("консоль гостя сейчас занята"), width))
+		bottom = append(bottom, "", truncate(colors.muted("консоль гостя сейчас занята"), width))
 	}
-	lines = append(lines, "")
+	bottom = append(bottom, "")
 	for _, hint := range sessionHints {
-		lines = append(lines, truncate(colors.muted(hint), width))
+		bottom = append(bottom, truncate(colors.muted(hint), width))
 	}
-	lines = append(lines, truncate(notice, width))
+	bottom = append(bottom, truncate(notice, width))
+	// room — строки кадра под таблицу; 0 — высота окна неизвестна и место не
+	// ограничено. В очень низком окне под таблицу остаются хотя бы шапка и
+	// строка курсора.
+	room := 0
+	if height > 0 {
+		room = height - len(top) - len(bottom)
+		if room < 2 {
+			room = 2
+		}
+	}
+	lines := append(top, sessionTable(vm, cursor, highlight, width, room, now)...)
+	lines = append(lines, bottom...)
 	// Низкое окно обрезается: прокрутка сдвинула бы состояние канала за край.
 	if height > 0 && len(lines) > height {
 		lines = lines[:height]
@@ -350,13 +363,66 @@ func renderSessions(vm VM, cursor int, notice string, width, height int, now tim
 	return strings.Join(lines, "\r\n")
 }
 
+// sessionTable — шапка таблицы сессий и видимое окно её строк: не больше
+// sessionWindowLimit и не больше, чем помещается в room строк кадра. Если
+// видны не все сессии, под окном стоит строка с номерами видимых.
+func sessionTable(vm VM, cursor int, highlight bool, width, room int, now time.Time) []string {
+	rows := sessionRows(vm, now)
+	if len(rows) == 0 {
+		return []string{truncate("  "+liveText(vm), width)}
+	}
+	// Как в /settings: акцентом выделены маркер «>» и имя выбранной сессии,
+	// остальные имена — обычным текстом; статусы сохраняют свои цвета.
+	if highlight && cursor >= 0 && cursor < len(rows) {
+		rows[cursor][1] = colors.accent(rows[cursor][1])
+	}
+	table := strings.Split(strings.TrimRight(renderTable(sessionHeaders, rows), "\n"), "\n")
+	body := table[1:]
+	visible := len(body)
+	if visible > sessionWindowLimit {
+		visible = sessionWindowLimit
+	}
+	// room — место под шапку, строки и, если нужна, строку номеров; без
+	// высоты окна (height 0) место не ограничено.
+	if room > 0 {
+		if space := room - 1; space < visible {
+			visible = space
+		}
+	}
+	if visible < len(body) && room > 0 && visible > room-2 {
+		visible = room - 2
+	}
+	if visible < 1 {
+		visible = 1
+	}
+	start := windowStart(cursor, visible, len(body))
+	lines := []string{truncate("  "+table[0], width)}
+	for index := start; index < len(body) && index < start+visible; index++ {
+		prefix := "  "
+		if highlight && index == cursor {
+			prefix = colors.accent("> ")
+		}
+		lines = append(lines, truncate(prefix+body[index], width))
+	}
+	if visible < len(body) {
+		last := start + visible
+		if last > len(body) {
+			last = len(body)
+		}
+		lines = append(lines, truncate(colors.muted("  сессии "+strconv.Itoa(start+1)+"–"+strconv.Itoa(last)+
+			" из "+strconv.Itoa(len(body))+" · ↑↓ прокручивают список"), width))
+	}
+	return lines
+}
+
 // renderSessionsProbe — кадр экрана сессий во время опроса. Если список уже
 // был показан, он остаётся на месте, а индикатор занимает строку сообщения;
 // при первом входе под заголовком стоит только индикатор. Подсказка отмены
 // видна всегда: опрос может идти долго.
-func renderSessionsProbe(vm VM, name, line string, width, height int) string {
+func renderSessionsProbe(vm VM, name, line string, cursor, width, height int) string {
 	if vm.Name != "" {
-		return renderSessions(vm, -1, line+colors.muted("  · Esc — прервать"), width, height, time.Now())
+		return renderSessionsFrame(vm, cursor, false, line+colors.muted("  · Esc — прервать"), width, height,
+			time.Now())
 	}
 	if width < 20 {
 		width = 20
@@ -420,9 +486,15 @@ func renderMenuWith(vms []VM, cursor, width, height int, root, notice string,
 		}
 		footer = append(footer, truncate(notice, width))
 	}
+	// Как в /settings: акцентом выделены маркер «>» и имя выбранной ВМ,
+	// остальные имена — обычным текстом; статусы сохраняют свои цвета.
 	rows := make([][]string, 0, len(vms))
-	for _, vm := range vms {
-		rows = append(rows, vmRow(vm, now))
+	for index, vm := range vms {
+		row := vmRow(vm, now)
+		if index != cursor {
+			row[0] = vmLabel(vm)
+		}
+		rows = append(rows, row)
 	}
 	table := strings.Split(strings.TrimRight(renderTable(listHeaders, rows), "\n"), "\n")
 	header := table[0]

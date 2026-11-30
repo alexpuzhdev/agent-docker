@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Иконка движется только пока действие идёт: кадры в разные моменты
@@ -41,6 +42,43 @@ func TestActivityMovesOnlyWhileRunning(t *testing.T) {
 	failed := state.finish("", errors.New("нет\x1b[31m ответа"))
 	if line := failed.line(start); !strings.Contains(line, "✗ нет") || strings.Contains(line, "\x1b[31m") {
 		t.Fatalf("ошибка показана неверно: %q", line)
+	}
+}
+
+// Звёздочка пульсирует: из маленькой точки раскрывается до полной и тем же
+// путём сжимается. Каждый кадр — один символ, поэтому строка индикатора не
+// меняет ширину ни в цвете, ни без него, и подпись после иконки не прыгает.
+func TestActivityStarPulsesWithoutWidthJump(t *testing.T) {
+	count := len(activityIcon)
+	distinct := map[string]bool{}
+	for index, icon := range activityIcon {
+		if utf8.RuneCountInString(icon) != 1 || visibleWidth(icon) != 1 {
+			t.Fatalf("кадр %d %q шире одного символа", index, icon)
+		}
+		distinct[icon] = true
+		if index > 0 && activityIcon[count-index] != icon {
+			t.Fatalf("пульсация несимметрична: кадр %d %q, зеркальный %q", index, icon, activityIcon[count-index])
+		}
+	}
+	if len(distinct) < 4 || activityIcon[0] == activityIcon[count/2] {
+		t.Fatalf("звёздочка не раскрывается: %v", activityIcon)
+	}
+	for _, colored := range []bool{false, true} {
+		if colored {
+			withColors(t)
+			screenMotion = true
+			t.Cleanup(func() { screenMotion = false })
+		}
+		start := time.Unix(1000, 0)
+		state := startActivity(start, "опрашивается канал")
+		width := -1
+		for step := 0; step < count; step++ {
+			line := state.line(start.Add(time.Duration(step) * activityFrame))
+			if width >= 0 && visibleWidth(line) != width {
+				t.Fatalf("ширина строки скачет: %d и %d (%q)", width, visibleWidth(line), line)
+			}
+			width = visibleWidth(line)
+		}
 	}
 }
 

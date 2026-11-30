@@ -182,19 +182,29 @@ func (item sessionItem) key() string {
 	return ""
 }
 
+// Подписи статусов в списке и карточке сессии: online — сессия или разговор
+// идёт, offline — разговор завершён, unknown — гость не может сказать, идёт
+// ли он. Подключённость и «вне tmux» — дополнительные признаки после запятой.
+// Семантика состояний прежняя: меняются только подписи.
+const (
+	statusOnline  = "online"
+	statusOffline = "offline"
+	statusUnknown = "unknown"
+)
+
 // status — явный статус строки.
 func (item sessionItem) status() string {
 	switch {
 	case item.live != nil && item.live.Attached:
-		return "живая, подключена"
+		return statusOnline + ", подключена"
 	case item.live != nil:
-		return "живая"
+		return statusOnline
 	case item.conversation.Status == conversationLive:
-		return "идёт вне tmux"
+		return statusOnline + ", вне tmux"
 	case item.conversation.Status == conversationUnknown:
-		return "статус неизвестен"
+		return statusUnknown
 	}
-	return "завершена"
+	return statusOffline
 }
 
 // sessionItems собирает строки: сначала живые сессии tmux в порядке канала,

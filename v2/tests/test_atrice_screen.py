@@ -15,6 +15,12 @@ ROOT = Path(__file__).resolve().parents[2]
 ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
 CLEAR_FRAME = b"\x1b[2J\x1b[H"
+# Акцент палитры и сброс цвета (cli/color.go): выбранный пункт — маркер «>»
+# и имя в акценте.
+ACCENT = b"\x1b[38;2;207;122;104m"
+RESET = b"\x1b[0m"
+# Кадры пульсирующей звёздочки индикатора (activityIcon в cli/activity.go).
+STAR_FRAMES = ("⋅", "∗", "✢", "✻")
 SETTINGS_TITLE = "vm-09: настройки".encode()
 # Фоновые опросы канала сессий запущенной ВМ: они идут сами, без нажатий.
 PROBE_TARGETS = frozenset({"vm-sessions-check", "vm-shell-check", "vm-session-direct-check",
@@ -97,7 +103,7 @@ class AtriceScreenTest(unittest.TestCase):
                 raise
         return bytes(output)
 
-    def open_menu(self, wait_file: Path | None = None, running: bool = False) -> int:
+    def open_menu(self, wait_file: Path | None = None, running: bool = False, colored: bool = False) -> int:
         manage_log = self.root / "manage-calls"
         manage_log.write_text("")
         pid, descriptor = pty.fork()
@@ -111,6 +117,9 @@ class AtriceScreenTest(unittest.TestCase):
                 env["ATRICE_TEST_WAIT_FILE"] = str(wait_file)
             if running:
                 env["ATRICE_TEST_RUNNING"] = "1"
+            if colored:
+                env.pop("NO_COLOR")
+                env["COLORTERM"] = "truecolor"
             os.execve(self.binary, [str(self.binary), "--root", str(self.root)], env)
         self.addCleanup(self.close_menu, pid, descriptor)
         return descriptor
@@ -217,6 +226,32 @@ class AtriceScreenTest(unittest.TestCase):
         finally:
             release.touch()
 
+    def test_selection_accent_follows_arrows(self) -> None:
+        # С цветом выбранная ВМ отмечена, как пункт /settings: маркер «>» и
+        # имя в акценте, без фона и добивки до края. Стрелка сразу переносит
+        # акцент на соседнюю ВМ — в следующем кадре, без опроса docker.
+        second = self.root / ".v2-state/vm-10"
+        second.mkdir()
+        self.addCleanup(second.rmdir)
+        calls = self.root / "docker-calls"
+        descriptor = self.open_menu(colored=True)
+        self.read_until(descriptor, b"vm-10")
+        self.collect(descriptor, 0.5)
+        before = calls.read_text()
+        for arrow, name, other in ((b"\x1b[B", b"vm-10", b"vm-09"), (b"\x1b[A", b"vm-09", b"vm-10")):
+            os.write(descriptor, arrow)
+            marked = ACCENT + b"> " + RESET + ACCENT + name
+            # Читаем кадр целиком: один read может захватить строку и подвал.
+            output = self.read_until(descriptor, b"/quit")
+            frame = self.last_frame(output)
+            self.assertIn(marked, frame)
+            self.assertNotIn(ACCENT + other, frame)
+            self.assertNotIn(b"\x1b[48;", frame)
+            self.assertEqual(frame.count(ACCENT + b"> "), 1, frame)
+        self.assertEqual(calls.read_text(), before)
+        os.write(descriptor, b"\x04")
+        self.read_until(descriptor, LEAVE_SCREEN)
+
     def collect(self, descriptor: int, seconds: float) -> bytes:
         """Читает всё, что меню напечатает за отведённое время."""
         deadline = time.monotonic() + seconds
@@ -241,7 +276,7 @@ class AtriceScreenTest(unittest.TestCase):
         try:
             self.read_until(descriptor, "обновляются статусы".encode())
             moving = self.collect(descriptor, 1.2)
-            frames = {icon for icon in ("▰▱▱", "▱▰▱", "▱▱▰") if icon.encode() in moving}
+            frames = {icon for icon in STAR_FRAMES if icon.encode() in moving}
             self.assertGreaterEqual(len(frames), 2, moving[-600:])
             self.assertNotIn(b"\x1b[2J", moving)
             # Обновление спрашивает docker по разу на ВМ, и процессы
@@ -257,7 +292,7 @@ class AtriceScreenTest(unittest.TestCase):
             release.touch()
         self.read_until(descriptor, "✓ статусы обновлены".encode())
         still = self.collect(descriptor, 0.6)
-        for icon in ("▰▱▱", "▱▰▱", "▱▱▰"):
+        for icon in STAR_FRAMES:
             self.assertNotIn(icon.encode(), still)
         os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)

@@ -494,7 +494,7 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 		found := false
 		err := runActivity(feed, console.output, func(line string) string {
 			height, width := terminalSize()
-			return renderSessionsProbe(vm, name, line, width, height)
+			return renderSessionsProbe(vm, name, line, cursor, width, height)
 		}, true, phrases, func(ctx context.Context) error {
 			fresh, found = namedVMContext(ctx, root, name, quiet)
 			if found && fresh.Running() && ctx.Err() == nil {

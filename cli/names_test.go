@@ -129,7 +129,7 @@ func TestRenameFinishedSession(t *testing.T) {
 	if label.Name != "Ревью шлюза" || label.Origin != labelRenamed {
 		t.Fatalf("подпись: %+v", label)
 	}
-	if !strings.Contains(screen, "«Ревью шлюза» (подпись Atrice) · завершена\r\n  разговор "+firstAudit) {
+	if !strings.Contains(screen, "«Ревью шлюза» (подпись Atrice) · offline\r\n  разговор "+firstAudit) {
 		t.Fatalf("новое имя не показано:\n%s", screen)
 	}
 	namedChoice(t, root, []string{"\x1b[B", "/", "\x1b[B", "\r", "\x1b"}, "\x15", "Другое", "\x1b")
@@ -164,7 +164,7 @@ func TestOldSessionWithoutName(t *testing.T) {
 	fakeDirect(t, root, directReady)
 	fakeHistory(t, root, historyFixture(conversationJSON(firstAudit, conversationFinished, "", "", 1)))
 	_, screen := namedChoice(t, root, []string{"\x1b"})
-	if !strings.Contains(screen, "без имени") || !strings.Contains(screen, "выбрано: без имени · завершена\r\n  разговор "+firstAudit) {
+	if !strings.Contains(screen, "без имени") || !strings.Contains(screen, "выбрано: без имени · offline\r\n  разговор "+firstAudit) {
 		t.Fatalf("старая сессия:\n%s", screen)
 	}
 }
@@ -179,13 +179,13 @@ func TestNameSurvivesClose(t *testing.T) {
 	writeSessionLabel(vmDir(t), firstAudit, &sessionLabel{Name: "Аудит Git-шлюза", Origin: labelCreated,
 		Session: "claude-0123456789abcdef"})
 	_, screen := namedChoice(t, root, []string{"\x1b"})
-	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · живая\r\n  разговор "+firstAudit) {
+	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · online\r\n  разговор "+firstAudit) {
 		t.Fatalf("живая сессия без транскрипта:\n%s", screen)
 	}
 	fakeChannel(t, root, liveFixture(liveEmpty, ""))
 	fakeHistory(t, root, historyFixture(conversationJSON(firstAudit, conversationFinished, "", "", 5)))
 	choice, screen := namedChoice(t, root, []string{"\r"})
-	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · завершена") {
+	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · offline") {
 		t.Fatalf("имя потерялось после закрытия:\n%s", screen)
 	}
 	if choice.conversation != firstAudit {
@@ -250,9 +250,9 @@ func TestRenameLiveSession(t *testing.T) {
 
 // Подпись Atrice переживает resume: разговор продолжен в новой сессии tmux,
 // а подпись записана ещё с прежней, и строка показывает то же имя уже живой.
-// Рядом три статуса — «живая» (Online), «завершена» (Offline) и «статус
-// неизвестен» (Unknown) — различимы текстом. Enter на живой подключается к
-// её сессии tmux, а не к одноимённому завершённому разговору.
+// Рядом три статуса — online, offline и unknown — различимы текстом. Enter
+// на живой подключается к её сессии tmux, а не к одноимённому завершённому
+// разговору.
 func TestRenamedNameSurvivesResumeAndStatusesDiffer(t *testing.T) {
 	const resumed = "claude-0123456789abcdef"
 	root, _ := runningGuest(t, liveFixture(liveLive, `{"name":"`+resumed+`","created":1764000200,`+
@@ -267,9 +267,9 @@ func TestRenamedNameSurvivesResumeAndStatusesDiffer(t *testing.T) {
 		Session: "20261123T0915-9f3c"})
 	_, screen := namedChoice(t, root, []string{"\x1b[B", "\x1b[B", "\x1b"})
 	for _, selected := range []string{
-		"выбрано: «Ревью шлюза» (подпись Atrice) · живая\r\n  разговор " + firstAudit,
-		"выбрано: «Аудит Git-шлюза» (имя Claude) · завершена\r\n  разговор " + secondAudit,
-		"выбрано: без имени · статус неизвестен\r\n  разговор " + liveTalk,
+		"выбрано: «Ревью шлюза» (подпись Atrice) · online\r\n  разговор " + firstAudit,
+		"выбрано: «Аудит Git-шлюза» (имя Claude) · offline\r\n  разговор " + secondAudit,
+		"выбрано: без имени · unknown\r\n  разговор " + liveTalk,
 	} {
 		if !strings.Contains(screen, selected) {
 			t.Fatalf("нет строки %q:\n%s", selected, screen)

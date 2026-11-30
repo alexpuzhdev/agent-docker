@@ -68,7 +68,7 @@ func screenChoice(t *testing.T, root string, keys ...string) (sessionChoice, str
 func TestHistoryTwoSameNamesResumeExactConversation(t *testing.T) {
 	root := twoAudits(t)
 	choice, screen := screenChoice(t, root, "\x1b[B", "\x1b[B", "\r")
-	for _, expected := range []string{"живая, подключена", "завершена", "Аудит Git-шлюза",
+	for _, expected := range []string{"online, подключена", "offline", "Аудит Git-шлюза",
 		shortID(firstAudit), shortID(secondAudit), "~/projects/atrice"} {
 		if !strings.Contains(screen, expected) {
 			t.Fatalf("на экране нет %q:\n%s", expected, screen)
@@ -76,7 +76,7 @@ func TestHistoryTwoSameNamesResumeExactConversation(t *testing.T) {
 	}
 	// Живая сессия занимает одну строку: идущий в ней разговор не повторён
 	// завершённой строкой.
-	if strings.Count(screen, shortID(liveTalk)) == 0 || strings.Contains(screen, "идёт вне tmux") {
+	if strings.Count(screen, shortID(liveTalk)) == 0 || strings.Contains(screen, "вне tmux") {
 		t.Fatalf("живой разговор показан неверно:\n%s", screen)
 	}
 	expected := sessionChoice{target: "vm-session-resume", conversation: secondAudit, dir: auditDir}
@@ -196,14 +196,14 @@ func TestHistoryRefusesPossibleDuplicates(t *testing.T) {
 		conversationJSON(firstAudit, conversationLive, "", "Аудит Git-шлюза", 1764000050)))
 	choice, screen := screenChoice(t, root, "\x1b[B", "\r")
 	if choice.target != "" || !strings.Contains(screen, "уже идёт вне сессий Atrice") ||
-		!strings.Contains(screen, "идёт вне tmux") {
+		!strings.Contains(screen, "online, вне tmux") {
 		t.Fatalf("выбрано %+v:\n%s", choice, screen)
 	}
 	fakeHistory(t, root, `{"api":1,"state":"history","liveKnown":false,"history":[`+
 		conversationJSON(firstAudit, conversationUnknown, "", "", 1764000050)+`]}`)
 	choice, screen = screenChoice(t, root, "\x1b[B", "\r")
 	if choice.target != "" || !strings.Contains(screen, "дубль исключить нельзя") ||
-		!strings.Contains(screen, "статус неизвестен") {
+		!strings.Contains(screen, "· unknown") {
 		t.Fatalf("выбрано %+v:\n%s", choice, screen)
 	}
 }

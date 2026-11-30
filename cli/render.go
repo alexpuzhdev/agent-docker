@@ -54,17 +54,22 @@ func gitText(vm VM) string {
 	return summary
 }
 
-// vmRow собирает строку таблицы для одного гостя.
+// vmLabel — имя гостя для таблицы: имя и, если задана, подпись в скобках.
+func vmLabel(vm VM) string {
+	if vm.Alias != "" {
+		return vm.Name + " (" + vm.Alias + ")"
+	}
+	return vm.Name
+}
+
+// vmRow собирает строку таблицы для одного гостя. Имя выделено акцентом;
+// меню снимает его у невыбранных строк.
 func vmRow(vm VM, now time.Time) []string {
 	proxy := "нет"
 	if vm.Proxy {
 		proxy = "есть"
 	}
-	name := vm.Name
-	if vm.Alias != "" {
-		name += " (" + vm.Alias + ")"
-	}
-	return []string{colors.accent(name), statusText(vm), resourcesText(vm), proxy,
+	return []string{colors.accent(vmLabel(vm)), statusText(vm), resourcesText(vm), proxy,
 		gitText(vm), liveText(vm)}
 }
 
