@@ -28,11 +28,12 @@ var menuCommands = []menuCommand{
 	{name: "/shell", summary: "обычная консоль ВМ", vm: true},
 	{name: "/claude", summary: "запустить Claude в ВМ", vm: true},
 	{name: "/auth", summary: "вход Claude Code в ВМ", vm: true},
+	{name: "/orchestrator", summary: "профиль LiteLLM на хосте для всех ВМ"},
 	{name: "/new", summary: "создать ВМ"},
 	{name: "/refresh", summary: "обновить статусы"},
 	{name: "/help", summary: "клавиши и команды"},
 	{name: "/quit", summary: "выйти"},
-	// Прежние имена пунктов /settings работают в 0.1.1 и уйдут в следующей
+	// Прежние имена пунктов /settings работают в 0.1.2 и уйдут в следующей
 	// версии: открывают /settings сразу на своём пункте.
 	{name: "/git", summary: "прежнее имя: /settings → Git-шлюз", vm: true, hidden: true},
 	{name: "/vm", summary: "прежнее имя /settings", vm: true, hidden: true},

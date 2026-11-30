@@ -74,6 +74,10 @@ const (
 	formNone formEvent = iota
 	formSave
 	formCancel
+	// formCheck и formClear — кнопки формы профиля оркестратора: проверка
+	// подключения и удаление сохранённого ключа.
+	formCheck
+	formClear
 )
 
 // newGitForm заполняет форму сохранённой настройкой, кроме токена: его
