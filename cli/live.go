@@ -127,7 +127,7 @@ func (report *Live) liveWorks() bool {
 }
 
 // consoleBusy сообщает, что пользовательская консоль гостя сейчас занята.
-// Это отдельная отметка, а не запрет: клавиша c по ней не блокируется.
+// Это отдельная отметка, а не запрет: обычная консоль по ней не блокируется.
 func (report *Live) consoleBusy() bool {
 	return report != nil && report.Console == "busy"
 }

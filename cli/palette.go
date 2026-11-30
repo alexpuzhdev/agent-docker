@@ -8,30 +8,35 @@ import (
 
 // menuCommand — команда строки со слешем в меню. Строка открывается клавишей
 // «/», как в Claude Code: под ней появляются подсказки, стрелки выбирают одну,
-// Tab дописывает её, Enter выполняет. Настройка ВМ, прокси и Git доступна
-// отсюда целиком, поэтому буквенные клавиши для неё не нужны: они остались
-// только как сокращения.
+// Tab дописывает её, Enter выполняет. Это единственный путь к действиям из
+// списка: одиночных буквенных действий в нём нет.
 type menuCommand struct {
 	name    string
 	summary string
 	// vm — команда действует на ВМ: подсвеченную или названную аргументом.
 	vm bool
+	// hidden — прежнее имя, оставленное на одну версию: команда выполняется,
+	// но в подсказках видна, только когда набрана целиком.
+	hidden bool
 }
 
-// menuCommands — команды в порядке подсказок. Первыми стоят настройки, ради
-// которых строка и появилась.
+// menuCommands — команды в порядке подсказок. Первым стоит /settings —
+// единый вход в настройки ВМ.
 var menuCommands = []menuCommand{
-	{"/git", "Git-шлюз ВМ: статус, режим и настройка", true},
-	{"/vm", "действия с ВМ: запуск, остановка, имя, логи, удаление", true},
-	{"/proxy", "upstream-прокси ВМ; у новой ВМ — первая настройка", true},
-	{"/new", "создать ВМ", false},
-	{"/sessions", "живые сессии ВМ — то же, что Enter в списке", true},
-	{"/shell", "обычная консоль ВМ", true},
-	{"/claude", "запустить Claude в ВМ", true},
-	{"/auth", "вход Claude Code внутри ВМ", true},
-	{"/refresh", "заново спросить статусы ВМ и сессий", false},
-	{"/help", "клавиши и команды меню", false},
-	{"/quit", "выйти из atrice", false},
+	{name: "/settings", summary: "настройки ВМ: питание, прокси, Git, имя, вход, логи", vm: true},
+	{name: "/sessions", summary: "сессии ВМ — то же, что Enter", vm: true},
+	{name: "/shell", summary: "обычная консоль ВМ", vm: true},
+	{name: "/claude", summary: "запустить Claude в ВМ", vm: true},
+	{name: "/auth", summary: "вход Claude Code в ВМ", vm: true},
+	{name: "/new", summary: "создать ВМ"},
+	{name: "/refresh", summary: "обновить статусы"},
+	{name: "/help", summary: "клавиши и команды"},
+	{name: "/quit", summary: "выйти"},
+	// Прежние имена пунктов /settings работают в 0.1.2 и уйдут в следующей
+	// версии: открывают /settings сразу на своём пункте.
+	{name: "/git", summary: "прежнее имя: /settings → Git-шлюз", vm: true, hidden: true},
+	{name: "/vm", summary: "прежнее имя /settings", vm: true, hidden: true},
+	{name: "/proxy", summary: "прежнее имя: /settings → Прокси", vm: true, hidden: true},
 }
 
 // paletteLimit — сколько подсказок показывается под строкой одновременно.
@@ -97,7 +102,8 @@ func foldWord(word string) string {
 
 // commandMatches подбирает команды по началу первого слова. Пока введено
 // только имя команды, подсказки сужаются; после пробела остаётся одна —
-// та, чьи аргументы набираются.
+// та, чьи аргументы набираются. Скрытые прежние имена подсказываются только
+// набранными целиком.
 func commandMatches(text string) []menuCommand {
 	word := commandWord(text)
 	if word == "" {
@@ -112,7 +118,7 @@ func commandMatches(text string) []menuCommand {
 		if finished && command.name == word {
 			return []menuCommand{command}
 		}
-		if !finished && strings.HasPrefix(command.name, word) {
+		if !finished && strings.HasPrefix(command.name, word) && (!command.hidden || command.name == word) {
 			found = append(found, command)
 		}
 	}
@@ -269,7 +275,7 @@ func commandFooter(prompt commandPrompt, notice string, width int) []string {
 	if len(matches) == 0 {
 		lines = append(lines, truncate(colors.muted("  нет такой команды; Backspace — исправить, Esc — закрыть"), width))
 	}
-	lines = append(lines, truncate(colors.muted("↑↓ выбор   Tab дописать   Enter выполнить   Esc закрыть"), width))
+	lines = append(lines, truncate(colors.muted("Enter выполнить   Tab дописать   Esc закрыть"), width))
 	lines = append(lines, truncate(notice, width))
 	lines = append(lines, promptLine(prompt.input, width))
 	return lines

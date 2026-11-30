@@ -44,6 +44,41 @@ func TestActivityMovesOnlyWhileRunning(t *testing.T) {
 	}
 }
 
+// Перелив подписи идёт только пока действие выполняется и только там, где
+// кадры перерисовываются на месте. Итог после действия неподвижен и без
+// перелива; в обычном экране подпись — ровный текст, чтобы прокрутка
+// оставалась чистой.
+func TestCaptionShimmersOnlyWhileRunning(t *testing.T) {
+	withColors(t)
+	start := time.Unix(1000, 0)
+	state := startActivity(start, "опрашивается канал")
+	if line := state.line(start.Add(3 * activityFrame)); !strings.Contains(line, " опрашивается канал") {
+		t.Fatalf("без движения подпись должна быть ровной: %q", line)
+	}
+	screenMotion = true
+	t.Cleanup(func() { screenMotion = false })
+	frames := map[string]bool{}
+	for step := 0; step < 12; step++ {
+		line := state.line(start.Add(time.Duration(step) * activityFrame))
+		if !strings.Contains(stripEscapes(line), "опрашивается канал") {
+			t.Fatalf("перелив исказил подпись: %q", line)
+		}
+		frames[line] = true
+	}
+	if len(frames) < 6 {
+		t.Fatalf("перелив не бежит: %d разных кадров", len(frames))
+	}
+	done := state.finish("статусы обновлены", nil)
+	if done.line(start) != done.line(start.Add(time.Hour)) || done.line(start) != colors.good("✓ статусы обновлены") {
+		t.Fatalf("итог должен быть неподвижным и без перелива: %q", done.line(start))
+	}
+	// NO_COLOR: палитра выключена — ни иконка, ни подпись не красятся.
+	colors = palette{}
+	if line := state.line(start.Add(5 * activityFrame)); line != stripEscapes(line) {
+		t.Fatalf("без палитры в строке есть управляющие последовательности: %q", line)
+	}
+}
+
 // fakeFeed — клавиши для runActivity: ввод считается пришедшим сразу.
 // Счётчик показывает, сколько чтений начато: висящих после действия быть не
 // должно.
@@ -91,6 +126,30 @@ func TestActivityCancelStopsWorkAndKeepsTypedKeys(t *testing.T) {
 	}
 	if reads.Load() != 2 {
 		t.Fatalf("после действия осталось лишнее чтение: %d", reads.Load())
+	}
+}
+
+// Буквы опрос не прерывают: прежняя q (и русская й на той же клавише)
+// отменяла действие. Теперь работа доходит до конца, а буквы в том же
+// порядке достаются экрану, где тоже ничего не делают.
+func TestActivityLettersDoNotCancel(t *testing.T) {
+	letters := []string{"q", "й", "Q", "Й", "j", "о"}
+	feed, reads := fakeFeed(t, letters...)
+	err := runActivity(feed, io.Discard, func(line string) string { return line }, true, []string{"ждём"},
+		func(ctx context.Context) error {
+			deadline := time.Now().Add(time.Second)
+			for reads.Load() < int32(len(letters)) && time.Now().Before(deadline) && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			return ctx.Err()
+		})
+	if err != nil {
+		t.Fatalf("буквы прервали действие: %v", err)
+	}
+	for _, letter := range letters {
+		if event := feed.next(); event.key != []rune(letter)[0] {
+			t.Fatalf("буква %q потерялась или пришла не по порядку: %q", letter, event.key)
+		}
 	}
 }
 

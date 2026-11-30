@@ -46,35 +46,24 @@ func TestWindowStartKeepsCursorVisible(t *testing.T) {
 
 func TestNavigationKeys(t *testing.T) {
 	cases := map[rune]menuAction{
-		'q': actionQuit, keyInterrupt: actionQuit, keyEndOfStream: actionQuit,
-		'k': actionUp, keyUp: actionUp,
-		'j': actionDown, keyDown: actionDown,
-		'r': actionRefresh, 'n': actionCreate,
+		keyInterrupt: actionQuit, keyEndOfStream: actionQuit,
+		keyUp: actionUp, keyDown: actionDown,
+		// Прежние буквы навигации и выхода больше ничего не делают: выход —
+		// /quit, Ctrl+C или Ctrl+D, курсор — стрелки.
+		'q': actionNone, 'j': actionNone, 'k': actionNone,
+		'й': actionNone, 'о': actionNone, 'л': actionNone,
+		// Обновление и создание — команды /refresh и /new, не буквы.
+		'r': actionNone, 'n': actionNone,
 		'c': actionNone, 'z': actionNone,
 		// Буквы стрелок сами по себе действиями не стали: стрелка приходит
 		// отдельной руной, иначе ввод A переводил бы курсор.
 		'A': actionNone, 'B': actionNone,
+		// Esc в списке ВМ не выходит: возвращаться отсюда некуда.
+		keyEscape: actionNone,
 	}
 	for key, expected := range cases {
 		if got := navigation(key); got != expected {
 			t.Fatalf("клавиша %q дала %q, ожидалось %q", key, got, expected)
-		}
-	}
-}
-
-func TestKeyActionsCoverManageTargets(t *testing.T) {
-	expected := map[rune]string{
-		'c': "vm-console", 'a': "claude", 'u': "vm-up", 's': "vm-stop",
-		'g': "vm-git-status", 'l': "vm-logs", 'p': "vm-profile", 'd': "vm-remove",
-	}
-	for key, target := range expected {
-		if keyActions[key] != target {
-			t.Fatalf("клавиша %q должна вызывать %s, вызывает %s", key, target, keyActions[key])
-		}
-	}
-	for key := range keyActions {
-		if navigation(key) != actionNone {
-			t.Fatalf("клавиша %q занята навигацией и действием одновременно", key)
 		}
 	}
 }
@@ -106,7 +95,7 @@ func TestRenderMenuFitsTerminal(t *testing.T) {
 
 func TestRenderMenuEmptyList(t *testing.T) {
 	frame := renderMenu(nil, 0, 60, 24, "/root", "", time.Now())
-	if !strings.Contains(frame, "клавишей n") {
+	if !strings.Contains(frame, "/new") {
 		t.Fatalf("пустой список должен подсказывать создание: %s", frame)
 	}
 }

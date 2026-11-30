@@ -5,20 +5,19 @@ import (
 	"time"
 )
 
-// hints — подсказки под списком. Настройка ведётся командами со слешем, как
-// в Claude Code: «/» открывает строку с подсказками, и помнить буквы не
-// нужно. Прежние буквы остались сокращениями и перечислены в /help.
+// hints — подсказки под списком. Одиночные буквы ничего не запускают:
+// случайно набранная буква, в том числе в русской раскладке, не должна
+// останавливать ВМ или открывать консоль. Действия — в строке команд «/», как
+// в Claude Code, настройки ВМ — в /settings.
 var hints = []string{
-	"↑↓ выбор ВМ   Enter её живые сессии   / команды: /git /vm /proxy /new /help",
-	"c оболочка   a Claude   r обновить   q выход   остальные сокращения — /help",
+	"↑↓ выбор   Enter сессии   / команды и /settings   /quit выход",
 }
 
-// sessionHints — подсказки экрана живых сессий одного гостя. Enter здесь
-// только подтверждает подсвеченную сессию; обычная консоль и запуск агента
-// остаются отдельными пунктами и вызываются своими клавишами.
+// sessionHints — подсказки экрана сессий одного гостя. Enter только
+// подтверждает подсвеченную сессию; новая сессия, переименование, обычная
+// консоль и обновление — в меню действий «/».
 var sessionHints = []string{
-	"Enter: живая — подключиться, завершённая — продолжить   c оболочка   r обновить",
-	"a новая сессия с именем   e переименовать выбранную   Ctrl+], Esc или q — назад",
+	"↑↓ выбор   Enter подключиться или продолжить   / действия   Esc назад",
 }
 
 // selectedLine описывает выбранную строку целиком: имя с его источником,
@@ -58,35 +57,20 @@ const (
 	actionHelp    menuAction = "help"
 )
 
-// keyActions — клавиши, которым соответствует цель manage.sh. Ключи —
-// латинские буквы нижнего регистра: клавиша приводится к ним до поиска.
-var keyActions = map[rune]string{
-	'c': "vm-console",
-	'a': "claude",
-	'u': "vm-up",
-	's': "vm-stop",
-	'g': "vm-git-status",
-	'e': "vm-setup",
-	'm': "alias",
-	'i': "claude-auth",
-	'l': "vm-logs",
-	'p': "vm-profile",
-	'd': "vm-remove",
-}
-
-// navigation переводит нажатую клавишу в действие навигации.
+// navigation переводит нажатую клавишу в действие навигации. Букв здесь нет
+// вовсе: прежние буквенные действия (s останавливала ВМ, d удаляла, c
+// открывала консоль, q закрывала список, j и k двигали курсор) срабатывали
+// от случайного нажатия, а в русской раскладке — от любого набранного слова.
+// Курсор двигают стрелки, выход — /quit или системные Ctrl+C и Ctrl+D,
+// обновление и создание — команды /refresh и /new.
 func navigation(key rune) menuAction {
 	switch key {
-	case 'q', keyInterrupt, keyEndOfStream:
+	case keyInterrupt, keyEndOfStream:
 		return actionQuit
-	case 'k', keyUp:
+	case keyUp:
 		return actionUp
-	case 'j', keyDown:
+	case keyDown:
 		return actionDown
-	case 'r':
-		return actionRefresh
-	case 'n':
-		return actionCreate
 	}
 	return actionNone
 }
@@ -194,7 +178,7 @@ func shellTrouble(vm VM) string {
 	if !vm.Live.shellWorking() {
 		return ""
 	}
-	return vm.Name + ": на serial-оболочке работает приложение — войдите по c, " +
+	return vm.Name + ": на serial-оболочке работает приложение — войдите обычной консолью (/shell), " +
 		"завершите его штатно, и оболочка вернёт приглашение"
 }
 
@@ -220,7 +204,7 @@ func liveStateLine(vm VM) string {
 		line += "; оболочка гостя ждёт ввод"
 	}
 	if vm.Live.directWorks() {
-		// Прямой путь независим от serial: Enter и a работают и при занятой
+		// Прямой путь независим от serial: Enter и новая сессия работают и при занятой
 		// оболочке, поэтому про это стоит сказать прямо.
 		line += "; прямой вход в сессии доступен"
 	}
@@ -355,11 +339,7 @@ func renderSessions(vm VM, cursor int, notice string, width, height int, now tim
 		lines = append(lines, "", truncate(colors.muted("консоль гостя сейчас занята"), width))
 	}
 	lines = append(lines, "")
-	for index, hint := range sessionHints {
-		if index == 1 && !vm.Live.directWorks() {
-			// Имя при создании передаётся только прямым путём.
-			hint = "a новая сессия (имя — после первого сообщения, клавишей e)   e переименовать   q назад"
-		}
+	for _, hint := range sessionHints {
 		lines = append(lines, truncate(colors.muted(hint), width))
 	}
 	lines = append(lines, truncate(notice, width))
@@ -376,7 +356,7 @@ func renderSessions(vm VM, cursor int, notice string, width, height int, now tim
 // видна всегда: опрос может идти долго.
 func renderSessionsProbe(vm VM, name, line string, width, height int) string {
 	if vm.Name != "" {
-		return renderSessions(vm, -1, line+colors.muted("  · q или Esc — прервать"), width, height, time.Now())
+		return renderSessions(vm, -1, line+colors.muted("  · Esc — прервать"), width, height, time.Now())
 	}
 	if width < 20 {
 		width = 20
@@ -386,7 +366,7 @@ func renderSessionsProbe(vm VM, name, line string, width, height int) string {
 		"",
 		truncate(line, width),
 		"",
-		truncate(colors.muted("q или Esc — прервать и вернуться в список"), width),
+		truncate(colors.muted("Esc — прервать и вернуться в список"), width),
 	}
 	if height > 0 && len(lines) > height {
 		lines = lines[:height]
@@ -448,7 +428,7 @@ func renderMenuWith(vms []VM, cursor, width, height int, root, notice string,
 	header := table[0]
 	body := table[1:]
 	if len(vms) == 0 {
-		body = []string{"гостей нет, создайте первого: /new (или клавишей n)"}
+		body = []string{"гостей нет, создайте первого: /new"}
 	}
 	// Кадр занимает ровно height строк: заголовок, корень, пустая строка,
 	// шапка таблицы, список, пустая строка и подвал — подсказки со строкой

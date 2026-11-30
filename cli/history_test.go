@@ -67,7 +67,7 @@ func screenChoice(t *testing.T, root string, keys ...string) (sessionChoice, str
 // подсвеченный разговор по полному идентификатору и с его каталогом.
 func TestHistoryTwoSameNamesResumeExactConversation(t *testing.T) {
 	root := twoAudits(t)
-	choice, screen := screenChoice(t, root, "j", "j", "\r")
+	choice, screen := screenChoice(t, root, "\x1b[B", "\x1b[B", "\r")
 	for _, expected := range []string{"живая, подключена", "завершена", "Аудит Git-шлюза",
 		shortID(firstAudit), shortID(secondAudit), "~/projects/atrice"} {
 		if !strings.Contains(screen, expected) {
@@ -83,7 +83,7 @@ func TestHistoryTwoSameNamesResumeExactConversation(t *testing.T) {
 	if choice != expected {
 		t.Fatalf("выбрано %+v, ожидалось %+v", choice, expected)
 	}
-	first, _ := screenChoice(t, root, "j", "\r")
+	first, _ := screenChoice(t, root, "\x1b[B", "\r")
 	if first.conversation != firstAudit {
 		t.Fatalf("первый из одинаковых: %+v", first)
 	}
@@ -176,7 +176,7 @@ func TestHistoryReentryAttachesInsteadOfDuplicate(t *testing.T) {
 			conversationJSON(firstAudit, conversationLive, "resume-"+firstAudit, "Аудит Git-шлюза", 1764000300),
 			conversationJSON(secondAudit, conversationFinished, "", "Аудит Git-шлюза", 1764000010),
 		))
-	}, "j", "\r")
+	}, "\x1b[B", "\r")
 	console := streams{output: io.Discard, errors: io.Discard}
 	choice, err := sessionsScreenChoice(root, "vm-01", console, console)
 	if err != nil {
@@ -194,14 +194,14 @@ func TestHistoryRefusesPossibleDuplicates(t *testing.T) {
 	root := twoAudits(t)
 	fakeHistory(t, root, historyFixture(
 		conversationJSON(firstAudit, conversationLive, "", "Аудит Git-шлюза", 1764000050)))
-	choice, screen := screenChoice(t, root, "j", "\r")
+	choice, screen := screenChoice(t, root, "\x1b[B", "\r")
 	if choice.target != "" || !strings.Contains(screen, "уже идёт вне сессий Atrice") ||
 		!strings.Contains(screen, "идёт вне tmux") {
 		t.Fatalf("выбрано %+v:\n%s", choice, screen)
 	}
 	fakeHistory(t, root, `{"api":1,"state":"history","liveKnown":false,"history":[`+
 		conversationJSON(firstAudit, conversationUnknown, "", "", 1764000050)+`]}`)
-	choice, screen = screenChoice(t, root, "j", "\r")
+	choice, screen = screenChoice(t, root, "\x1b[B", "\r")
 	if choice.target != "" || !strings.Contains(screen, "дубль исключить нельзя") ||
 		!strings.Contains(screen, "статус неизвестен") {
 		t.Fatalf("выбрано %+v:\n%s", choice, screen)
@@ -213,14 +213,14 @@ func TestHistoryRefusesPossibleDuplicates(t *testing.T) {
 func TestHistoryResumeNeedsDirectPath(t *testing.T) {
 	root := twoAudits(t)
 	fakeDirect(t, root, directAbsent)
-	choice, screen := screenChoice(t, root, "j", "\r")
+	choice, screen := screenChoice(t, root, "\x1b[B", "\r")
 	if choice.target != "" || !strings.Contains(screen, "только прямым путём") {
 		t.Fatalf("выбрано %+v:\n%s", choice, screen)
 	}
 }
 
 // Отмена: Esc во время проверки перед входом ничего не запускает и
-// оставляет экран; следующий q закрывает его.
+// оставляет экран; следующий Esc закрывает его.
 func TestHistoryEnterCheckCanBeCanceled(t *testing.T) {
 	root := twoAudits(t)
 	script, err := os.ReadFile(filepath.Join(root, marker))
@@ -233,7 +233,7 @@ func TestHistoryEnterCheckCanBeCanceled(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, marker), []byte(slow), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	typeKeys(t, "j", "\r")
+	typeKeys(t, "\x1b[B", "\r")
 	inner := readMenuKey
 	count := 0
 	readMenuKey = func() (rune, error) {
@@ -247,7 +247,7 @@ func TestHistoryEnterCheckCanBeCanceled(t *testing.T) {
 			return keyEscape, nil
 		}
 		if count == 4 {
-			return 'q', nil
+			return keyEscape, nil
 		}
 		return inner()
 	}
@@ -276,7 +276,7 @@ func TestHistoryStatesForOldGuestsAndMissingHistory(t *testing.T) {
 	for report, expected := range cases {
 		root, _ := runningGuest(t, liveFixture(liveLive, liveSessionFixture))
 		fakeHistory(t, root, report)
-		_, screen := screenChoice(t, root, "q")
+		_, screen := screenChoice(t, root, "\x1b")
 		if !strings.Contains(screen, expected) || !strings.Contains(screen, "20261123T0915-9f3c") {
 			t.Fatalf("%s: нет %q или живой сессии:\n%s", report, expected, screen)
 		}

@@ -60,27 +60,34 @@ func TestSessionsScreenKeysChooseTarget(t *testing.T) {
 		expected string
 		session  string
 	}{
-		{"консоль по c", []string{"c"}, "vm-console", ""},
-		{"консоль по русской с", []string{"с"}, "vm-console", ""},
-		// a на экране сессий создаёт новую сессию рядом с живыми, а не
-		// входит в существующую: имя ей даёт manage.sh, поэтому RESUME пуст.
-		{"новая сессия по a", []string{"a"}, "vm-session-claude", ""},
-		{"новая сессия по русской ф", []string{"ф"}, "vm-session-claude", ""},
-		{"возврат по q", []string{"q"}, "", ""},
-		{"возврат по русской й", []string{"й"}, "", ""},
+		// Действия — пункты меню «/»: новая сессия, переименование, консоль,
+		// обновление. Буквы на экране сессий ничего не делают.
+		{"консоль через меню", []string{"/", "\x1b[B", "\x1b[B", "\r"}, "vm-console", ""},
+		// Новая сессия создаётся рядом с живыми, а не входит в существующую:
+		// имя ей даёт manage.sh, поэтому RESUME пуст.
+		{"новая сессия через меню", []string{"/", "\r"}, "vm-session-claude", ""},
+		{"меню русской точкой", []string{".", "\r"}, "vm-session-claude", ""},
+		{"Esc закрывает меню, а не экран", []string{"/", "\x1b", "\x1d"}, "", ""},
+		{"буквы ничего не делают", []string{"c", "a", "e", "r", "с", "ф", "\x1d"}, "", ""},
+		// Прежние q, j, k и их русские й, о, л экран не закрывают и курсор не
+		// двигают: Enter после них подтверждает первую сессию.
+		{"q и й не закрывают", []string{"q", "й", "Q", "Й", "\r"}, "vm-console", ""},
+		{"j и о не двигают курсор", []string{"j", "о", "J", "О", "\r"}, "vm-console", ""},
+		{"ю не открывает меню действий", []string{"ю", "\r"}, "vm-console", ""},
+		{"все буквы обеих раскладок", append(keyboardLetters(), "\r"), "vm-console", ""},
 		{"возврат по Ctrl+]", []string{"\x1d"}, "", ""},
 		{"возврат по Esc", []string{"\x1b"}, "", ""},
-		{"обновление и возврат", []string{"r", "\x1d"}, "", ""},
+		{"обновление и возврат", []string{"/", "\x1b[B", "\x1b[B", "\x1b[B", "\r", "\x1d"}, "", ""},
 		// Enter подтверждает подсвеченную сессию. Первая в фикстуре уже
 		// подключена: её клиент tmux занимает оболочку гостя, поэтому
 		// возвращаются в неё консолью — так же выглядит возврат после Ctrl+].
 		{"подключённая сессия по CR", []string{"\r"}, "vm-console", ""},
 		{"подключённая сессия по LF", []string{"\n"}, "vm-console", ""},
-		{"вниз и вверх возвращают выбор", []string{"j", "k", "\r"}, "vm-console", ""},
+		{"вниз и вверх возвращают выбор", []string{"\x1b[B", "\x1b[A", "\r"}, "vm-console", ""},
 		// Вторая отсоединена: к ней подключаются целью vm-session-open.
 		{"отсоединённая сессия стрелкой CSI", []string{"\x1b[B", "\r"}, "vm-session-open", "20261122T2030-11ab"},
 		{"отсоединённая сессия стрелкой SS3", []string{"\x1bOB", "\r"}, "vm-session-open", "20261122T2030-11ab"},
-		{"отсоединённая сессия по LF", []string{"j", "\n"}, "vm-session-open", "20261122T2030-11ab"},
+		{"отсоединённая сессия по LF", []string{"\x1b[B", "\n"}, "vm-session-open", "20261122T2030-11ab"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -235,7 +242,7 @@ func TestSessionsScreenEnterNeedsSelection(t *testing.T) {
 	if _, err := os.Stat(log); err == nil {
 		t.Fatal("Enter без выбора не должен запускать цели")
 	}
-	if !strings.Contains(output.String(), "живых сессий нет") {
+	if !strings.Contains(output.String(), "сессий нет: / — новая сессия") {
 		t.Fatalf("экран должен объяснить, что подтверждать нечего: %s", output)
 	}
 	// На старом образе и при отказе канала — то же самое.
@@ -485,7 +492,7 @@ func TestShellStateTellsSerialApart(t *testing.T) {
 				// команда ушла бы приложению как нажатия клавиш. Завершать его
 				// за пользователя нельзя, поэтому отказ называет обычный вход.
 				for _, trouble := range []string{claudeTrouble(vms[0]), newSessionTrouble(vms[0])} {
-					if !strings.Contains(trouble, "войдите по c") {
+					if !strings.Contains(trouble, "войдите обычной консолью (/shell)") {
 						t.Fatalf("отказ при занятой оболочке: %q", trouble)
 					}
 				}
@@ -524,14 +531,14 @@ func TestDirectPathOpensSessionsWithBusySerial(t *testing.T) {
 	}{
 		// Прямым путём a сначала спрашивает имя; Enter — без имени, а имя
 		// сессии tmux теперь даёт CLI вместе с идентификатором разговора.
-		{"новая сессия прямым путём", directReady, []string{"a"}, "vm-session-new", "claude-*"},
-		{"новая сессия по русской ф", directReady, []string{"ф"}, "vm-session-new", "claude-*"},
+		{"новая сессия прямым путём", directReady, []string{"/", "\r"}, "vm-session-new", "claude-*"},
+		{"новая сессия из меню русской точкой", directReady, []string{".", "\r"}, "vm-session-new", "claude-*"},
 		{"подключённая сессия прямым путём", directReady, []string{"\r"},
 			"vm-session-direct", "20261123T0915-9f3c"},
-		{"без прямого пути — через консоль", directAbsent, []string{"a"}, "vm-session-claude", ""},
+		{"без прямого пути — через консоль", directAbsent, []string{"/", "\r"}, "vm-session-claude", ""},
 		{"без прямого пути подключённая идёт консолью", directAbsent, []string{"\r"},
 			"vm-console", ""},
-		{"служба не установлена — тоже через консоль", directSilent, []string{"a"},
+		{"служба не установлена — тоже через консоль", directSilent, []string{"/", "\r"},
 			"vm-session-claude", ""},
 	}
 	for _, test := range cases {

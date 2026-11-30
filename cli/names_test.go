@@ -69,7 +69,7 @@ func namedChoice(t *testing.T, root string, keys []string, input ...string) (ses
 // показывает имя в списке сразу.
 func TestCreateSessionWithName(t *testing.T) {
 	root := twoAudits(t)
-	choice, screen := namedChoice(t, root, []string{"a"}, "Аудит Git-шлюза\r")
+	choice, screen := namedChoice(t, root, []string{"/", "\r"}, "Аудит Git-шлюза\r")
 	if !strings.Contains(screen, "новая сессия Claude") || !strings.Contains(screen, "Esc отмена") {
 		t.Fatalf("строка имени не показана:\n%s", screen)
 	}
@@ -99,14 +99,14 @@ func TestCreateSessionWithName(t *testing.T) {
 // подписи.
 func TestCreateSessionCancelAndEmptyName(t *testing.T) {
 	root := twoAudits(t)
-	choice, screen := namedChoice(t, root, []string{"a", "q"}, "Черновик", "\x1b")
+	choice, screen := namedChoice(t, root, []string{"/", "\r", "\x1b"}, "Черновик", "\x1b")
 	if choice.target != "" || !strings.Contains(screen, "создание отменено") {
 		t.Fatalf("отмена не сработала: %+v\n%s", choice, screen)
 	}
 	if _, err := os.Stat(filepath.Join(vmDir(t), sessionNamesFile)); err == nil {
 		t.Fatal("отменённое создание записало подпись")
 	}
-	choice, _ = namedChoice(t, root, []string{"a"}, "   \r")
+	choice, _ = namedChoice(t, root, []string{"/", "\r"}, "   \r")
 	if choice.target != "vm-session-new" || choice.title != "" || choice.created == "" {
 		t.Fatalf("пустое имя: %+v", choice)
 	}
@@ -120,8 +120,9 @@ func TestCreateSessionCancelAndEmptyName(t *testing.T) {
 // подпись, и снова видно штатное имя Claude.
 func TestRenameFinishedSession(t *testing.T) {
 	root := twoAudits(t)
-	_, screen := namedChoice(t, root, []string{"j", "e", "q"}, "\x15", "Ревью шлюза\r")
-	if !strings.Contains(screen, "переименовать сессию") || !strings.Contains(screen, "e переименовать") {
+	_, screen := namedChoice(t, root, []string{"\x1b[B", "/", "\x1b[B", "\r", "\x1b"}, "\x15", "Ревью шлюза\r")
+	if !strings.Contains(screen, "переименовать сессию") || !strings.Contains(screen, "Переименовать выбранную") ||
+		!strings.Contains(screen, "/ действия") {
 		t.Fatalf("переименование не видно в интерфейсе:\n%s", screen)
 	}
 	label := readSessionLabels(vmDir(t))[firstAudit]
@@ -131,11 +132,11 @@ func TestRenameFinishedSession(t *testing.T) {
 	if !strings.Contains(screen, "«Ревью шлюза» (подпись Atrice) · завершена\r\n  разговор "+firstAudit) {
 		t.Fatalf("новое имя не показано:\n%s", screen)
 	}
-	namedChoice(t, root, []string{"j", "e", "q"}, "\x15", "Другое", "\x1b")
+	namedChoice(t, root, []string{"\x1b[B", "/", "\x1b[B", "\r", "\x1b"}, "\x15", "Другое", "\x1b")
 	if readSessionLabels(vmDir(t))[firstAudit].Name != "Ревью шлюза" {
 		t.Fatal("отмена переименования изменила имя")
 	}
-	_, screen = namedChoice(t, root, []string{"j", "e", "q"}, "\x15", "\r")
+	_, screen = namedChoice(t, root, []string{"\x1b[B", "/", "\x1b[B", "\r", "\x1b"}, "\x15", "\r")
 	if _, known := readSessionLabels(vmDir(t))[firstAudit]; known || !strings.Contains(screen, "подпись снята") ||
 		!strings.Contains(screen, "«Аудит Git-шлюза» (имя Claude)") {
 		t.Fatalf("пустое имя не сняло подпись:\n%s", screen)
@@ -148,7 +149,7 @@ func TestSameNamesStayDistinct(t *testing.T) {
 	root := twoAudits(t)
 	writeSessionLabel(vmDir(t), secondAudit, &sessionLabel{Name: "Ревью", Origin: labelRenamed})
 	writeSessionLabel(vmDir(t), firstAudit, &sessionLabel{Name: "Ревью", Origin: labelRenamed})
-	choice, screen := namedChoice(t, root, []string{"j", "j", "\r"})
+	choice, screen := namedChoice(t, root, []string{"\x1b[B", "\x1b[B", "\r"})
 	if strings.Count(screen, "Ревью") < 2 || !strings.Contains(screen, "разговор "+secondAudit) {
 		t.Fatalf("одинаковые имена не различимы:\n%s", screen)
 	}
@@ -162,7 +163,7 @@ func TestOldSessionWithoutName(t *testing.T) {
 	root, _ := runningGuest(t, liveFixture(liveEmpty, ""))
 	fakeDirect(t, root, directReady)
 	fakeHistory(t, root, historyFixture(conversationJSON(firstAudit, conversationFinished, "", "", 1)))
-	_, screen := namedChoice(t, root, []string{"q"})
+	_, screen := namedChoice(t, root, []string{"\x1b"})
 	if !strings.Contains(screen, "без имени") || !strings.Contains(screen, "выбрано: без имени · завершена\r\n  разговор "+firstAudit) {
 		t.Fatalf("старая сессия:\n%s", screen)
 	}
@@ -177,7 +178,7 @@ func TestNameSurvivesClose(t *testing.T) {
 	fakeDirect(t, root, directReady)
 	writeSessionLabel(vmDir(t), firstAudit, &sessionLabel{Name: "Аудит Git-шлюза", Origin: labelCreated,
 		Session: "claude-0123456789abcdef"})
-	_, screen := namedChoice(t, root, []string{"q"})
+	_, screen := namedChoice(t, root, []string{"\x1b"})
 	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · живая\r\n  разговор "+firstAudit) {
 		t.Fatalf("живая сессия без транскрипта:\n%s", screen)
 	}
@@ -217,7 +218,7 @@ func TestLabelFollowsRealConversation(t *testing.T) {
 		Session: "claude-0123456789abcdef"})
 	fakeHistory(t, root, historyFixture(
 		conversationJSON(firstAudit, conversationLive, "claude-0123456789abcdef", "", 5)))
-	namedChoice(t, root, []string{"q"})
+	namedChoice(t, root, []string{"\x1b"})
 	labels := readSessionLabels(vmDir(t))
 	if labels[firstAudit].Name != "Аудит" || len(labels) != 1 {
 		t.Fatalf("подпись не перенесена: %+v", labels)
@@ -228,7 +229,7 @@ func TestLabelFollowsRealConversation(t *testing.T) {
 // объясняется, ничего не записывается.
 func TestRenameLiveWithoutConversation(t *testing.T) {
 	root, _ := runningGuest(t, liveFixture(liveLive, liveSessionFixture))
-	_, screen := namedChoice(t, root, []string{"e", "q"})
+	_, screen := namedChoice(t, root, []string{"/", "\x1b[B", "\r", "\x1b"})
 	if !strings.Contains(screen, "разговор ещё неизвестен") {
 		t.Fatalf("нет объяснения:\n%s", screen)
 	}
@@ -240,7 +241,7 @@ func TestRenameLiveWithoutConversation(t *testing.T) {
 // Живую сессию с известным разговором переименовывают так же, по ID.
 func TestRenameLiveSession(t *testing.T) {
 	root := twoAudits(t)
-	namedChoice(t, root, []string{"e", "q"}, "Живой аудит\r")
+	namedChoice(t, root, []string{"/", "\x1b[B", "\r", "\x1b"}, "Живой аудит\r")
 	label := readSessionLabels(vmDir(t))[liveTalk]
 	if label.Name != "Живой аудит" || label.Session != "20261123T0915-9f3c" {
 		t.Fatalf("подпись живой: %+v", label)

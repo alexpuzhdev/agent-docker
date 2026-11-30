@@ -26,8 +26,10 @@ const (
 // остаётся за manage.sh — если правила разойдутся, его отказ покажет форма.
 var (
 	githubRepository = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$`)
-	gitlabProject    = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}(/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254})+$`)
-	gitlabOrigin     = regexp.MustCompile(`^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?` +
+	// RE2 не принимает вложенный повтор {0,254}{1,19} (больше 1000), поэтому
+	// правило manage.sh проверяется по сегментам: от 2 до 20 сегментов.
+	gitlabSegment = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$`)
+	gitlabOrigin  = regexp.MustCompile(`^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?` +
 		`(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?` +
 		`(/[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]*)*$`)
 	branchName  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
@@ -35,6 +37,20 @@ var (
 	githubToken = regexp.MustCompile(`^[a-zA-Z0-9_-]{10,512}$`)
 	gitlabToken = regexp.MustCompile(`^[a-zA-Z0-9_.-]{10,512}$`)
 )
+
+// gitlabProjectValid повторяет проверку проекта GitLab из git_settings.
+func gitlabProjectValid(project string) bool {
+	segments := strings.Split(project, "/")
+	if len(segments) < 2 || len(segments) > 20 {
+		return false
+	}
+	for _, segment := range segments {
+		if !gitlabSegment.MatchString(segment) {
+			return false
+		}
+	}
+	return true
+}
 
 // gitForm — состояние формы новой настройки Git-шлюза. Токен хранится только
 // здесь и только до отправки: на экран выводятся точки, в окружение и
@@ -246,7 +262,7 @@ func (form gitForm) check(field gitField) string {
 				return "укажите проект, например group/project или group/subgroup/project"
 			case strings.HasSuffix(repository, ".git") || strings.HasSuffix(repository, ".atom"):
 				return "без окончания .git: group/project"
-			case len(repository) > 1024 || strings.Count(repository, "/") > 19 || !gitlabProject.MatchString(repository):
+			case len(repository) > 1024 || !gitlabProjectValid(repository):
 				return "проект пишется как group/project, без https:// и пробелов"
 			}
 			return ""

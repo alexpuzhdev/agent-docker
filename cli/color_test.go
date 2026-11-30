@@ -51,7 +51,7 @@ func TestPaletteDisabledByDefault(t *testing.T) {
 func TestPaletteFallsBackToIndexedColors(t *testing.T) {
 	// Терминал без поддержки 24 бит получает ближайший цвет из 256.
 	indexed := palette{mode: colorIndexed}
-	if got := indexed.accent("vm-01"); got != "\x1b[38;5;173mvm-01\x1b[0m" {
+	if got := indexed.accent("vm-01"); got != "\x1b[38;5;167mvm-01\x1b[0m" {
 		t.Fatalf("получено %q", got)
 	}
 	if got := indexed.good("работает"); got != "\x1b[38;5;72mработает\x1b[0m" {
@@ -65,11 +65,47 @@ func TestPaintWrapsAndResets(t *testing.T) {
 	if painted != "\x1b[38;2;95;169;127mработает\x1b[0m" {
 		t.Fatalf("получено %q", painted)
 	}
-	if accent := colors.accent("vm-01"); accent != "\x1b[38;2;224;141;60mvm-01\x1b[0m" {
+	// Акцент — тёплый красный: красный канал ведёт, синий ниже зелёного.
+	if accent := colors.accent("vm-01"); accent != "\x1b[38;2;226;87;68mvm-01\x1b[0m" {
 		t.Fatalf("получено %q", accent)
+	}
+	// Ошибка не сливается с акцентом: у неё другой цвет и в 256-цветном режиме.
+	indexed := palette{mode: colorIndexed}
+	if colors.bad("x") == colors.accent("x") || indexed.bad("x") == indexed.accent("x") {
+		t.Fatal("ошибка и акцент должны различаться")
 	}
 	if colors.good("") != "" {
 		t.Fatal("пустая строка не красится")
+	}
+}
+
+// Перелив: видимый текст и ширина не меняются, гребень — цвет акцента,
+// вдали — приглушённый, а гребень за краем подписи красит её ровно. Без
+// палитры (NO_COLOR, вывод не в терминал) текст остаётся чистым.
+func TestShimmerKeepsTextAndFades(t *testing.T) {
+	text := "читается история"
+	if (palette{}).shimmer(text, 3) != text {
+		t.Fatal("без палитры перелив не должен ничего добавлять")
+	}
+	withColors(t)
+	painted := colors.shimmer(text, 3)
+	if stripEscapes(painted) != text || visibleWidth(painted) != visibleWidth(text) {
+		t.Fatalf("перелив исказил текст: %q", painted)
+	}
+	// Гребень на четвёртом символе «а»: он в цвете акцента, соседи — между
+	// акцентом и приглушённым, дальше — приглушённый.
+	if !strings.Contains(painted, colors.accent("а")) {
+		t.Fatalf("на гребне нет цвета акцента: %q", painted)
+	}
+	if !strings.HasPrefix(painted, colors.muted("чи")) || !strings.HasSuffix(painted, colors.muted("тся история")) {
+		t.Fatalf("вдали от гребня подпись должна быть приглушённой: %q", painted)
+	}
+	if outside := colors.shimmer(text, -10); outside != colors.muted(text) {
+		t.Fatalf("гребень за краем: %q", outside)
+	}
+	if indexed := (palette{mode: colorIndexed}).shimmer(text, 3); stripEscapes(indexed) != text ||
+		!strings.Contains(indexed, "\x1b[38;5;") {
+		t.Fatalf("256 цветов: %q", indexed)
 	}
 }
 

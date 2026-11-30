@@ -26,13 +26,18 @@ const (
 	// буквами A и B, им отведены руны частной области.
 	keyUp    rune = 0xE000 + 'A'
 	keyDown  rune = 0xE000 + 'B'
+	keyRight rune = 0xE000 + 'C'
+	keyLeft  rune = 0xE000 + 'D'
 	keyOther rune = 0xE000
+	// keyTab — Tab: на экране подтверждения переводит фокус между кнопками.
+	keyTab rune = 9
 )
 
 // layout — русская раскладка по расположению клавиш: буква, которую печатает
 // та же клавиша в ЙЦУКЕН, приводится к латинской. Это ровно то, что делает
-// переключение раскладки, поэтому подсказка «c оболочка» работает и тогда,
-// когда включён русский: нажимается та же клавиша.
+// переключение раскладки, поэтому команда строки «/», набранная в русской
+// раскладке, находится так же, как латинская. Клавиши списков раскладку не
+// сворачивают: у букв там действий нет.
 var layout = map[rune]rune{
 	'й': 'q', 'ц': 'w', 'у': 'e', 'к': 'r', 'е': 't', 'н': 'y', 'г': 'u',
 	'ш': 'i', 'щ': 'o', 'з': 'p', 'х': '[', 'ъ': ']',
@@ -42,9 +47,8 @@ var layout = map[rune]rune{
 	'б': ',', 'ю': '.', 'ё': '`',
 }
 
-// foldKey приводит нажатую клавишу к латинской букве нижнего регистра:
-// заглавные буквы и русская раскладка вызывают те же действия, что и
-// подсказка под списком.
+// foldKey приводит букву к латинской нижнего регистра: заглавные буквы и
+// русская раскладка подбирают в строке команд те же команды.
 func foldKey(symbol rune) rune {
 	lowered := unicode.ToLower(symbol)
 	if latin, known := layout[lowered]; known {
@@ -71,6 +75,10 @@ func decodeKey(data []byte) rune {
 				return keyUp
 			case 'B':
 				return keyDown
+			case 'C':
+				return keyRight
+			case 'D':
+				return keyLeft
 			}
 			return keyOther
 		}
@@ -83,12 +91,16 @@ func decodeKey(data []byte) rune {
 	if rune(data[0]) == keyLine {
 		return keyEnter
 	}
+	// Буква отдаётся как есть, без свёртки раскладки: в списках у букв
+	// действий нет, а свёрнутая русская буква совпала бы со служебной
+	// клавишей — «ю» печатает та же клавиша, что и точку, и открывала бы
+	// строку команд.
 	if data[0] < 0x80 {
-		return foldKey(rune(data[0]))
+		return rune(data[0])
 	}
 	symbol, size := utf8.DecodeRune(data)
 	if symbol == utf8.RuneError && size <= 1 {
 		return keyOther
 	}
-	return foldKey(symbol)
+	return symbol
 }

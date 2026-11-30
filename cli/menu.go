@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -132,7 +133,7 @@ func readBytes() ([]byte, error) {
 var readMenuKey = readKey
 
 // readKey читает одну клавишу. Разбор отдан decodeKey: клавиша приводится к
-// руне, поэтому действия вызываются и с русской раскладки.
+// руне, и русская буква не распадается на байты.
 func readKey() (rune, error) {
 	data, err := readBytes()
 	if err != nil {
@@ -204,9 +205,18 @@ func runMenu(root string, console streams) int {
 	// на месте и ничего не оставляют в прокрутке терминала.
 	screenMotion = screen.alternate
 	defer func() { screenMotion = false }()
+	return menuLoop(root, console, screen)
+}
+
+// menuLoop ведёт список ВМ. Одиночные буквы здесь только двигают курсор и
+// закрывают список; действия вызываются строкой команд «/», настройки ВМ —
+// через /settings. Терминал передаётся снаружи: тесты проходят меню без tty.
+func menuLoop(root string, console streams, screen menuTerminal) int {
 	// Пока открыто меню, сообщения о недоступном docker не портят кадр:
 	// их место занимает строка состояния под списком.
 	quiet := streams{input: console.input, output: console.output, errors: io.Discard}
+	launcher := menuLauncher{root: root, console: console, quiet: quiet, screen: screen}
+	settings := settingsScreen{launcher: launcher}
 	cursor := 0
 	chosen := ""
 	notice := ""
@@ -305,10 +315,10 @@ func runMenu(root string, console streams) int {
 			continue
 		}
 		action := navigation(key)
-		target, known := keyActions[key]
+		target := ""
 		enter := key == keyEnter
 		if request != nil {
-			action, target, known, enter = actionNone, commandTarget(request.command.name), true, false
+			action, target, enter = actionNone, commandTarget(request.command.name), false
 			switch request.command.name {
 			case "/quit":
 				action = actionQuit
@@ -319,7 +329,7 @@ func runMenu(root string, console streams) int {
 			case "/help":
 				action = actionHelp
 			case "/sessions":
-				known, enter = false, true
+				enter = true
 			}
 			if len(request.args) == 1 {
 				index := vmIndex(vms, request.args[0])
@@ -349,7 +359,7 @@ func runMenu(root string, console streams) int {
 			continue
 		case actionCreate:
 			refresh = true
-			if err := outside(screen, console, "", func() bool { createVM(root, console); return true }); err != nil {
+			if err := screen.outside(console, "", func() bool { createVM(root, console); return true }); err != nil {
 				fmt.Fprintln(console.errors, err)
 				return 1
 			}
@@ -360,7 +370,7 @@ func runMenu(root string, console streams) int {
 			}
 			continue
 		}
-		if !known && !enter {
+		if target == "" && !enter {
 			continue
 		}
 		if len(vms) == 0 {
@@ -378,7 +388,23 @@ func runMenu(root string, console streams) int {
 			}
 			selected = fresh
 		}
-		project := ""
+		if request != nil {
+			if start, opens := settingsEntry(request.command.name); opens {
+				message, err := settings.open(selected.Name, start)
+				if err != nil {
+					var failure terminalFailure
+					if errors.As(err, &failure) {
+						fmt.Fprintln(console.errors, err)
+						return 1
+					}
+					// Конец ввода внутри /settings закрывает меню, как и в
+					// списке; ВМ при этом не трогается.
+					return 0
+				}
+				notice = message
+				continue
+			}
+		}
 		session := ""
 		var extra map[string]string
 		if enter {
@@ -400,92 +426,25 @@ func runMenu(root string, console streams) int {
 				selected = fresh
 			}
 		}
-		if target == "vm-menu" {
-			index, err := chooseScreen("atrice "+version+" — "+selected.Name+": действия", vmActions(selected), console)
-			if err != nil {
-				return 0
-			}
-			if index < 0 {
-				continue
-			}
-			target = vmActions(selected)[index].target
-		}
-		// Прокси настроенной ВМ меняется отдельной целью, ненастроенной —
-		// первой настройкой: так же поступает и клавиша e.
-		if target == "vm-setup" && selected.Configured() {
-			target = "vm-proxy"
-		}
-		switch target {
-		case "vm-git-status":
-			// /git целиком живёт в кадре меню: статус, режим и форма. Наружу
-			// выходит только аудит зеркала с длинным отчётом.
-			next, err := gitScreen(root, selected, console)
-			if err != nil {
-				return 0
-			}
-			if next == "" {
-				continue
-			}
-			target = next
-		case "alias":
-			alias, ok, err := aliasScreen(selected, console)
-			if err != nil {
-				return 0
-			}
-			if ok {
-				if err := saveAlias(selected, alias); err != nil {
-					notice = "имя не записано: " + err.Error()
-				}
-			}
-			continue
-		}
-		// Обычная консоль и агент запрашиваются явно, поэтому отказ лучше
-		// показать строкой состояния, не уводя экран.
-		trouble := ""
-		switch target {
-		case "claude-auth":
-			if !selected.Configured() {
-				trouble = "Сначала настройте ВМ: /vm, пункт «Настроить»."
-			}
-		case "vm-console", "vm-session-open":
-			trouble = consoleTrouble(selected)
-		case "claude":
-			trouble = claudeTrouble(selected)
-		case "vm-session-claude":
-			trouble = newSessionTrouble(selected)
-		case "vm-session-new", "vm-session-direct", "vm-session-resume":
-			// Прямой путь не касается serial-оболочки, поэтому её занятость
-			// здесь ничего не запрещает: проверяются только настройка и запуск.
-			trouble = consoleTrouble(selected)
-		}
-		if trouble != "" {
-			notice = trouble
-			continue
-		}
-		ok := true
-		if err := outside(screen, console, target, func() bool {
-			ok = menuTargetWith(root, target, selected, project, session, extra, console)
-			return ok
-		}); err != nil {
+		message, err := launcher.launch(selected, target, session, extra)
+		if err != nil {
 			fmt.Fprintln(console.errors, err)
 			return 1
 		}
-		if !ok {
-			notice = "команда завершилась отказом, сообщение выше"
-		}
+		notice = message
 	}
 }
 
 // sessionsScreen показывает живые сессии выбранного гостя и возвращает цель
 // manage.sh вместе с выбранной сессией, или пустую цель, если пользователь
 // вернулся в список. Данные только из канала: экран перечитывает их при
-// входе и по r.
+// входе и по пункту «Обновить список».
 //
 // Enter здесь подтверждает подсвеченную сессию и подключается к ней целью
 // vm-session-open, которая несёт имя сессии в RESUME. Пустой список
 // подтверждать нечего, и Enter тогда не делает ничего: ни ВМ, ни агента он не
-// запускает. Обычная консоль осталась отдельным пунктом — клавишей c, —
-// поэтому Enter сам по себе оболочку не открывает.
+// запускает. Новая сессия, переименование, обычная консоль и обновление —
+// пункты меню «/»; одиночные буквы на этом экране ничего не делают.
 func sessionsScreen(root, name string, console, quiet streams) (string, string, error) {
 	choice, err := sessionsScreenChoice(root, name, console, quiet)
 	return choice.target, choice.session, err
@@ -528,7 +487,7 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 	feed := newKeyFeed(runeKeys)
 	// probe перечитывает гостя с индикатором. Опрос канала — до трёх целей
 	// manage.sh и история, и раньше экран всё это время стоял без движения и
-	// без ответа на клавиши. Теперь q или Esc прерывают опрос и возвращают в
+	// без ответа на клавиши. Теперь Esc прерывает опрос и возвращает в
 	// список, а прочие нажатия достаются экрану после опроса.
 	probe := func(phrases ...string) (VM, bool, error) {
 		var fresh VM
@@ -573,24 +532,37 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 			return sessionChoice{}, err
 		}
 		notice = ""
+		action := ""
+		// Букв здесь нет: набранное случайно слово, в том числе в русской
+		// раскладке, не закрывает экран и не двигает курсор.
 		switch key {
-		case 'q', keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
+		case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
 			return sessionChoice{}, nil
-		case 'k', keyUp, 'j', keyDown:
+		case keyUp, keyDown:
 			step := 1
-			if key == 'k' || key == keyUp {
+			if key == keyUp {
 				step = -1
 			}
 			cursor = moveCursor(cursor, step, len(items))
 			if item, ok := selectedItem(items, cursor); ok {
 				chosen = item.key()
 			}
-		case 'r':
-			channelCache.clear()
-			refresh = true
+		case '/', '.':
+			// Действия — меню, а не буквы: набранное случайно слово не
+			// откроет консоль и не создаст сессию. В русской раскладке
+			// клавиша слеша печатает точку.
+			actions := sessionActions(vm)
+			index, err := choiceScreen{title: "atrice " + version + " — " + vm.Name + ": действия с сессиями",
+				items: actions}.choose(feed, console)
+			if err != nil {
+				return sessionChoice{}, err
+			}
+			if index >= 0 {
+				action = actions[index].target
+			}
 		case keyEnter:
 			if _, ok := selectedItem(items, cursor); !ok {
-				notice = "живых сессий нет: новую создаёт a, обычную консоль открывает c"
+				notice = "сессий нет: / — новая сессия или обычная консоль"
 				continue
 			}
 			// Перед входом список перечитывается: за время на экране сессия
@@ -639,9 +611,14 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 				return sessionChoice{target: "vm-console"}, nil
 			}
 			return sessionChoice{target: "vm-session-open", session: item.live.Name}, nil
-		case 'c':
+		}
+		switch action {
+		case sessionRefresh:
+			channelCache.clear()
+			refresh = true
+		case sessionConsole:
 			return sessionChoice{target: "vm-console"}, nil
-		case 'a':
+		case sessionCreate:
 			// Новая сессия рядом с живыми, а не вход в существующую.
 			// Прямым путём это работает и при занятой оболочке, и только там
 			// можно задать имя: сессия создаётся с claude --session-id и
@@ -659,7 +636,7 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 				continue
 			}
 			return choice, nil
-		case 'e':
+		case sessionRename:
 			item, ok := selectedItem(items, cursor)
 			if !ok {
 				notice = "переименовывать нечего: список пуст"
@@ -679,7 +656,7 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 // отменяет создание целиком: ничего не запускается и не записывается.
 func newNamedSession(vm VM, console streams) (sessionChoice, string, error) {
 	title, ok, err := nameScreen(vm.Name+": новая сессия Claude",
-		"Имя увидят список Atrice и сам Claude (--name). Его можно сменить позже клавишей e.", "", console)
+		"Имя увидят список Atrice и сам Claude (--name). Сменить его: / → «Переименовать выбранную».", "", console)
 	if err != nil {
 		return sessionChoice{}, "", err
 	}
@@ -823,7 +800,7 @@ func menuVMContext(ctx context.Context, root, name string, quiet streams, probe 
 // продолжать в построчном вводе означало бы не реагировать на клавиши.
 // Решение о паузе принимается после работы body: до неё неизвестно, удалась
 // цель или отказала, а отказ обязан остаться на экране.
-func outside(screen *terminal, console streams, target string, body func() bool) error {
+func (screen *terminal) outside(console streams, target string, body func() bool) error {
 	if target == "vm-proxy" && screen.alternate {
 		// Смена прокси — один скрытый запрос и короткая проверка: они идут
 		// на чистом экране меню, а не дописываются под прежний вывод.
@@ -834,7 +811,7 @@ func outside(screen *terminal, console streams, target string, body func() bool)
 	screen.cooked()
 	pause := pauseAfter(target, body())
 	if pause {
-		fmt.Fprint(console.output, "\nНажмите Enter, чтобы вернуться в список. ")
+		fmt.Fprint(console.output, "\nНажмите Enter, чтобы вернуться в меню. ")
 		console.input.ReadString('\n')
 	}
 	if err := screen.raw(); err != nil {
@@ -940,7 +917,7 @@ func createVM(root string, console streams) {
 	}
 	dir := filepath.Join(stateRoot(root), name)
 	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-		fmt.Fprintln(console.errors, "Идентификатор занят. Для настройки ВМ выберите её в списке и наберите /vm.")
+		fmt.Fprintln(console.errors, "Идентификатор занят. Для настройки ВМ выберите её в списке и наберите /settings.")
 		return
 	}
 	alias, err := promptAlias(console, "Имя для списка (Enter пропускает имя) ")

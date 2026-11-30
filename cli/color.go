@@ -1,19 +1,22 @@
 package main
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
 )
 
-// Собственная палитра вывода: тёплый янтарный акцент, приглушённый серый для
-// второстепенного текста, спокойный зелёный и красный для состояний. Значения
-// подобраны так, чтобы читаться и на тёмном, и на светлом фоне.
+// Собственная палитра вывода: тёплый красный акцент, приглушённый серый для
+// второстепенного текста, спокойный зелёный для успеха и малиновый для
+// ошибок — он уходит в холодную сторону, чтобы ошибка не сливалась с
+// акцентом. Значения подобраны так, чтобы читаться и на тёмном, и на светлом
+// фоне.
 var (
-	toneAccent = tone{0xE0, 0x8D, 0x3C, 173}
+	toneAccent = tone{0xE2, 0x57, 0x44, 167}
 	toneMuted  = tone{0x8A, 0x85, 0x78, 102}
 	toneGood   = tone{0x5F, 0xA9, 0x7F, 72}
-	toneBad    = tone{0xC8, 0x5A, 0x54, 167}
+	toneBad    = tone{0xC9, 0x4F, 0x7C, 168}
 )
 
 // tone — цвет палитры: точное значение и ближайший индекс 256-цветного
@@ -77,6 +80,72 @@ func (colors palette) paint(shade tone, text string) string {
 		code = "38;5;" + strconv.Itoa(shade.indexed)
 	}
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+// mix смешивает два цвета: weight 0 даёт shade, 1 — other. Индекс 256-цветного
+// режима берётся из цветового куба по смешанному значению.
+func (shade tone) mix(other tone, weight float64) tone {
+	blend := func(from, to int) int { return from + int(math.Round(float64(to-from)*weight)) }
+	mixed := tone{red: blend(shade.red, other.red), green: blend(shade.green, other.green),
+		blue: blend(shade.blue, other.blue)}
+	mixed.indexed = 16 + 36*cubeLevel(mixed.red) + 6*cubeLevel(mixed.green) + cubeLevel(mixed.blue)
+	return mixed
+}
+
+// cubeLevel — ближайшая ступень канала в кубе 6×6×6 палитры из 256 цветов.
+func cubeLevel(value int) int {
+	levels := []int{0, 95, 135, 175, 215, 255}
+	best := 0
+	for index, level := range levels {
+		if abs(value-level) < abs(value-levels[best]) {
+			best = index
+		}
+	}
+	return best
+}
+
+func abs(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
+// shimmerReach — на сколько символов в стороны от гребня расходится перелив.
+const shimmerReach = 2
+
+// shimmer красит подпись мягким переливом: подпись приглушённая, а по ней
+// бежит гребень акцентного цвета, который плавно гаснет к краям. crest —
+// позиция гребня в символах; вне подписи гребня не видно, и она ровно
+// приглушённая. Без палитры текст не меняется, поэтому NO_COLOR и вывод не в
+// терминал получают чистую строку.
+func (colors palette) shimmer(text string, crest int) string {
+	if colors.mode == colorNone || text == "" {
+		return text
+	}
+	var builder strings.Builder
+	var run []rune
+	current := -1
+	flush := func() {
+		if len(run) > 0 {
+			builder.WriteString(colors.paint(toneMuted.mix(toneAccent, float64(current)/shimmerReach), string(run)))
+			run = run[:0]
+		}
+	}
+	for index, symbol := range []rune(text) {
+		// strength — близость к гребню: shimmerReach на гребне, 0 вдали.
+		strength := shimmerReach - abs(index-crest)
+		if strength < 0 {
+			strength = 0
+		}
+		if strength != current {
+			flush()
+			current = strength
+		}
+		run = append(run, symbol)
+	}
+	flush()
+	return builder.String()
 }
 
 func (colors palette) accent(text string) string { return colors.paint(toneAccent, text) }

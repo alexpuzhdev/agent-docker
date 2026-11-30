@@ -1,47 +1,62 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"unicode"
+)
 
-// Русская раскладка должна вызывать те же действия, что и латинская: буква в
-// UTF-8 занимает два байта, и разбор по первому байту сводил всю раскладку к
-// 0xD0 и 0xD1 — ни одно действие с неё не вызывалось.
-func TestDecodeKeyFoldsRussianLayout(t *testing.T) {
-	cases := map[string]rune{
-		"с": 'c', "ф": 'a', "г": 'u', "ы": 's', "п": 'g', "д": 'l',
-		"з": 'p', "в": 'd', "т": 'n', "к": 'r', "й": 'q', "о": 'j', "л": 'k',
-		// Заглавные буквы приходят с Shift и Caps Lock — то же действие.
-		"С": 'c', "Й": 'q', "C": 'c', "Q": 'q',
+// keyboardLetters — все буквы обеих раскладок в обоих регистрах: латиница и
+// ЙЦУКЕН, включая ё. Ими проверяется, что ни одна буква в списках ничего не
+// делает.
+func keyboardLetters() []string {
+	letters := []string{}
+	for latin := 'a'; latin <= 'z'; latin++ {
+		letters = append(letters, string(latin), string(unicode.ToUpper(latin)))
 	}
-	for typed, expected := range cases {
+	for russian := 'а'; russian <= 'я'; russian++ {
+		letters = append(letters, string(russian), string(unicode.ToUpper(russian)))
+	}
+	return append(letters, "ё", "Ё")
+}
+
+// Русская буква — одна руна, а не два байта: разбор по первому байту сводил
+// всю раскладку к 0xD0 и 0xD1. Раскладка при этом не сворачивается: буква
+// приходит как есть и не совпадает ни со стрелкой, ни с Enter, ни со слешем.
+func TestDecodeKeyKeepsLettersAsTyped(t *testing.T) {
+	for _, typed := range keyboardLetters() {
+		expected := []rune(typed)[0]
 		if got := decodeKey([]byte(typed)); got != expected {
 			t.Fatalf("клавиша %q дала %q, ожидалось %q", typed, got, expected)
 		}
 	}
+	// «ю» печатает та же клавиша, что и точку; свёрнутая, она открывала бы
+	// строку команд в списке.
+	if decodeKey([]byte("ю")) == '.' || decodeKey([]byte("Ю")) == '.' {
+		t.Fatal("русская ю совпала с точкой — клавишей строки команд")
+	}
 }
 
-// Каждая буква действия должна достигаться с русской раскладки: иначе часть
-// списка оставалась бы доступной только при переключении.
-func TestRussianLayoutReachesEveryAction(t *testing.T) {
-	reachable := make(map[rune]string)
-	for russian := range layout {
-		reachable[foldKey(russian)] = string(russian)
+// Строка команд по-прежнему понимает русскую раскладку: набранное слово
+// сворачивается по расположению клавиш, заглавные — к строчным.
+func TestFoldKeyFollowsRussianLayout(t *testing.T) {
+	cases := map[rune]rune{
+		'с': 'c', 'ф': 'a', 'г': 'u', 'ы': 's', 'п': 'g', 'д': 'l',
+		'з': 'p', 'в': 'd', 'т': 'n', 'к': 'r', 'й': 'q', 'о': 'j', 'л': 'k',
+		'С': 'c', 'Й': 'q', 'C': 'c', 'Q': 'q',
 	}
-	for key, target := range keyActions {
-		russian, known := reachable[key]
-		if !known {
-			t.Fatalf("клавиша %q цели %s недостижима с русской раскладки", key, target)
-		}
-		if keyActions[decodeKey([]byte(russian))] != target {
-			t.Fatalf("русская %q должна вызывать %s", russian, target)
+	for typed, expected := range cases {
+		if got := foldKey(typed); got != expected {
+			t.Fatalf("буква %q дала %q, ожидалось %q", typed, got, expected)
 		}
 	}
-	for _, key := range []rune{'q', 'j', 'k', 'r', 'n'} {
-		russian, known := reachable[key]
-		if !known {
-			t.Fatalf("навигация %q недостижима с русской раскладки", key)
-		}
-		if navigation(decodeKey([]byte(russian))) != navigation(key) {
-			t.Fatalf("русская %q должна работать как %q", russian, key)
+}
+
+// Ни одна буква обеих раскладок не становится навигацией списка ВМ: ни
+// курсором, ни выходом.
+func TestLettersNeverNavigate(t *testing.T) {
+	for _, letter := range keyboardLetters() {
+		if action := navigation(decodeKey([]byte(letter))); action != actionNone {
+			t.Fatalf("буква %q вызывает %q", letter, action)
 		}
 	}
 }
@@ -68,7 +83,10 @@ func TestDecodeKeySpecialKeys(t *testing.T) {
 		{"Enter", []byte{13}, keyEnter},
 		{"стрелка вверх", []byte{27, '[', 'A'}, keyUp},
 		{"стрелка вниз", []byte{27, '[', 'B'}, keyDown},
-		{"стрелка вправо", []byte{27, '[', 'C'}, keyOther},
+		{"стрелка вправо", []byte{27, '[', 'C'}, keyRight},
+		{"стрелка влево SS3", []byte{27, 'O', 'D'}, keyLeft},
+		{"стрелка Home", []byte{27, '[', 'H'}, keyOther},
+		{"Tab", []byte{9}, keyTab},
 		{"Esc", []byte{27}, keyEscape},
 		{"Ctrl+]", []byte{29}, keyDetach},
 		{"Ctrl+C", []byte{3}, keyInterrupt},
@@ -82,9 +100,9 @@ func TestDecodeKeySpecialKeys(t *testing.T) {
 		}
 	}
 	// Ctrl+] и Esc не должны оказаться действиями над гостем: ими возвращают.
-	for _, key := range []rune{keyDetach, keyEscape, keyOther} {
-		if target, known := keyActions[key]; known {
-			t.Fatalf("клавиша возврата %q вызывает %s", key, target)
+	for _, key := range []rune{keyDetach, keyEscape, keyOther, keyLeft, keyRight, keyTab} {
+		if action := navigation(key); action != actionNone {
+			t.Fatalf("клавиша %q стала действием %q", key, action)
 		}
 	}
 }

@@ -49,7 +49,7 @@ func TestNameSurvivesCloseBeforeFirstPoll(t *testing.T) {
 	writeSessionLabel(vmDir(t), firstAudit, &sessionLabel{Name: "Аудит Git-шлюза", Origin: labelCreated,
 		Session: "claude-0123456789abcdef"})
 	fakeHistory(t, root, historyFixture(conversationJSON(firstAudit, conversationFinished, "", "", 5)))
-	_, screen := namedChoice(t, root, []string{"q"})
+	_, screen := namedChoice(t, root, []string{"\x1b"})
 	if !strings.Contains(screen, "«Аудит Git-шлюза» (имя при создании) · завершена") {
 		t.Fatalf("имя потерялось:\n%s", screen)
 	}

@@ -6,12 +6,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Индикатор долгого действия: своя иконка Atrice — челнок, бегающий по трём
-// клеткам, — и короткие фразы о том, что сейчас происходит. Иконка движется
-// только пока действие идёт; завершённое показывает неподвижный итог: успех
-// или ошибку. Индикатор ничего не опрашивает сам: кадры зависят только от
+// клеткам, — и короткие фразы о том, что сейчас происходит, по которым бежит
+// мягкий перелив. Иконка и перелив движутся только пока действие идёт;
+// завершённое показывает неподвижный итог: успех или ошибку. Индикатор ничего не опрашивает сам: кадры зависят только от
 // времени, поэтому тик анимации не добавляет вызовов docker.
 var activityIcon = []string{"▰▱▱", "▱▰▱", "▱▱▰", "▱▰▱"}
 
@@ -58,17 +59,33 @@ func (state activity) line(now time.Time) string {
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	icon := activityIcon[int(elapsed/activityFrame)%len(activityIcon)]
+	frame := int(elapsed / activityFrame)
+	icon := activityIcon[frame%len(activityIcon)]
 	phrase := ""
 	if len(state.phrases) > 0 {
 		phrase = state.phrases[int(elapsed/activityPhrase)%len(state.phrases)]
 	}
-	text := colors.accent(icon) + " " + phrase
+	text := colors.accent(icon) + " " + caption(phrase, frame)
 	if seconds := int(elapsed / time.Second); seconds > 0 {
 		text += colors.muted(" " + strconv.Itoa(seconds) + " с")
 	}
 	return text
 }
+
+// caption — подпись идущего действия. Перелив бежит по ней только там, где
+// кадры перерисовываются на месте (screenMotion): в обычном экране и в
+// прокрутке подпись остаётся ровным текстом. Гребень проходит подпись по
+// символу за кадр и после неё делает паузу в shimmerPause кадров.
+func caption(phrase string, frame int) string {
+	if !screenMotion {
+		return phrase
+	}
+	cycle := utf8.RuneCountInString(phrase) + 2*shimmerReach + shimmerPause
+	return colors.shimmer(phrase, frame%cycle-shimmerReach)
+}
+
+// shimmerPause — сколько кадров гребня не видно между проходами.
+const shimmerPause = 8
 
 // screenMotion разрешает анимацию. Его включает меню, когда кадры рисуются в
 // альтернативном экране: там перерисовка не уходит в прокрутку терминала. В
@@ -149,9 +166,10 @@ func (feed *keyFeed) watch(stop <-chan struct{}, keys chan<- menuKey) {
 }
 
 // cancelKey — клавиши, которыми прерывают действие: те же, что закрывают экран.
+// Буквы действие не прерывают, а откладываются экрану.
 func cancelKey(key rune) bool {
 	switch key {
-	case 'q', keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
+	case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
 		return true
 	}
 	return false

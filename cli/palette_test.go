@@ -28,15 +28,18 @@ func TestCommandPromptRunsHighlightedCommand(t *testing.T) {
 		command string
 		args    []string
 	}{
-		{"полное имя", []string{"g", "i", "t", "\r"}, "/git", nil},
-		{"начало имени и подсвеченная", []string{"g", "\r"}, "/git", nil},
-		{"LF как Enter", []string{"v", "m", "\n"}, "/vm", nil},
-		{"стрелка выбирает следующую", []string{"\x1b[B", "\r"}, "/vm", nil},
-		{"SS3-стрелка тоже", []string{"\x1bOB", "\x1bOB", "\r"}, "/proxy", nil},
-		{"стрелка вверх не уходит за край", []string{"\x1b[A", "\r"}, "/git", nil},
-		{"аргумент ВМ", []string{"p", "r", "o", "x", "y", " ", "v", "m", "-", "0", "2", "\r"}, "/proxy", []string{"vm-02"}},
-		{"Tab дописывает команду и ВМ", []string{"g", "\t", "v", "m", "-", "0", "1", "\r"}, "/git", []string{"vm-01"}},
-		{"русская раскладка", []string{"п", "ш", "е", "\r"}, "/git", nil},
+		{"первая подсказка — /settings", []string{"\r"}, "/settings", nil},
+		{"начало имени и подсвеченная", []string{"s", "\r"}, "/settings", nil},
+		{"стрелка выбирает следующую", []string{"\x1b[B", "\r"}, "/sessions", nil},
+		{"SS3-стрелка тоже", []string{"\x1bOB", "\x1bOB", "\r"}, "/shell", nil},
+		{"стрелка вверх не уходит за край", []string{"\x1b[A", "\r"}, "/settings", nil},
+		{"Tab дописывает команду и ВМ", []string{"s", "e", "\t", "v", "m", "-", "0", "1", "\r"}, "/settings", []string{"vm-01"}},
+		{"русская раскладка", []string{"ы", "у", "е", "\r"}, "/settings", nil},
+		// Прежние имена скрыты из подсказок, но набранные целиком работают.
+		{"прежнее /git", []string{"g", "i", "t", "\r"}, "/git", nil},
+		{"прежнее /vm по LF", []string{"v", "m", "\n"}, "/vm", nil},
+		{"прежнее /proxy с ВМ", []string{"p", "r", "o", "x", "y", " ", "v", "m", "-", "0", "2", "\r"}, "/proxy", []string{"vm-02"}},
+		{"прежнее /git в русской раскладке", []string{"п", "ш", "е", "\r"}, "/git", nil},
 		{"вставка целиком", []string{"vm vm-01\r"}, "/vm", []string{"vm-01"}},
 	}
 	for _, test := range cases {
@@ -88,12 +91,23 @@ func TestCommandPromptCloses(t *testing.T) {
 }
 
 func TestCommandMatchesNarrowByPrefix(t *testing.T) {
-	if got := len(commandMatches("/")); got != len(menuCommands) {
-		t.Fatalf("на слеш показано %d подсказок из %d", got, len(menuCommands))
+	visible := 0
+	for _, command := range menuCommands {
+		if !command.hidden {
+			visible++
+		}
+	}
+	if got := commandMatches("/"); len(got) != visible || got[0].name != "/settings" {
+		t.Fatalf("на слеш показано %d подсказок из %d: %+v", len(got), visible, got)
 	}
 	matches := commandMatches("/s")
-	if len(matches) != 2 || matches[0].name != "/sessions" || matches[1].name != "/shell" {
+	if len(matches) != 3 || matches[0].name != "/settings" || matches[1].name != "/sessions" ||
+		matches[2].name != "/shell" {
 		t.Fatalf("на /s: %+v", matches)
+	}
+	// Прежние имена по началу не подсказываются.
+	if matches := commandMatches("/g"); len(matches) != 0 {
+		t.Fatalf("на /g подсказан скрытый /git: %+v", matches)
 	}
 	if matches := commandMatches("/git vm"); len(matches) != 1 || matches[0].name != "/git" {
 		t.Fatalf("после пробела остаётся одна команда: %+v", matches)
@@ -127,14 +141,20 @@ func TestRenderMenuWithPromptFitsTerminal(t *testing.T) {
 	}
 	prompt := commandPrompt{}.opened()
 	frame := renderMenuWith(vms, 0, 100, 40, "/root", "", prompt, time.Now())
-	for _, expected := range []string{"> /git", "Git-шлюз ВМ", "/vm", "/proxy", "Enter выполнить"} {
+	for _, expected := range []string{"> /settings", "настройки ВМ", "/sessions", "Enter выполнить"} {
 		if !strings.Contains(frame, expected) {
 			t.Fatalf("в кадре нет %q:\n%s", expected, frame)
 		}
 	}
-	// Закрытая строка не меняет прежний кадр, а подсказки зовут к командам.
+	for _, hidden := range []string{"/git ", "/vm ", "/proxy "} {
+		if strings.Contains(frame, hidden) {
+			t.Fatalf("скрытое прежнее имя %q в подсказках:\n%s", hidden, frame)
+		}
+	}
+	// Закрытая строка не меняет прежний кадр, а подсказка одна и короткая.
 	closed := renderMenu(vms, 0, 100, 24, "/root", "", time.Now())
-	if !strings.Contains(closed, "/git /vm /proxy") || strings.Contains(closed, "Enter выполнить") {
+	if !strings.Contains(closed, "/ команды и /settings") || strings.Contains(closed, "Enter выполнить") ||
+		strings.Contains(closed, "c оболочка") {
 		t.Fatalf("подсказки закрытой строки:\n%s", closed)
 	}
 }
@@ -157,5 +177,20 @@ func TestCommandTargets(t *testing.T) {
 	}
 	if commandTarget("/git") != "vm-git-status" || commandTarget("/proxy") != "vm-setup" {
 		t.Fatal("цели /git и /proxy изменились")
+	}
+	// /settings и все прежние имена открывают /settings; прежние — на своём пункте.
+	for name, start := range map[string]string{"/settings": "", "/vm": "", "/git": "vm-git-status",
+		"/proxy": "vm-proxy"} {
+		targets, opens := settingsEntry(name)
+		first := ""
+		if len(targets) > 0 {
+			first = targets[0]
+		}
+		if !opens || first != start {
+			t.Fatalf("%s: открывает %v с %v", name, opens, targets)
+		}
+	}
+	if _, opens := settingsEntry("/shell"); opens {
+		t.Fatal("/shell не открывает /settings")
 	}
 }

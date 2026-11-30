@@ -88,14 +88,6 @@ func TestGitFormGitLab(t *testing.T) {
 			t.Fatalf("адрес %q: %q, ожидалось %q", origin, got, problem)
 		}
 	}
-	for _, depth := range []int{1, 2, 20, 21} {
-		probe := form
-		probe.repo = line{}.replace(strings.Repeat("group/", depth-1) + "project")
-		valid := probe.check(fieldRepository) == ""
-		if valid != (depth >= 2 && depth <= 20) {
-			t.Fatalf("глубина проекта GitLab %d: допустимо=%v", depth, valid)
-		}
-	}
 	form.origin = line{}.replace("https://gitlab.example.com/")
 	form.repo = line{}.replace("group/subgroup/project")
 	form.token = line{}.replace("glpat-fixture.token")
@@ -288,21 +280,35 @@ func TestRenderGitScreenFitsTerminal(t *testing.T) {
 	}
 }
 
-// /vm перечисляет настройку без букв, и Enter выбирает только подсвеченное.
+// /settings перечисляет настройку без букв, и Enter выбирает только
+// подсвеченное. Остановка — последний пункт: первый Enter на входе её не
+// достаёт. Запуск у остановленной ВМ — первым.
 func TestVMActionsScreen(t *testing.T) {
 	fresh := VM{Name: "vm-01"}
 	if actions := vmActions(fresh); actions[0].target != "vm-setup" {
 		t.Fatalf("у ненастроенной ВМ первой идёт настройка: %+v", actions)
 	}
-	running := VM{Name: "vm-01", Resources: &Resources{2, 4096, 12}, Proxy: true, GuestStatus: "Up 1 minute"}
+	running := VM{Name: "vm-01", Resources: &Resources{2, 4096, 12}, Proxy: true, StatusKnown: true,
+		GuestStatus: "Up 1 minute"}
 	targets := map[string]bool{}
 	for _, action := range vmActions(running) {
 		targets[action.target] = true
 	}
 	for _, target := range []string{"vm-stop", "vm-proxy", "vm-git-status", "alias", "claude-auth", "vm-logs", "vm-remove"} {
 		if !targets[target] {
-			t.Fatalf("в /vm нет %s", target)
+			t.Fatalf("в /settings нет %s", target)
 		}
+	}
+	actions := vmActions(running)
+	if actions[len(actions)-1].target != "vm-stop" || targets["vm-up"] {
+		t.Fatalf("у работающей ВМ остановка должна быть последней, запуска нет: %+v", actions)
+	}
+	if choiceIndex(actions, "vm-stop") != len(actions)-1 {
+		t.Fatal("остановка встречается раньше конца списка")
+	}
+	stopped := VM{Name: "vm-01", Resources: &Resources{2, 4096, 12}, Proxy: true, StatusKnown: true}
+	if actions := vmActions(stopped); actions[0].target != "vm-up" || choiceIndex(actions, "vm-stop") >= 0 {
+		t.Fatalf("у остановленной ВМ первым идёт запуск, остановки нет: %+v", actions)
 	}
 	cases := []struct {
 		keys     []string
@@ -310,10 +316,17 @@ func TestVMActionsScreen(t *testing.T) {
 	}{
 		{[]string{"\r"}, 0},
 		{[]string{"\x1b[B", "\x1b[B", "\r"}, 2},
-		{[]string{"j", "k", "\n"}, 0},
+		{[]string{"\x1b[B", "\x1b[A", "\n"}, 0},
+		// Курсор останавливается на краях, а не перескакивает через них.
+		{[]string{"\x1b[A", "\x1b[A", "\r"}, 0},
+		{append(repeatKey("\x1b[B", 20), "\r"), len(actions) - 1},
 		{[]string{"\x1b"}, -1},
-		{[]string{"q"}, -1},
 		{[]string{"\x1d"}, -1},
+		// Буквы не двигают курсор и не закрывают список: прежние j, k и q
+		// (и русские о, л, й) больше ничего не делают.
+		{[]string{"j", "о", "k", "л", "q", "й", "\r"}, 0},
+		{append(keyboardLetters(), "\r"), 0},
+		{[]string{"\x1b[B", "k", "л", "\r"}, 1},
 	}
 	for _, test := range cases {
 		typeKeys(t, test.keys...)
@@ -346,15 +359,66 @@ func TestAliasScreen(t *testing.T) {
 	}
 }
 
-// Справка меню называет команды и прежние буквы-сокращения.
+// Справка меню называет /settings, прежние имена и то, что буквы ничего не
+// запускают; прежних букв-сокращений в ней нет.
 func TestMenuHelpListsCommands(t *testing.T) {
 	text := strings.Join(menuHelp(), "\n")
-	for _, expected := range []string{"/git", "/vm", "/proxy", "Enter в любом списке только подтверждает", "e прокси"} {
+	for _, expected := range []string{"/settings", "/git, /vm и /proxy", "Enter только подтверждает",
+		"одиночные буквы ничего не запускают", "«Отмене»"} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("в справке нет %q", expected)
 		}
 	}
-	if !strings.Contains(helpText, "/git [VM]") || version != "0.1.1" {
-		t.Fatal("справка CLI и версия должны описывать 0.1.1")
+	if strings.Contains(text, "e прокси") || strings.Contains(text, "s остановить") {
+		t.Fatalf("в справке остались буквы-сокращения:\n%s", text)
+	}
+	// Ни справка, ни подсказки не предлагают прежние j, k и q.
+	shown := text + "\n" + helpText + "\n" + strings.Join(hints, "\n") + "\n" + strings.Join(sessionHints, "\n")
+	for _, stale := range []string{"j k", "j и k", "q — выход", "q выход", "q или"} {
+		if strings.Contains(shown, stale) {
+			t.Fatalf("в справке или подсказках осталось %q", stale)
+		}
+	}
+	if !strings.Contains(text, "/quit") || !strings.Contains(strings.Join(hints, "\n"), "/quit") {
+		t.Fatal("выход должен называться командой /quit")
+	}
+	if !strings.Contains(helpText, "/settings [VM]") || !strings.Contains(helpText, "Прежние /git, /vm и /proxy") ||
+		version != "0.1.2" {
+		t.Fatal("справка CLI и версия должны описывать 0.1.2")
+	}
+}
+
+// repeatKey — одно нажатие count раз подряд.
+func repeatKey(key string, count int) []string {
+	keys := make([]string, count)
+	for index := range keys {
+		keys[index] = key
+	}
+	return keys
+}
+
+// Правило проекта GitLab совпадает с manage.sh: 2–20 сегментов по 1–255
+// символов. Прежняя одна регулярка не компилировалась в RE2 и роняла пакет
+// при запуске.
+func TestGitlabProjectMatchesManageRule(t *testing.T) {
+	long := strings.Repeat("a", 255)
+	cases := map[string]bool{
+		"group/project":                true,
+		"group/sub/project":            true,
+		"_g/p.x-1":                     true,
+		long + "/" + long:              true,
+		"project":                      false,
+		"group/":                       false,
+		"/project":                     false,
+		"group//project":               false,
+		".group/project":               false,
+		"group/" + long + "a":          false,
+		strings.Repeat("a/", 19) + "a": true,
+		strings.Repeat("a/", 20) + "a": false,
+	}
+	for project, want := range cases {
+		if got := gitlabProjectValid(project); got != want {
+			t.Errorf("%q: получили %v, ожидали %v", project, got, want)
+		}
 	}
 }

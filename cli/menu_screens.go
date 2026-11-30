@@ -27,8 +27,11 @@ type choiceItem struct {
 	target string
 }
 
-// vmActions — пункты /vm. Ненастроенной ВМ доступны только настройка, имя и
-// удаление: остальное без настройки всё равно откажет.
+// vmActions — пункты /settings. Ненастроенной ВМ доступны только настройка,
+// имя и удаление: остальное без настройки всё равно откажет. Запуск стоит
+// первым, а остановка — последней: курсор приходит к ней только намеренно, и
+// повторный Enter на входе в /settings ВМ не выключает. Сама остановка ещё и
+// спрашивает отдельное подтверждение.
 func vmActions(vm VM) []choiceItem {
 	if !vm.Configured() {
 		return []choiceItem{
@@ -37,43 +40,76 @@ func vmActions(vm VM) []choiceItem {
 			{"Убрать из списка", "контейнеры удаляются, диск и настройки остаются", "vm-remove"},
 		}
 	}
-	power := choiceItem{"Запустить", "поднять ВМ и шлюз", "vm-up"}
+	items := []choiceItem{}
+	if !vm.Running() {
+		items = append(items, choiceItem{"Запустить", "поднять ВМ и шлюз", "vm-up"})
+	}
+	items = append(items,
+		choiceItem{"Прокси", "сменить upstream-прокси; шлюз перезапустится, ВМ — нет", "vm-proxy"},
+		choiceItem{"Git-шлюз", "статус, режим и настройка репозитория", "vm-git-status"},
+		choiceItem{"Имя в списке", "подпись рядом с " + vm.Name, "alias"},
+		choiceItem{"Вход Claude Code", "авторизация агента внутри ВМ", "claude-auth"},
+		choiceItem{"Логи", "последние 50 строк журналов ВМ и шлюза", "vm-logs"},
+		choiceItem{"Профиль", "идентификаторы запущенной ВМ", "vm-profile"},
+		choiceItem{"Убрать из списка", "контейнеры удаляются, диск и настройки остаются", "vm-remove"},
+	)
 	if vm.Running() {
-		power = choiceItem{"Остановить", "штатно выключить ВМ и шлюз", "vm-stop"}
+		items = append(items, choiceItem{"Остановить", "штатно выключить ВМ и шлюз, с подтверждением", "vm-stop"})
 	}
-	return []choiceItem{
-		power,
-		{"Прокси", "сменить upstream-прокси; шлюз перезапустится, ВМ — нет", "vm-proxy"},
-		{"Git-шлюз", "статус, режим и настройка репозитория", "vm-git-status"},
-		{"Имя в списке", "подпись рядом с " + vm.Name, "alias"},
-		{"Вход Claude Code", "авторизация агента внутри ВМ", "claude-auth"},
-		{"Логи", "последние 50 строк журналов ВМ и шлюза", "vm-logs"},
-		{"Профиль", "идентификаторы запущенной ВМ", "vm-profile"},
-		{"Убрать из списка", "контейнеры удаляются, диск и настройки остаются", "vm-remove"},
-	}
+	return items
 }
 
-// chooseScreen показывает список пунктов и возвращает номер подтверждённого
-// или -1, если пользователь вернулся назад. Enter только подтверждает
-// подсвеченный пункт; стрелки, j и k — выбор, Esc, q и Ctrl+] — назад.
+// choiceIndex — номер первого пункта с одной из целей или -1.
+func choiceIndex(items []choiceItem, targets ...string) int {
+	for index, item := range items {
+		for _, target := range targets {
+			if item.target == target {
+				return index
+			}
+		}
+	}
+	return -1
+}
+
+// choiceScreen — список выбора: заголовок, пункты, подсвеченный пункт и
+// строка сообщения под списком.
+type choiceScreen struct {
+	title  string
+	items  []choiceItem
+	cursor int
+	notice string
+}
+
+// chooseScreen показывает список пунктов с курсором на первом и возвращает
+// номер подтверждённого или -1, если пользователь вернулся назад.
 func chooseScreen(title string, items []choiceItem, console streams) (int, error) {
-	cursor := 0
+	return choiceScreen{title: title, items: items}.choose(newKeyFeed(runeKeys), console)
+}
+
+// choose ведёт список до выбора. Enter только подтверждает подсвеченный
+// пункт; стрелки — выбор с остановкой на краях, Esc и Ctrl+] — назад. Буквы,
+// в том числе русские, ничего не делают. Клавиши берутся из feed: экран сессий отдаёт сюда отложенные во
+// время опроса нажатия.
+func (screen choiceScreen) choose(feed *keyFeed, console streams) (int, error) {
+	cursor := moveCursor(screen.cursor, 0, len(screen.items))
+	notice := screen.notice
 	for {
 		height, width := terminalSize()
-		fmt.Fprint(console.output, clearFrame+renderChoice(title, items, cursor, width, height))
-		key, err := readMenuKey()
-		if err != nil {
-			return -1, err
+		fmt.Fprint(console.output, clearFrame+renderChoice(screen.title, screen.items, cursor, notice, width, height))
+		event := feed.next()
+		if event.err != nil {
+			return -1, event.err
 		}
-		switch key {
-		case 'q', keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
+		notice = ""
+		switch event.key {
+		case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
 			return -1, nil
-		case 'k', keyUp:
-			cursor = moveCursor(cursor, -1, len(items))
-		case 'j', keyDown:
-			cursor = moveCursor(cursor, 1, len(items))
+		case keyUp:
+			cursor = moveCursor(cursor, -1, len(screen.items))
+		case keyDown:
+			cursor = moveCursor(cursor, 1, len(screen.items))
 		case keyEnter:
-			if len(items) > 0 {
+			if len(screen.items) > 0 {
 				return cursor, nil
 			}
 		}
@@ -81,7 +117,7 @@ func chooseScreen(title string, items []choiceItem, console streams) (int, error
 }
 
 // renderChoice рисует список выбора с пояснением под подсвеченным пунктом.
-func renderChoice(title string, items []choiceItem, cursor, width, height int) string {
+func renderChoice(title string, items []choiceItem, cursor int, notice string, width, height int) string {
 	if width < 20 {
 		width = 20
 	}
@@ -100,7 +136,67 @@ func renderChoice(title string, items []choiceItem, cursor, width, height int) s
 			lines = append(lines, truncate("  "+label+"  "+colors.muted(item.detail), width))
 		}
 	}
-	lines = append(lines, "", truncate(colors.muted("↑↓ выбор   Enter подтвердить   Esc назад"), width))
+	lines = append(lines, "", truncate(colors.muted("↑↓ выбор   Enter открыть   Esc назад"), width),
+		truncate(notice, width))
+	if height > 0 && len(lines) > height {
+		lines = lines[:height]
+	}
+	return strings.Join(lines, "\r\n")
+}
+
+// stopConfirmation — отдельное подтверждение остановки ВМ. Фокус сначала на
+// «Отмене»: повторный Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+], конец ввода и
+// любые буквы ВМ не выключают; буквы и фокус не переводят. Остановить
+// можно, только переведя фокус на «Остановить» стрелкой или Tab и нажав Enter.
+type stopConfirmation struct {
+	vm VM
+	// stop — фокус на кнопке «Остановить».
+	stop bool
+}
+
+// ask показывает подтверждение и сообщает, решено ли остановить ВМ. Ошибка
+// чтения — тоже отказ: она возвращается, чтобы меню закрылось как обычно.
+func (confirmation stopConfirmation) ask(console streams) (bool, error) {
+	confirmation.stop = false
+	for {
+		height, width := terminalSize()
+		fmt.Fprint(console.output, clearFrame+confirmation.render(width, height))
+		key, err := readMenuKey()
+		if err != nil {
+			return false, err
+		}
+		switch key {
+		case keyEnter:
+			return confirmation.stop, nil
+		case keyLeft, keyRight, keyTab, keyUp, keyDown:
+			confirmation.stop = !confirmation.stop
+		case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
+			return false, nil
+		}
+	}
+}
+
+// render рисует подтверждение: что произойдёт и две кнопки.
+func (confirmation stopConfirmation) render(width, height int) string {
+	if width < 20 {
+		width = 20
+	}
+	vm := confirmation.vm
+	name := vm.Name
+	if vm.Alias != "" {
+		name += " («" + clean(vm.Alias) + "»)"
+	}
+	cancel, stop := colors.accent("> [ Отмена ]"), "  [ Остановить ]"
+	if confirmation.stop {
+		cancel, stop = "  [ Отмена ]", colors.bad("> [ Остановить ]")
+	}
+	lines := []string{
+		truncate(colors.accent("atrice "+version+" — "+vm.Name+": остановить ВМ?"), width), "",
+		truncate(name+" выключится штатно вместе со шлюзом.", width),
+		truncate("Сессии в госте завершатся; диск и настройки сохранятся.", width), "",
+		truncate("  "+cancel+"   "+stop, width), "",
+		truncate(colors.muted("←→ выбор   Enter подтвердить   Esc отмена"), width),
+	}
 	if height > 0 && len(lines) > height {
 		lines = lines[:height]
 	}
@@ -236,7 +332,7 @@ func gitScreen(root string, vm VM, console streams) (string, error) {
 	if err := runActivity(view.feed, console.output, func(line string) string {
 		_, width := terminalSize()
 		return truncate(colors.accent("atrice "+version+" — "+vm.Name+": Git-шлюз"), width) + "\r\n\r\n" +
-			truncate(line, width) + "\r\n\r\n" + truncate(colors.muted("Esc — прервать и вернуться в список"), width)
+			truncate(line, width) + "\r\n\r\n" + truncate(colors.muted("Esc — прервать и вернуться"), width)
 	}, true, []string{"читается статус шлюза", "проверяется зеркало", "сверяется режим доступа"},
 		func(ctx context.Context) error {
 			view.status = gitStatusLines(ctx, root, vm.Name)
@@ -255,11 +351,11 @@ func gitScreen(root string, vm VM, console streams) (string, error) {
 		view.notice, view.outcome = "", nil
 		if view.published {
 			switch decodeKey(data) {
-			case 'q', keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
+			case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
 				return "", nil
-			case 'k', keyUp:
+			case keyUp:
 				view.choice = moveCursor(view.choice, -1, 2)
-			case 'j', keyDown:
+			case keyDown:
 				view.choice = moveCursor(view.choice, 1, 2)
 			case keyEnter:
 				if view.choice == 0 {
@@ -305,7 +401,7 @@ func saveGit(root string, view gitView, console streams) gitView {
 		return view
 	}
 	if !view.vm.Configured() {
-		view.notice = colors.bad("Сначала настройте ВМ: /vm, пункт «Настроить».")
+		view.notice = colors.bad("Сначала настройте ВМ: /settings, пункт «Настроить».")
 		return view
 	}
 	parsed, err := parseGit(form.options(view.vm.Name))
@@ -350,7 +446,7 @@ func saveGit(root string, view gitView, console streams) gitView {
 	} else {
 		view.status = status
 	}
-	view.notice = activity{}.finish("Сохранено.", nil).line(time.Now()) + " Esc — вернуться в список."
+	view.notice = activity{}.finish("Сохранено.", nil).line(time.Now()) + " Esc — назад в настройки."
 	view.form.focus = fieldCancel
 	return view
 }
@@ -582,21 +678,25 @@ func renderGitScreen(view gitView, width, height int) string {
 // menuHelp — справка меню: клавиши и команды строки со слешем.
 func menuHelp() []string {
 	lines := []string{
-		"Список: ↑↓ или j k — выбор ВМ, Enter — живые сессии выбранной ВМ, q — выход.",
-		"Enter в любом списке только подтверждает подсвеченный пункт.",
+		"Список: ↑↓ — выбор ВМ, Enter — сессии ВМ, /quit или Ctrl+D — выход, Esc — назад.",
+		"Enter только подтверждает подсвеченный пункт; одиночные буквы ничего не запускают.",
 		"Из консоли, сессии и агента возвращает Ctrl+].",
 		"",
-		"Команды: нажмите /, наберите начало команды, Enter выполнит подсвеченную.",
-		"Имя ВМ после команды выбирает другую ВМ: /git vm-02. Tab дописывает имя.",
-		"В русской раскладке слеш — та же клавиша (точка), «/пше» работает как /git.",
+		"/ открывает команды: начало имени сужает подсказки, Enter выполняет, Tab дописывает.",
+		"Имя ВМ после команды выбирает другую ВМ: /settings vm-02.",
+		"В русской раскладке слеш — та же клавиша (точка).",
 		"",
 	}
 	for _, command := range menuCommands {
-		lines = append(lines, "  "+command.name+strings.Repeat(" ", 11-len(command.name))+command.summary)
+		if !command.hidden {
+			lines = append(lines, "  "+command.name+strings.Repeat(" ", 11-len(command.name))+command.summary)
+		}
 	}
 	lines = append(lines, "",
-		"Сокращения в списке: c оболочка, a Claude, u запустить, s остановить, n создать,",
-		"e прокси, g git, m имя, i вход Claude, l логи, p профиль, d удалить, r обновить.")
+		"/settings: Enter открывает пункт, Esc возвращает к нему же. Остановка — последний",
+		"пункт и спрашивает подтверждение; фокус на «Отмене».",
+		"Сессии: / открывает действия — новая сессия, переименование, консоль, обновление.",
+		"Прежние /git, /vm и /proxy работают в "+version+" и уйдут в следующей версии.")
 	return lines
 }
 
@@ -640,13 +740,29 @@ func vmNames(vms []VM) []string {
 	return names
 }
 
+// settingsEntry сообщает, открывает ли команда /settings, и с каких пунктов
+// он начинается. Прежние имена — псевдонимы: /git и /proxy открывают
+// /settings сразу на своём пункте (у ненастроенной ВМ прокси задаёт
+// «Настроить»), и Esc из пункта возвращает в /settings.
+func settingsEntry(name string) ([]string, bool) {
+	switch name {
+	case "/settings", "/vm":
+		return nil, true
+	case "/git":
+		return []string{"vm-git-status"}, true
+	case "/proxy":
+		return []string{"vm-proxy", "vm-setup"}, true
+	}
+	return nil, false
+}
+
 // commandTarget — цель списка для команды строки.
 func commandTarget(name string) string {
 	switch name {
+	case "/settings", "/vm":
+		return "vm-settings"
 	case "/git":
 		return "vm-git-status"
-	case "/vm":
-		return "vm-menu"
 	case "/proxy":
 		return "vm-setup"
 	case "/shell":

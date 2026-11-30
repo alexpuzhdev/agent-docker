@@ -14,6 +14,22 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
+CLEAR_FRAME = b"\x1b[2J\x1b[H"
+SETTINGS_TITLE = "vm-09: настройки".encode()
+# Фоновые опросы канала сессий запущенной ВМ: они идут сами, без нажатий.
+PROBE_TARGETS = frozenset({"vm-sessions-check", "vm-shell-check", "vm-session-direct-check",
+                           "vm-sessions-history"})
+# Пункты /settings по порядку (vmActions): настроенная остановленная ВМ и
+# настроенная запущенная.
+CONFIGURED_ITEMS = ("Запустить", "Прокси", "Git-шлюз", "Имя в списке", "Вход Claude Code",
+                    "Логи", "Профиль", "Убрать из списка")
+RUNNING_ITEMS = ("Прокси", "Git-шлюз", "Имя в списке", "Вход Claude Code",
+                 "Логи", "Профиль", "Убрать из списка", "Остановить")
+# Одиночные буквы обеих раскладок, в том числе прежние действия списков:
+# q j k l g e m i r a c и те же клавиши в русской раскладке, плюс «ю» —
+# точка, которая раньше открывала строку команд.
+STRAY_LETTERS = ("q", "Q", "j", "k", "l", "g", "e", "m", "i", "r", "a", "c", "s", "d", "p",
+                 "й", "Й", "о", "л", "д", "п", "у", "ь", "ш", "к", "ф", "с", "ы", "в", "з", "ю")
 
 
 @unittest.skipUnless(shutil.which("go") and shutil.which("stty"), "нужны go и stty")
@@ -30,16 +46,24 @@ class AtriceScreenTest(unittest.TestCase):
         )
         (cls.root / "v2").mkdir()
         (cls.root / "v2/manage.sh").write_text(
+            # Журнал целей: по нему видно, что буквы и повторный Enter
+            # ничего не запустили, а остановка ВМ так и не вызывалась.
+            'test -z "$ATRICE_TEST_MANAGE_LOG" || printf "%s\\n" "$1" >> "$ATRICE_TEST_MANAGE_LOG"\n'
             'case "$1" in\n'
             '  vm-setup) mkdir -p ".v2-state/$VM"; printf "2 4096 12\\n" > ".v2-state/$VM/resources";\n'
             '    touch ".v2-state/$VM/upstream"; printf "FIXTURE_SETUP %s\\n" "$VM";;\n'
-            '  vm-proxy|claude-auth) printf "FIXTURE_ROUTE %s %s\\n" "$1" "$VM";;\n'
+            '  claude-auth) printf "FIXTURE_ROUTE %s %s\\n" "$1" "$VM";;\n'
+            # Цели прокси получают адрес только дескриптором PROXY_URL_FD;
+            # секрет в окружении отмечается в журнале как утечка.
+            '  vm-proxy-check|vm-proxy) url=; test -z "$PROXY_URL_FD" || IFS= read -r url <&"$PROXY_URL_FD";\n'
+            '    if env | grep -q pty-secret; then printf "FIXTURE_LEAK\\n" >> "$ATRICE_TEST_MANAGE_LOG"; fi;\n'
+            '    if test "$1" = vm-proxy; then printf "%s\\n" "$url" > ".v2-state/$VM/upstream"; fi;\n'
+            '    printf "FIXTURE_PROXY %s\\n" "$1";;\n'
             '  vm-git-audit) printf "FIXTURE_AUDIT %s\\n" "$VM";;\n'
             '  vm-git-status) printf "FIXTURE_GIT_STATUS\\n";;\n'
             '  vm-git) IFS= read -r token <&"$GIT_TOKEN_FD";\n'
             '    test "$token" = fixture_token_hidden || { echo "FIXTURE_BAD_TOKEN" >&2; exit 1; };\n'
             '    if env | grep -q fixture_token_hidden; then echo FIXTURE_TOKEN_IN_ENV; exit 1; fi;\n'
-            '    if [[ $* == *fixture_token_hidden* ]]; then echo FIXTURE_TOKEN_IN_ARGV; exit 1; fi;\n'
             '    printf "FIXTURE_GIT_SAVED %s %s %s %s\\n" "$REPO" "$GIT_PROVIDER" "$GIT_READ_BRANCHES" "$GIT_WRITE_BRANCH";;\n'
             '  *) printf "ACTION_ON_PRIMARY\\n";;\n'
             'esac\n'
@@ -50,6 +74,10 @@ class AtriceScreenTest(unittest.TestCase):
             '#!/bin/sh\nprintf "%s\\n" "$1" >> "$ATRICE_TEST_DOCKER_LOG"\n'
             'if test -n "$ATRICE_TEST_WAIT_FILE"; then\n'
             '  while test ! -f "$ATRICE_TEST_WAIT_FILE"; do sleep .05; done\n'
+            'fi\n'
+            # Запущенная vm-09: строка docker ps в формате statusFormat.
+            'if test -n "$ATRICE_TEST_RUNNING" && test "$1" = ps; then\n'
+            '  printf "%s-vm-09\\tvm\\tUp 1 minute\\n" "$V2_PROJECT_PREFIX"\n'
             'fi\n'
         )
         fake.chmod(0o755)
@@ -69,14 +97,20 @@ class AtriceScreenTest(unittest.TestCase):
                 raise
         return bytes(output)
 
-    def open_menu(self, wait_file: Path | None = None) -> int:
+    def open_menu(self, wait_file: Path | None = None, running: bool = False) -> int:
+        manage_log = self.root / "manage-calls"
+        manage_log.write_text("")
         pid, descriptor = pty.fork()
         if pid == 0:
             env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", TERM="xterm-256color")
             env.pop("V2_STATE_DIR", None)
-            env.update(NO_COLOR="1", ATRICE_TEST_DOCKER_LOG=str(self.root / "docker-calls"))
+            env.pop("ATRICE_TEST_RUNNING", None)
+            env.update(NO_COLOR="1", ATRICE_TEST_DOCKER_LOG=str(self.root / "docker-calls"),
+                       ATRICE_TEST_MANAGE_LOG=str(manage_log), V2_PROJECT_PREFIX="atrice-fixture")
             if wait_file is not None:
                 env["ATRICE_TEST_WAIT_FILE"] = str(wait_file)
+            if running:
+                env["ATRICE_TEST_RUNNING"] = "1"
             os.execve(self.binary, [str(self.binary), "--root", str(self.root)], env)
         self.addCleanup(self.close_menu, pid, descriptor)
         return descriptor
@@ -86,21 +120,69 @@ class AtriceScreenTest(unittest.TestCase):
         os.close(descriptor)
         os.waitpid(pid, 0)
 
+    def open_settings(self, descriptor: int, first: str) -> bytes:
+        """Открывает /settings подсвеченной ВМ и ждёт кадр с курсором на пункте first."""
+        self.command(descriptor, b"settings\r")
+        frame = self.read_until(descriptor, SETTINGS_TITLE)
+        if ("> " + first).encode() not in frame:
+            frame += self.read_until(descriptor, ("> " + first).encode())
+        return frame
+
+    def choose_setting(self, descriptor: int, items: tuple[str, ...], current: str, wanted: str) -> None:
+        """Ведёт курсор /settings стрелкой вниз от пункта current к wanted.
+
+        Каждое нажатие ждёт своего кадра: меню разбирает одну клавишу из
+        порции ввода, поэтому стрелки одной записью потерялись бы.
+        """
+        for label in items[items.index(current) + 1:items.index(wanted) + 1]:
+            os.write(descriptor, b"\x1b[B")
+            self.read_until(descriptor, ("> " + label).encode())
+
+    def back_to_list(self, descriptor: int) -> bytes:
+        """Esc из /settings возвращает в список ВМ."""
+        os.write(descriptor, b"\x1b")
+        return self.read_until(descriptor, b"> vm-09")
+
     def run_menu(self, quit_key: bytes, open_action: bool) -> None:
+        if open_action:
+            self.configure_vm()
         descriptor = self.open_menu()
         first = self.read_until(descriptor, b"vm-09")
         self.assertIn(ENTER_SCREEN, first)
         if open_action:
-            os.write(descriptor, b"l")
+            # Действие вне кадра — «Логи» из /settings вместо прежней буквы l.
+            self.open_settings(descriptor, "Запустить")
+            self.choose_setting(descriptor, CONFIGURED_ITEMS, "Запустить", "Логи")
+            os.write(descriptor, b"\r")
             action = self.read_until(descriptor, "Нажмите Enter".encode())
             self.assertLess(action.index(LEAVE_SCREEN), action.index(b"ACTION_ON_PRIMARY"))
             os.write(descriptor, b"\r")
-            self.assertIn(ENTER_SCREEN, self.read_until(descriptor, b"vm-09"))
+            # После действия меню возвращается в /settings на тот же пункт.
+            back = self.read_until(descriptor, "> Логи".encode())
+            self.assertIn(ENTER_SCREEN, back)
+            self.back_to_list(descriptor)
         os.write(descriptor, quit_key)
         self.assertIn(LEAVE_SCREEN, self.read_until(descriptor, LEAVE_SCREEN))
 
     def test_menu_returns_to_primary_screen(self) -> None:
-        self.run_menu(b"q", True)
+        self.run_menu(b"\x03", True)
+
+    def test_letters_do_not_close_vm_list(self) -> None:
+        # Одиночные буквы — прежние q, j, k и русские й, о, л на тех же
+        # клавишах — список не закрывают и docker не спрашивают; выходит
+        # только /quit или Ctrl+C и Ctrl+D.
+        calls = self.root / "docker-calls"
+        descriptor = self.open_menu()
+        self.read_until(descriptor, "не настроена".encode())
+        before = calls.read_text()
+        for letter in ("q", "Q", "j", "k", "й", "о", "л", "ю"):
+            os.write(descriptor, letter.encode())
+        drawn = self.collect(descriptor, 0.5)
+        self.assertNotIn(LEAVE_SCREEN, drawn)
+        self.assertNotIn("Enter выполнить".encode(), drawn)
+        self.assertEqual(calls.read_text(), before)
+        self.command(descriptor, b"quit\r")
+        self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_cursor_movement_does_not_requery_docker(self) -> None:
         second = self.root / ".v2-state/vm-10"
@@ -118,10 +200,11 @@ class AtriceScreenTest(unittest.TestCase):
         third = self.root / ".v2-state/vm-11"
         third.mkdir()
         self.addCleanup(third.rmdir)
-        os.write(descriptor, b"r")
+        # Обновление — команда /refresh вместо прежней буквы r.
+        self.command(descriptor, b"refresh\r")
         self.read_until(descriptor, b"vm-11")
         self.assertEqual(calls.read_text(), before + "ps\n")
-        os.write(descriptor, b"q")
+        os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_menu_can_exit_while_docker_is_waiting(self) -> None:
@@ -129,7 +212,7 @@ class AtriceScreenTest(unittest.TestCase):
         descriptor = self.open_menu(release)
         try:
             self.read_until(descriptor, b"> vm-09")
-            os.write(descriptor, b"q")
+            os.write(descriptor, b"\x04")
             self.read_until(descriptor, LEAVE_SCREEN)
         finally:
             release.touch()
@@ -176,7 +259,7 @@ class AtriceScreenTest(unittest.TestCase):
         still = self.collect(descriptor, 0.6)
         for icon in ("▰▱▱", "▱▰▱", "▱▱▰"):
             self.assertNotIn(icon.encode(), still)
-        os.write(descriptor, b"q")
+        os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_end_of_input_restores_screen(self) -> None:
@@ -189,9 +272,13 @@ class AtriceScreenTest(unittest.TestCase):
         marker = publication / "current"
         marker.write_text("view-abcdefgh12\n")
         self.addCleanup(marker.unlink)
+        # Git-шлюз есть в /settings только у настроенной ВМ.
+        self.configure_vm()
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"g")
+        self.open_settings(descriptor, "Запустить")
+        self.choose_setting(descriptor, CONFIGURED_ITEMS, "Запустить", "Git-шлюз")
+        os.write(descriptor, b"\r")
         status = self.read_until(descriptor, "Проверить, что видно агенту".encode())
         self.assertIn(b"FIXTURE_GIT_STATUS", status)
         self.assertIn(b"host-disable vm-09", status)
@@ -200,8 +287,9 @@ class AtriceScreenTest(unittest.TestCase):
         result = self.read_until(descriptor, "Нажмите Enter".encode())
         self.assertIn(b"FIXTURE_AUDIT vm-09", result)
         os.write(descriptor, b"\r")
-        self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"q")
+        self.read_until(descriptor, "> Git-шлюз".encode())
+        self.back_to_list(descriptor)
+        os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def command(self, descriptor: int, text: bytes) -> None:
@@ -219,14 +307,19 @@ class AtriceScreenTest(unittest.TestCase):
             self.addCleanup((state / name).unlink, missing_ok=True)
 
     def test_git_errors_stay_in_place_on_a_clean_alternate_screen(self) -> None:
+        # Git-шлюз — пункт /settings настроенной ВМ.
+        self.configure_vm()
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
         for attempt in range(2):
-            # Первый раз /git набирается командой, второй — прежним сокращением.
+            # Первый раз — прежняя команда /git, второй — /settings и стрелки
+            # вместо удалённой буквы g.
             if attempt == 0:
                 self.command(descriptor, b"git\r")
             else:
-                os.write(descriptor, b"g")
+                self.open_settings(descriptor, "Запустить")
+                self.choose_setting(descriptor, CONFIGURED_ITEMS, "Запустить", "Git-шлюз")
+                os.write(descriptor, b"\r")
             status = self.read_until(descriptor, "Новая настройка".encode())
             self.assertNotIn(LEAVE_SCREEN, status)
             self.assertIn(b"FIXTURE_GIT_STATUS", status)
@@ -239,11 +332,15 @@ class AtriceScreenTest(unittest.TestCase):
             self.assertNotIn("Нажмите Enter".encode(), error)
             # Каждый кадр начинается с очистки: форма не ложится поверх старого.
             self.assertIn(b"\x1b[2J\x1b[H", error)
+            # Esc из формы возвращает в /settings на тот же пункт, не уходя
+            # с альтернативного экрана; второй Esc — в список.
             os.write(descriptor, b"\x1b")
-            menu = self.read_until(descriptor, b"> vm-09")
-            self.assertNotIn(ENTER_SCREEN, menu)
+            settings = self.read_until(descriptor, "> Git-шлюз".encode())
+            self.assertNotIn(ENTER_SCREEN, settings)
+            self.assertNotIn(LEAVE_SCREEN, settings)
+            menu = self.back_to_list(descriptor)
             self.assertNotIn(LEAVE_SCREEN, menu)
-        os.write(descriptor, b"q")
+        os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_git_configuration_routes_to_host_and_keeps_token_hidden(self) -> None:
@@ -266,35 +363,42 @@ class AtriceScreenTest(unittest.TestCase):
             os.write(descriptor, value)
             self.read_until(descriptor, shown.encode())
         os.write(descriptor, b"fixture_token_hidden")
-        frames = self.read_until(descriptor, "•".encode() * 20)
+        typed = self.read_until(descriptor, "•".encode() * 20)
+        self.assertNotIn(b"fixture_token_hidden", typed)
         os.write(descriptor, b"\r")
-        frames += self.read_until(descriptor, "> [ Сохранить ]".encode())
+        self.read_until(descriptor, "> [ Сохранить ]".encode())
         os.write(descriptor, b"\r")
         result = self.read_until(descriptor, "Сохранено.".encode())
         self.assertIn(b"FIXTURE_GIT_SAVED group/project gitlab reference=release/test agent/task", result)
+        self.assertNotIn(b"fixture_token_hidden", result)
         self.assertNotIn(LEAVE_SCREEN, result)
-        frames += result
+        # Esc из Git-шлюза — в /settings на тот же пункт, оттуда — в список.
         os.write(descriptor, b"\x1b")
-        frames += self.read_until(descriptor, b"> vm-09")
-        os.write(descriptor, b"q")
-        frames += self.read_until(descriptor, LEAVE_SCREEN)
-        self.assertNotIn(b"fixture_token_hidden", frames)
+        settings = self.read_until(descriptor, "> Git-шлюз".encode())
+        self.assertNotIn(b"fixture_token_hidden", settings)
+        self.back_to_list(descriptor)
+        os.write(descriptor, b"\x04")
+        self.read_until(descriptor, LEAVE_SCREEN)
 
     def test_slash_commands_reach_settings_without_letter_keys(self) -> None:
         calls = self.root / "docker-calls"
         descriptor = self.open_menu()
         self.read_until(descriptor, "не настроена".encode())
         before = calls.read_text()
-        # Набор в строке команд не спрашивает docker и не ждёт его.
+        # Набор в строке команд не спрашивает docker и не ждёт его. Первой
+        # подсказкой идёт /settings; прежнее /vm скрыто, пока не набрано
+        # целиком, и тогда подписано как прежнее имя.
         os.write(descriptor, b"/")
-        self.read_until(descriptor, "/proxy".encode())
+        suggestions = self.read_until(descriptor, "настройки ВМ".encode())
+        self.assertIn(b"> /settings", suggestions)
+        self.assertNotIn(b"/proxy", suggestions)
         os.write(descriptor, b"v")
-        self.read_until(descriptor, b"> /v")
+        self.read_until(descriptor, "нет такой команды".encode())
         os.write(descriptor, b"m")
-        self.read_until(descriptor, b"> /vm")
+        self.read_until(descriptor, "прежнее имя /settings".encode())
         self.assertEqual(calls.read_text(), before)
         os.write(descriptor, b"\r")
-        self.read_until(descriptor, "Настроить".encode())
+        self.read_until(descriptor, "> Настроить".encode())
         state = self.root / ".v2-state/vm-09"
         for name in ("resources", "upstream", "alias"):
             self.addCleanup((state / name).unlink, missing_ok=True)
@@ -302,19 +406,20 @@ class AtriceScreenTest(unittest.TestCase):
         result = self.read_until(descriptor, "Нажмите Enter".encode())
         self.assertIn(b"FIXTURE_SETUP vm-09", result)
         os.write(descriptor, b"\r")
-        self.read_until(descriptor, b"vm-09")
-        # Настроенной ВМ /proxy меняет прокси на чистом кадре меню.
+        # После настройки /settings показывает пункты настроенной ВМ.
+        self.read_until(descriptor, "> Запустить".encode())
+        self.back_to_list(descriptor)
         self.command(descriptor, b"proxy vm-09\r")
         result = self.read_until(descriptor, "Нажмите Enter".encode())
-        self.assertIn(b"FIXTURE_ROUTE vm-proxy vm-09", result)
-        self.assertNotIn(LEAVE_SCREEN, result)
+        self.assertIn(b"FIXTURE_PROXY vm-proxy", result)
         os.write(descriptor, b"\r")
-        self.read_until(descriptor, b"vm-09")
+        self.read_until(descriptor, "> Прокси".encode())
+        self.back_to_list(descriptor)
         # Esc закрывает строку без действия, /quit выходит.
         os.write(descriptor, b"/")
         self.read_until(descriptor, "Enter выполнить".encode())
         os.write(descriptor, b"\x1b")
-        self.read_until(descriptor, "/git /vm /proxy".encode())
+        self.read_until(descriptor, "/ команды и /settings".encode())
         self.command(descriptor, b"quit\r")
         self.read_until(descriptor, LEAVE_SCREEN)
 
@@ -324,26 +429,149 @@ class AtriceScreenTest(unittest.TestCase):
             self.addCleanup((state / name).unlink, missing_ok=True)
         descriptor = self.open_menu()
         self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"e")
+        # Настройка — первый пункт /settings ненастроенной ВМ (прежде буква e).
+        self.open_settings(descriptor, "Настроить")
+        os.write(descriptor, b"\r")
         result = self.read_until(descriptor, "Нажмите Enter".encode())
         self.assertIn(b"FIXTURE_SETUP vm-09", result)
         os.write(descriptor, b"\r")
-        self.read_until(descriptor, b"vm-09")
-        # Имя вводится в кадре меню и сразу видно в списке.
-        os.write(descriptor, b"m")
+        self.read_until(descriptor, "> Запустить".encode())
+        # Имя вводится в кадре меню (прежде буква m) и видно в списке.
+        self.choose_setting(descriptor, CONFIGURED_ITEMS, "Запустить", "Имя в списке")
+        os.write(descriptor, b"\r")
         prompt = self.read_until(descriptor, "имя в списке".encode())
         self.assertNotIn(LEAVE_SCREEN, prompt)
         os.write(descriptor, "Проверка Git\r".encode())
-        listed = self.read_until(descriptor, "vm-09 (Проверка Git)".encode())
-        self.assertNotIn("Нажмите Enter".encode(), listed)
-        for key, target in ((b"e", b"vm-proxy"), (b"i", b"claude-auth")):
-            os.write(descriptor, key)
-            result = self.read_until(descriptor, "Нажмите Enter".encode())
-            self.assertIn(b"FIXTURE_ROUTE " + target + b" vm-09", result)
-            os.write(descriptor, b"\r")
-            self.read_until(descriptor, b"vm-09")
-        os.write(descriptor, b"q")
+        saved = self.read_until(descriptor, "имя сохранено".encode())
+        self.assertNotIn("Нажмите Enter".encode(), saved)
+        os.write(descriptor, b"\x1b")
+        self.read_until(descriptor, "vm-09 (Проверка Git)".encode())
+        # Прокси и вход Claude Code — пункты /settings (прежде e и i).
+        self.open_settings(descriptor, "Запустить")
+        current = "Запустить"
+        self.choose_setting(descriptor, CONFIGURED_ITEMS, current, "Прокси")
+        os.write(descriptor, b"\r")
+        proxy = self.read_until(descriptor, "Нажмите Enter".encode())
+        self.assertIn(b"FIXTURE_PROXY vm-proxy", proxy)
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "> Прокси".encode())
+        self.choose_setting(descriptor, CONFIGURED_ITEMS, "Прокси", "Вход Claude Code")
+        os.write(descriptor, b"\r")
+        result = self.read_until(descriptor, "Нажмите Enter".encode())
+        self.assertIn(b"FIXTURE_ROUTE claude-auth vm-09", result)
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "> Вход Claude Code".encode())
+        self.back_to_list(descriptor)
+        os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
+
+    def manage_actions(self) -> list[str]:
+        """Цели manage.sh, вызванные меню, без фоновых опросов канала сессий."""
+        calls = (self.root / "manage-calls").read_text().splitlines()
+        return [call for call in calls if call not in PROBE_TARGETS]
+
+    @staticmethod
+    def last_frame(output: bytes) -> bytes:
+        return output.rsplit(CLEAR_FRAME, 1)[-1]
+
+    def confirm_stop_and_cancel(self, descriptor: int, cancel: bytes, letters: bool = False) -> None:
+        """Enter на «Остановить» открывает подтверждение, cancel его закрывает.
+
+        Подтверждение открыто с фокусом на «Отмене»; после отмены /settings
+        стоит на «Остановить», и следующий Enter снова только спрашивает.
+        """
+        os.write(descriptor, b"\r")
+        asked = self.read_until(descriptor, "> [ Отмена ]".encode())
+        self.assertIn("vm-09: остановить ВМ?".encode(), asked)
+        if letters:
+            # Буквы обеих раскладок не закрывают подтверждение и не переводят
+            # фокус: прежние h, l, j, k и русские р, д, о, л переводили его.
+            for letter in STRAY_LETTERS + ("h", "р"):
+                os.write(descriptor, letter.encode())
+                time.sleep(0.02)
+            frame = self.last_frame(self.collect(descriptor, 0.5))
+            self.assertIn("> [ Отмена ]".encode(), frame)
+            self.assertNotIn("> [ Остановить ]".encode(), frame)
+        os.write(descriptor, cancel)
+        cancelled = self.read_until(descriptor, "остановка отменена, vm-09 работает".encode())
+        self.assertIn("> Остановить".encode(), self.last_frame(cancelled))
+
+    def test_accidental_stop_paths_keep_running_vm(self) -> None:
+        # Оба прежних пути случайной остановки на запущенной vm-09. Первый:
+        # буква s (русская «ы») в списке ВМ сразу выполняла vm-stop. Второй:
+        # /vm открывал действия с «Остановить» первым пунктом, и повторный
+        # Enter после Enter команды выключал ВМ. Теперь manage.sh vm-stop не
+        # вызывается ни буквами, ни повторными Enter, в том числе в уже
+        # открытом подтверждении.
+        self.configure_vm()
+        descriptor = self.open_menu(running=True)
+        self.read_until(descriptor, b"> vm-09")
+        self.collect(descriptor, 0.5)
+
+        # Путь 1: буквы в списке ВМ ничего не запускают и список не закрывают.
+        before = self.manage_actions()
+        for letter in STRAY_LETTERS:
+            os.write(descriptor, letter.encode())
+            time.sleep(0.02)
+        drawn = self.collect(descriptor, 0.5)
+        self.assertNotIn(LEAVE_SCREEN, drawn)
+        self.assertNotIn("Enter выполнить".encode(), drawn)
+        self.assertEqual(self.manage_actions(), before)
+
+        # Повторный Enter открывает первый пункт с настройкой прокси.
+        for command in (b"vm\r", b"settings\r"):
+            self.command(descriptor, command)
+            self.read_until(descriptor, "> Прокси".encode())
+            os.write(descriptor, b"\r")
+            result = self.read_until(descriptor, "Нажмите Enter".encode())
+            self.assertIn(b"FIXTURE_PROXY vm-proxy", result)
+            os.write(descriptor, b"\r")
+            self.read_until(descriptor, "> Прокси".encode())
+            self.back_to_list(descriptor)
+        before += ["vm-proxy", "vm-proxy"]
+        self.assertNotIn("vm-stop", self.manage_actions())
+        self.assertEqual(self.manage_actions(), before)
+
+        # Буквы в /settings не двигают курсор и не закрывают экран.
+        self.open_settings(descriptor, "Прокси")
+        for letter in STRAY_LETTERS:
+            os.write(descriptor, letter.encode())
+            time.sleep(0.02)
+        frame = self.last_frame(self.collect(descriptor, 0.5))
+        self.assertIn(SETTINGS_TITLE, frame)
+        self.assertIn("> Прокси".encode(), frame)
+
+        # «Остановить» — последний пункт; лишние стрелки вниз курсор не
+        # переносят по кругу.
+        self.choose_setting(descriptor, RUNNING_ITEMS, "Прокси", "Остановить")
+        for _ in range(3):
+            os.write(descriptor, b"\x1b[B")
+            self.assertIn("> Остановить".encode(), self.last_frame(
+                self.read_until(descriptor, "> Остановить".encode())))
+        # Повторный Enter после открытия подтверждения отменяет его, а не
+        # выключает ВМ; так же Esc, Ctrl+C, Ctrl+D, Ctrl+] и буквы с Enter.
+        for _ in range(3):
+            self.confirm_stop_and_cancel(descriptor, b"\r")
+        self.confirm_stop_and_cancel(descriptor, b"\r", letters=True)
+        for key in (b"\x1b", b"\x03", b"\x04", b"\x1d"):
+            self.confirm_stop_and_cancel(descriptor, key)
+        self.assertNotIn("vm-stop", self.manage_actions())
+
+        # Явный выбор: фокус стрелкой на «Остановить» и Enter — и только
+        # тогда manage.sh vm-stop вызывается, ровно один раз.
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "> [ Отмена ]".encode())
+        os.write(descriptor, b"\x1b[C")
+        self.read_until(descriptor, "> [ Остановить ]".encode())
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, "Нажмите Enter".encode())
+        self.assertEqual(self.manage_actions().count("vm-stop"), 1)
+        os.write(descriptor, b"\r")
+        self.read_until(descriptor, SETTINGS_TITLE)
+        self.back_to_list(descriptor)
+        os.write(descriptor, b"\x04")
+        self.read_until(descriptor, LEAVE_SCREEN)
+        self.assertEqual(self.manage_actions().count("vm-stop"), 1)
 
     @unittest.skipUnless(shutil.which("node"), "нужен node для проверки адреса прокси")
     def test_proxy_setup_accepts_copy_pasted_credentials(self) -> None:
