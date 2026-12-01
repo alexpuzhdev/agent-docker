@@ -12,7 +12,7 @@ import (
 )
 
 // Upstream-прокси ВМ хранится в каталоге ВМ файлом upstream одной строкой
-// http://[логин:пароль@]хост:порт. Его читает шлюз (readUpstream в
+// http://хост:порт, при необходимости с «логин:пароль@» перед хостом. Его читает шлюз (readUpstream в
 // v2/upstream.cjs), поэтому правила разбора здесь повторяют readUpstream:
 // только http, хост обязателен, без пути, параметров и якоря, логин и пароль
 // только вместе. Окончательное решение остаётся за проверкой manage.sh.
@@ -80,7 +80,7 @@ func parseProxyAddress(text string) (proxySettings, string) {
 	text = strings.TrimSpace(text)
 	switch {
 	case text == "":
-		return proxySettings{}, "укажите адрес, например http://логин:пароль@proxy.example:3128"
+		return proxySettings{}, "укажите адрес, например http://proxy.example:3128 (логин и пароль — перед хостом: логин:пароль@)"
 	case len(text) > proxyAddressLimit:
 		return proxySettings{}, "адрес длиннее " + strconv.Itoa(proxyAddressLimit) + " символов"
 	}

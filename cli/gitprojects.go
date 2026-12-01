@@ -1,0 +1,268 @@
+package main
+
+// Слой меню для /settings → Git-шлюз → список проектов.
+//
+// Ядро — контракт manage.sh vm-git-projects (v2/host/GIT-PROJECTS.md): здесь
+// только его вызов, разбор ответа и строки списка для экрана. Токен уходит
+// цели только через дескриптор 3 (GIT_TOKEN_FD), PEM доверенного CA и JSON
+// запроса — через stdin. Сам экран (курсор, клавиши, форма) подключается в
+// базе с /settings: этот файл от кадра меню не зависит.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// gitProject — строка ответа vm-git-projects list. Токена в ответе нет.
+type gitProject struct {
+	Alias        string            `json:"alias"`
+	Provider     string            `json:"provider"`
+	Origin       string            `json:"origin"`
+	Repository   string            `json:"repository"`
+	Write        bool              `json:"write"`
+	WriteBranch  string            `json:"writeBranch"`
+	ReadBranches map[string]string `json:"readBranches"`
+	GuestURL     string            `json:"guestUrl"`
+	State        string            `json:"state"`
+	Served       bool              `json:"served"`
+	WriteOpen    bool              `json:"writeOpen"`
+	LastSuccess  *string           `json:"lastSuccess"`
+	LastAttempt  *string           `json:"lastAttempt"`
+	Reason       *string           `json:"reason"`
+	CA           bool              `json:"ca"`
+	SyncRequired bool              `json:"syncRequired"`
+}
+
+type gitProjectList struct {
+	Limit    int          `json:"limit"`
+	Projects []gitProject `json:"projects"`
+}
+
+// gitProjectRequest — запрос add и update. Пустые поля update не передаёт.
+type gitProjectRequest struct {
+	Alias        string            `json:"alias,omitempty"`
+	Provider     string            `json:"provider,omitempty"`
+	Origin       string            `json:"origin,omitempty"`
+	Repository   string            `json:"repository,omitempty"`
+	Write        *bool             `json:"write,omitempty"`
+	WriteBranch  string            `json:"writeBranch,omitempty"`
+	ReadBranches map[string]string `json:"readBranches,omitempty"`
+}
+
+var (
+	gitProjectAlias = regexp.MustCompile(`^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
+	gitProjectState = map[string]string{
+		"pending": "ожидает первой синхронизации",
+		"ok":      "синхронизирован",
+		"stale":   "upstream недоступен, выдаётся последняя копия только для чтения",
+		"failed":  "проверенной копии нет",
+		"revoked": "доступ отозван провайдером, выдача выключена",
+	}
+	gitProjectReason = map[string]string{
+		"network": "сеть или ответ сервера",
+		"timeout": "тайм-аут",
+		"tls":     "сертификат не прошёл проверку",
+		"denied":  "провайдер подтвердил отказ",
+		"publish": "ошибка публикации на хосте",
+	}
+)
+
+// parseGitProjects разбирает ответ list. Неизвестное состояние или чужой
+// алиас — отказ: экран не показывает то, чего не понимает.
+func parseGitProjects(data []byte) (gitProjectList, error) {
+	var list gitProjectList
+	if err := json.Unmarshal(data, &list); err != nil {
+		return gitProjectList{}, errors.New("ответ каталога Git-проектов не читается")
+	}
+	if list.Limit <= 0 || len(list.Projects) > list.Limit {
+		return gitProjectList{}, errors.New("ответ каталога Git-проектов некорректен")
+	}
+	for _, project := range list.Projects {
+		if _, known := gitProjectState[project.State]; !known || !gitProjectAlias.MatchString(project.Alias) {
+			return gitProjectList{}, errors.New("ответ каталога Git-проектов некорректен")
+		}
+	}
+	return list, nil
+}
+
+// gitProjectsEnabled сообщает, переведена ли ВМ на каталог проектов.
+func gitProjectsEnabled(vmDir string) bool {
+	_, err := os.Stat(filepath.Join(vmDir, "git-host-private", "projects.json"))
+	return err == nil
+}
+
+// gitProjectAccess — что видит гость: чтение, запись в work или ничего.
+func gitProjectAccess(project gitProject) string {
+	switch {
+	case !project.Served:
+		return "не выдаётся"
+	case project.WriteOpen:
+		return "чтение и запись в work → " + project.WriteBranch
+	default:
+		return "только чтение"
+	}
+}
+
+// gitProjectLines — строки списка проектов для экрана: по проекту заголовок
+// и подробности с отступом. Цвета и обрезку по ширине добавляет экран.
+func gitProjectLines(list gitProjectList) []string {
+	lines := []string{"Проектов: " + strconv.Itoa(len(list.Projects)) + " из " + strconv.Itoa(list.Limit)}
+	if len(list.Projects) == 0 {
+		return append(lines, "Проектов нет. Добавьте первый: провайдер, репозиторий, токен.")
+	}
+	for _, project := range list.Projects {
+		server := "GitHub"
+		if project.Provider == "gitlab" {
+			server = "GitLab " + project.Origin
+		}
+		lines = append(lines,
+			clean(project.Alias)+" — "+gitProjectState[project.State],
+			"  "+clean(server)+": "+clean(project.Repository),
+			"  гостю: "+clean(gitProjectAccess(project))+", "+clean(project.GuestURL))
+		if project.Reason != nil && project.State != "ok" {
+			if label, known := gitProjectReason[*project.Reason]; known {
+				lines = append(lines, "  причина: "+label)
+			}
+		}
+		if project.CA {
+			lines = append(lines, "  TLS: доверенный CA проекта")
+		}
+		if project.SyncRequired {
+			lines = append(lines, "  настройка изменена: выдача выключена до синхронизации")
+		}
+		latest := "нет"
+		if project.LastSuccess != nil {
+			latest = *project.LastSuccess
+		}
+		lines = append(lines, "  последняя проверенная копия: "+clean(latest))
+	}
+	return lines
+}
+
+// gitProjectsCall вызывает контракт каталога для одной ВМ.
+type gitProjectsCall struct {
+	root  string
+	vm    string
+	limit time.Duration
+}
+
+// manage запускает цель manage.sh своей группой процессов. secret, если
+// задан, уходит через дескриптор 3; в аргументах и окружении его нет.
+func (call gitProjectsCall) manage(ctx context.Context, target string, arguments []string,
+	extra map[string]string, stdin []byte, secret *string) ([]byte, error) {
+	deadline, cancel := context.WithTimeout(ctx, call.limit)
+	defer cancel()
+	command := exec.CommandContext(deadline, "bash",
+		append([]string{filepath.Join(call.root, manageScript), target}, arguments...)...)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }
+	command.WaitDelay = 2 * time.Second
+	command.Dir = call.root
+	environment := []string{}
+	for _, entry := range os.Environ() {
+		name := entry[:strings.IndexByte(entry+"=", '=')]
+		if name != "VM" && name != "ALIAS" && name != "GIT_TOKEN_FD" {
+			environment = append(environment, entry)
+		}
+	}
+	environment = append(environment, "VM="+call.vm)
+	for key, value := range extra {
+		environment = append(environment, key+"="+value)
+	}
+	if secret != nil {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		_, err = writer.WriteString(*secret + "\n")
+		writer.Close()
+		if err != nil {
+			return nil, err
+		}
+		command.ExtraFiles = []*os.File{reader}
+		environment = append(environment, "GIT_TOKEN_FD=3")
+	}
+	command.Env = environment
+	command.Stdin = bytes.NewReader(stdin)
+	var output, failure bytes.Buffer
+	command.Stdout = &output
+	command.Stderr = &failure
+	err := command.Run()
+	if err == nil {
+		return output.Bytes(), nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if deadline.Err() != nil {
+		return nil, errors.New("каталог Git-проектов не ответил в отведённый срок")
+	}
+	if reason := clean(lastLine(failure.Bytes())); reason != "" {
+		return nil, errors.New(reason)
+	}
+	return nil, errors.New("каталог Git-проектов отказал")
+}
+
+func (call gitProjectsCall) list(ctx context.Context) (gitProjectList, error) {
+	data, err := call.manage(ctx, "vm-git-projects", []string{"list"}, nil, nil, nil)
+	if err != nil {
+		return gitProjectList{}, err
+	}
+	return parseGitProjects(data)
+}
+
+func (call gitProjectsCall) add(ctx context.Context, request gitProjectRequest, token string) error {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = call.manage(ctx, "vm-git-projects", []string{"add"}, nil, body, &token)
+	return err
+}
+
+// update меняет поля проекта. Новый токен нужен только при смене
+// провайдера, сервера или репозитория; nil оставляет прежний.
+func (call gitProjectsCall) update(ctx context.Context, alias string, request gitProjectRequest, token *string) error {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = call.manage(ctx, "vm-git-projects", []string{"update", alias}, nil, body, token)
+	return err
+}
+
+func (call gitProjectsCall) remove(ctx context.Context, alias string) error {
+	_, err := call.manage(ctx, "vm-git-projects", []string{"remove", alias}, nil, nil, nil)
+	return err
+}
+
+// setCA задаёт доверенный CA проекта (PEM) или, при пустом pem, возвращает
+// системный набор. Смена доверия снимает проект с выдачи до синхронизации.
+func (call gitProjectsCall) setCA(ctx context.Context, alias string, pem []byte) error {
+	action := "set"
+	if len(pem) == 0 {
+		action = "clear"
+	}
+	_, err := call.manage(ctx, "vm-git-projects", []string{"ca", alias, action}, nil, pem, nil)
+	return err
+}
+
+// sync синхронизирует один проект или, при пустом alias, все.
+func (call gitProjectsCall) sync(ctx context.Context, alias string) ([]byte, error) {
+	extra := map[string]string{}
+	if alias != "" {
+		extra["ALIAS"] = alias
+	}
+	return call.manage(ctx, "vm-git-projects-sync", nil, extra, nil, nil)
+}

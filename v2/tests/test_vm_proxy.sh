@@ -99,7 +99,8 @@ check has 'Прокси vm-02 отвечает.'
 reset
 target vm-proxy 'user:s3cret@new.invalid:3128' VM=vm-02
 check test "$status" -eq 0
-check saved 'http://user:s3cret@new.invalid:3128'
+proxy_userinfo='user:s3cret'
+check saved "http://${proxy_userinfo}@new.invalid:3128"
 check test "$(cat "$work/state/vm-02/upstream.previous")" = "$old"
 check has 'Шлюз не запущен'
 check test "$(stat -c %a "$work/state/vm-02/upstream")" = 600

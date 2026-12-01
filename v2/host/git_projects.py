@@ -1,0 +1,1099 @@
+"""Каталог Git-проектов одной ВМ на хосте и публичный манифест для шлюза.
+
+Каталог — единственный источник настроек нескольких назначений. Он лежит в
+приватном каталоге хоста и хранит провайдера, адрес, токен и ветки каждого
+проекта. Гость видит только нейтральные алиасы: шлюз читает публичный
+манифест, где для алиаса записаны случайный идентификатор хранилища и флаг
+записи, и ничего больше.
+
+У каждого проекта своё хранилище с той же раскладкой, что у прежнего режима
+с одним репозиторием: приватная часть с движком зеркала, правилами фильтрации
+и аудита, блокировкой и состоянием, и публичная часть с указателем current и
+проверенными снимками view-*. Поэтому публикацию одного хранилища делает тот
+же код manage.sh, что и раньше, а изоляцию обеспечивают раздельные каталоги,
+блокировки и секреты движка.
+
+Команды для интерфейса настроек (/settings → Git-шлюз) и для manage.sh:
+
+    list                      JSON со всеми проектами без токенов
+    add                       JSON проекта на stdin, токен — через --token-fd
+    update ALIAS              JSON изменяемых полей на stdin, токен — через --token-fd
+    remove ALIAS
+    rules ALIAS filter|audit  JSON правил на stdin
+    ca ALIAS set|clear        доверенный CA проекта (PEM на stdin) или системный набор
+    status                    текст для atrice git status
+    migrate                   явный перенос прежнего /project.git в каталог
+    rollback                  обратный перенос в прежний режим
+
+Служебные команды manage.sh: stores, materialize, record, publish, store-of,
+authorize-receive, has-writable.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from urllib.parse import urlsplit
+
+V2 = Path(__file__).resolve().parents[1]
+GUEST_BASE = 'http://git.agent-docker.test'
+
+
+class SettingsRefused(Exception):
+    """Отказ в изменении настроек с понятным оператору объяснением."""
+
+
+class MirrorEngine:
+    """Проверки настройки из движка зеркала: одна реализация на оба режима."""
+
+    _module: ModuleType | None = None
+
+    @classmethod
+    def module(cls) -> ModuleType:
+        if cls._module is None:
+            if str(V2) not in sys.path:
+                sys.path.insert(0, str(V2))
+            spec = importlib.util.spec_from_file_location('atrice_git_mirror', V2 / 'git-mirror.py')
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            cls._module = module
+        return cls._module
+
+    @classmethod
+    def validate(cls, settings: dict[str, object]) -> None:
+        try:
+            cls.module().parse_config(settings)
+        except ValueError as error:
+            raise SettingsRefused('Некорректный провайдер, адрес, репозиторий, токен или ветки чтения.') from error
+
+    @classmethod
+    def validate_filter(cls, path: Path) -> None:
+        try:
+            cls.module().ContentPolicy.load(path)
+        except (ValueError, OSError) as error:
+            raise SettingsRefused(f'Правила фильтрации отклонены: {error}') from error
+
+    @classmethod
+    def validate_audit(cls, text: str, settings: dict[str, object]) -> None:
+        cls.module()
+        from host.git_audit import AuditRules
+        try:
+            AuditRules.load(json.loads(text), settings)
+        except ValueError as error:
+            raise SettingsRefused(f'Правила аудита отклонены: {error}') from error
+
+
+@dataclass
+class Project:
+    """Одно назначение: нейтральный алиас и скрытая от гостя настройка."""
+
+    ALIAS = re.compile(r'[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?')
+    STORE = re.compile(r'[0-9a-f]{16}')
+    BRANCH = re.compile(r'(?:[a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*')
+    LEGACY_ALIAS = 'project'
+    PROVIDER_WORDS = ('github', 'gitlab')
+    GENERIC_HOST_LABELS = frozenset({'com', 'org', 'net', 'www', 'io', 'dev', 'app', 'ru', 'invalid', 'test',
+                                     'example', 'localhost', 'local', 'cloud', 'online'})
+
+    store: str
+    alias: str
+    settings: dict[str, object]
+
+    @classmethod
+    def from_saved(cls, entry: object) -> 'Project':
+        if not isinstance(entry, dict) or set(entry) != {'store', 'alias', 'settings'}:
+            raise SettingsRefused('Каталог Git-проектов повреждён.')
+        store, alias, settings = entry['store'], entry['alias'], entry['settings']
+        if (not isinstance(store, str) or not cls.STORE.fullmatch(store) or not isinstance(alias, str) or
+                not cls.ALIAS.fullmatch(alias) or not isinstance(settings, dict)):
+            raise SettingsRefused('Каталог Git-проектов повреждён.')
+        MirrorEngine.validate(settings)
+        return cls(store, alias, settings)
+
+    @classmethod
+    def settings_from_request(cls, request: dict[str, object], token: str) -> dict[str, object]:
+        """Переводит запрос интерфейса в формат repository.json прежнего режима."""
+        allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches'}
+        if set(request) - allowed:
+            raise SettingsRefused('Разрешены поля: ' + ', '.join(sorted(allowed)) + '.')
+        provider = request.get('provider', 'github')
+        origin = request.get('origin')
+        repository = request.get('repository')
+        write = request.get('write', False)
+        branch = request.get('writeBranch', '') or ''
+        reads = request.get('readBranches', {}) or {}
+        if provider == 'github':
+            if origin not in (None, '', 'https://github.com'):
+                raise SettingsRefused('Адрес сервера задаётся только для GitLab.')
+            origin = 'https://github.com'
+        elif provider == 'gitlab':
+            if not isinstance(origin, str) or not origin:
+                raise SettingsRefused('Для GitLab укажите адрес сервера, например https://gitlab.example.com.')
+            origin = origin.rstrip('/')
+        else:
+            raise SettingsRefused('Провайдер может быть github или gitlab.')
+        if not isinstance(write, bool):
+            raise SettingsRefused('Поле write принимает true или false.')
+        if write and (not isinstance(branch, str) or len(branch) > 120 or branch in ('main', 'master') or
+                      not cls.BRANCH.fullmatch(branch)):
+            raise SettingsRefused('Для записи укажите отдельную ветку, например agent/task. main и master запрещены.')
+        settings: dict[str, object] = {
+            'provider': provider, 'origin': origin,
+            ('project' if provider == 'gitlab' else 'repository'): repository,
+            'token': token, 'write': write, 'writeBranch': branch if write else '',
+        }
+        if reads:
+            settings['readBranches'] = reads
+        MirrorEngine.validate(settings)
+        return settings
+
+    @property
+    def repository(self) -> str:
+        value = self.settings.get('project', self.settings.get('repository'))
+        assert isinstance(value, str)
+        return value
+
+    @property
+    def provider(self) -> str:
+        return str(self.settings.get('provider', 'github'))
+
+    @property
+    def origin(self) -> str:
+        return str(self.settings.get('origin', 'https://github.com'))
+
+    @property
+    def writable(self) -> bool:
+        """Запись открыта ровно тогда, когда её примет движок зеркала."""
+        return MirrorEngine.module().parse_config(self.settings)['branch'] is not None
+
+    def write_target(self) -> tuple[str, str, str, str] | None:
+        if not self.writable:
+            return None
+        return (self.provider, self.origin.casefold(), self.repository.casefold(), str(self.settings['writeBranch']))
+
+    def revealing_words(self) -> set[str]:
+        words = set(self.PROVIDER_WORDS)
+        parts = urlsplit(self.origin)
+        for label in (parts.hostname or '').split('.'):
+            if label not in self.GENERIC_HOST_LABELS:
+                words.add(label)
+        for piece in re.split(r'[/._-]+', (parts.path + '/' + self.repository).casefold()):
+            words.add(piece)
+        return {word for word in words if len(word) >= 2}
+
+    def check_alias(self) -> None:
+        if not self.ALIAS.fullmatch(self.alias):
+            raise SettingsRefused('Алиас: строчные латинские буквы, цифры и дефис, до 32 символов, с буквы.')
+        if self.alias == self.LEGACY_ALIAS:
+            return
+        for word in self.revealing_words():
+            if self.alias == word or (len(word) >= 4 and word in self.alias):
+                raise SettingsRefused('Алиас не должен повторять провайдера, сервер, владельца или имя репозитория.')
+
+    def summary(self) -> dict[str, object]:
+        reads = self.settings.get('readBranches', {})
+        return {
+            'alias': self.alias, 'provider': self.provider, 'origin': self.origin, 'repository': self.repository,
+            'write': self.writable, 'writeBranch': self.settings.get('writeBranch') if self.writable else '',
+            'readBranches': reads, 'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
+        }
+
+    def saved(self) -> dict[str, object]:
+        return {'store': self.store, 'alias': self.alias, 'settings': self.settings}
+
+
+@dataclass
+class StoreStatus:
+    """Итог последней синхронизации хранилища, видимый только оператору.
+
+    ok — последняя попытка удалась; stale — upstream временно недоступен,
+    выдаётся последняя проверенная копия только для чтения; failed — проверенной
+    копии ещё нет; revoked — провайдер отказал в доступе, выдача выключена;
+    pending — синхронизации ещё не было.
+    """
+
+    STATES = ('pending', 'ok', 'stale', 'failed', 'revoked')
+    # Причина последней неудачи: сеть или ответ 5xx, тайм-аут, проверка
+    # сертификата, подтверждённый отказ провайдера, шаг публикации на хосте.
+    REASONS = ('', 'network', 'timeout', 'tls', 'denied', 'publish')
+
+    state: str = 'pending'
+    view_digest: str = ''
+    last_success: str = ''
+    last_attempt: str = ''
+    reason: str = ''
+
+    @classmethod
+    def load(cls, path: Path) -> 'StoreStatus':
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return cls()
+        if not isinstance(saved, dict) or saved.get('state') not in cls.STATES:
+            return cls()
+        values = [saved.get(key, '') for key in ('viewDigest', 'lastSuccess', 'lastAttempt', 'reason')]
+        if not all(isinstance(value, str) for value in values) or values[3] not in cls.REASONS:
+            return cls()
+        return cls(saved['state'], *values)
+
+    def save(self, path: Path) -> None:
+        AtomicFile.write_json(path, {
+            'state': self.state, 'viewDigest': self.view_digest,
+            'lastSuccess': self.last_success, 'lastAttempt': self.last_attempt, 'reason': self.reason,
+        })
+
+    @property
+    def serves(self) -> bool:
+        return self.state in ('ok', 'stale')
+
+
+class AtomicFile:
+    @staticmethod
+    def write_json(path: Path, value: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, draft = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+        try:
+            with os.fdopen(descriptor, 'w', encoding='utf8') as handle:
+                json.dump(value, handle, ensure_ascii=False, indent=2)
+                handle.write('\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(draft, path)
+        except BaseException:
+            Path(draft).unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    @contextmanager
+    def locked(path: Path, blocking: bool = True) -> Iterator[bool]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+
+class TrustAnchor:
+    """Доверенный CA проекта: только сертификаты в PEM, без ключей."""
+
+    LIMIT = 256 * 1024
+    BLOCK = re.compile(r'-----BEGIN ([A-Z0-9 ]+)-----')
+
+    @classmethod
+    def validate(cls, text: str) -> str:
+        if not text.strip() or len(text.encode()) > cls.LIMIT:
+            raise SettingsRefused('Ожидается PEM с сертификатами CA, не больше 256 КБ.')
+        kinds = set(cls.BLOCK.findall(text))
+        if kinds != {'CERTIFICATE'}:
+            raise SettingsRefused('В файле CA допускаются только блоки CERTIFICATE.')
+        try:
+            context = ssl.create_default_context(cadata=text)
+        except (ssl.SSLError, ValueError):
+            raise SettingsRefused('Сертификаты CA не читаются.') from None
+        if not context.get_ca_certs():
+            raise SettingsRefused('В файле нет сертификата CA.')
+        return text if text.endswith('\n') else text + '\n'
+
+
+class WriteClaims:
+    """Ветка upstream открыта для записи не более чем в одном проекте на всём хосте.
+
+    Отдельного реестра нет: источник истины — каталоги проектов и прежние
+    настройки всех ВМ в общем каталоге состояния. Проверка идёт под общей
+    блокировкой хоста, поэтому параллельные изменения разных ВМ не могут обе
+    открыть запись в одну ветку. Каталог другой ВМ, который не читается,
+    закрывает запись: тогда нельзя доказать, что конфликта нет.
+    """
+
+    def __init__(self, vm_state: Path) -> None:
+        self.vm_state = vm_state
+        self.root = vm_state.parent
+        self.lock_path = self.root / '.git-write-claims.lock'
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        with AtomicFile.locked(self.lock_path):
+            yield
+
+    def foreign(self) -> dict[tuple[str, str, str, str], str]:
+        claims: dict[tuple[str, str, str, str], str] = {}
+        for other in sorted(self.root.iterdir()):
+            if other == self.vm_state or not other.is_dir() or other.name.startswith('.'):
+                continue
+            catalog = other / 'git-host-private' / 'projects.json'
+            legacy = other / 'git' / 'repository.json'
+            try:
+                if catalog.is_file():
+                    projects = ProjectCatalog(other).load()
+                    targets = [project.write_target() for project in projects]
+                elif legacy.is_file():
+                    targets = [Project('0' * 16, Project.LEGACY_ALIAS, json.loads(legacy.read_text())).write_target()]
+                else:
+                    continue
+            except (OSError, ValueError, SettingsRefused):
+                raise SettingsRefused(f'Настройки Git ВМ {other.name} не читаются: запись закрыта, '
+                                      'пока нельзя проверить, что ветка не занята.') from None
+            for target in targets:
+                if target is not None:
+                    claims[target] = other.name
+        return claims
+
+    def check(self, projects: list['Project']) -> None:
+        if not any(project.writable for project in projects):
+            return
+        foreign = self.foreign()
+        for project in projects:
+            owner = foreign.get(project.write_target())  # type: ignore[arg-type]
+            if owner is not None:
+                raise SettingsRefused(f'Эта ветка upstream уже открыта для записи в ВМ {owner}. '
+                                      'Запись в одну ветку разрешена только одному проекту на хосте.')
+
+
+class ProjectCatalog:
+    """Проекты одной ВМ: хранение, проверки, хранилища и манифест для шлюза."""
+
+    LIMIT = 16
+    VERSION = 1
+    VIEW = re.compile(r'view-[a-zA-Z0-9]{10}')
+    RULE_FILES = ('filter-rules.json', 'audit-rules.json', 'filter-required', 'ca.pem')
+
+    def __init__(self, vm_state: Path) -> None:
+        self.vm_state = vm_state
+        self.private = vm_state / 'git-host-private'
+        self.public = vm_state / 'git-host-public'
+        self.path = self.private / 'projects.json'
+        # Порядок блокировок: блокировка хранилища, затем каталога. Каталог
+        # под своей блокировкой берёт блокировки хранилищ только без ожидания.
+        self.lock_path = self.private / 'projects.lock'
+        self.manifest_path = self.public / 'projects.json'
+        self.disabled_flag = self.private / 'projects-disabled'
+
+    # Хранение.
+
+    def exists(self) -> bool:
+        return self.path.is_file()
+
+    def load(self) -> list[Project]:
+        if not self.exists():
+            return []
+        saved = json.loads(self.path.read_text())
+        if not isinstance(saved, dict) or saved.get('version') != self.VERSION or not isinstance(
+                saved.get('projects'), list):
+            raise SettingsRefused('Каталог Git-проектов повреждён.')
+        projects = [Project.from_saved(entry) for entry in saved['projects']]
+        self.check(projects)
+        return projects
+
+    def save(self, projects: list[Project]) -> None:
+        self.check(projects)
+        AtomicFile.write_json(self.path, {'version': self.VERSION, 'projects': [p.saved() for p in projects]})
+
+    def check(self, projects: list[Project]) -> None:
+        if len(projects) > self.LIMIT:
+            raise SettingsRefused(f'Можно подключить не больше {self.LIMIT} проектов.')
+        aliases: set[str] = set()
+        stores: set[str] = set()
+        targets: set[tuple[str, str, str, str]] = set()
+        for project in projects:
+            project.check_alias()
+            if project.alias in aliases:
+                raise SettingsRefused(f'Алиас {project.alias} уже занят.')
+            if project.store in stores:
+                raise SettingsRefused('Каталог Git-проектов повреждён.')
+            target = project.write_target()
+            if target is not None and target in targets:
+                raise SettingsRefused('Эта ветка upstream уже открыта для записи под другим алиасом. '
+                                      'Один upstream можно подключить несколько раз, но запись в одну ветку — '
+                                      'только под одним алиасом.')
+            aliases.add(project.alias)
+            stores.add(project.store)
+            if target is not None:
+                targets.add(target)
+
+    def find(self, projects: list[Project], alias: str) -> Project:
+        for project in projects:
+            if project.alias == alias:
+                return project
+        raise SettingsRefused(f'Проект {alias} не найден.')
+
+    def store_private(self, store: str) -> Path:
+        return self.private / 'projects' / store
+
+    def store_public(self, store: str) -> Path:
+        return self.public / 'projects' / store
+
+    def status_path(self, store: str) -> Path:
+        return self.store_private(store) / 'status.json'
+
+    def content_digest(self, settings: dict[str, object], store: str) -> str:
+        """Отпечаток всего, что определяет содержимое снимка. Токен в него не входит.
+
+        Снимок выдаётся гостю только под тем отпечатком, с которым он собран.
+        Поэтому любое изменение назначения, веток или правил фильтрации и
+        аудита снимает выдачу сразу, а не после следующей синхронизации.
+        """
+        visible = {key: value for key, value in settings.items() if key != 'token'}
+        if visible.get('write') is not True:
+            visible['writeBranch'] = ''
+        visible.setdefault('provider', 'github')
+        visible.setdefault('origin', 'https://github.com')
+        visible.setdefault('readBranches', {})
+        rules = {}
+        for name in ('filter-rules.json', 'audit-rules.json', 'ca.pem'):
+            path = self.store_private(store) / name
+            rules[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ''
+        visible['rules'] = rules
+        return hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
+
+    # Изменение настроек.
+
+    @property
+    def legacy_config(self) -> Path:
+        return self.vm_state / 'git' / 'repository.json'
+
+    @contextmanager
+    def editing(self) -> Iterator[list[Project]]:
+        """Чтение и запись каталога под блокировкой; манифест обновляется сразу.
+
+        Прежняя настройка в каталог сама не переносится: для этого есть явная
+        команда migrate, которая сохраняет /project.git и его историю.
+        """
+        with AtomicFile.locked(self.lock_path):
+            if not self.exists() and (self.legacy_config.exists() or self.legacy_config.is_symlink()):
+                raise SettingsRefused('Для ВМ настроен прежний Git-шлюз /project.git. Сначала перенесите его '
+                                      'командой vm-git-projects migrate, затем добавляйте проекты.')
+            projects = self.load()
+            yield projects
+            self.check(projects)
+            with WriteClaims(self.vm_state).locked():
+                WriteClaims(self.vm_state).check(projects)
+                for project in projects:
+                    self.store_private(project.store).mkdir(parents=True, exist_ok=True)
+                    self.store_public(project.store).mkdir(parents=True, exist_ok=True)
+                self.save(projects)
+            self.write_manifest()
+
+    def add(self, request: dict[str, object], token: str) -> Project:
+        with self.editing() as projects:
+            alias = request.pop('alias', None) or self.free_alias(projects)
+            if not isinstance(alias, str):
+                raise SettingsRefused('Алиас должен быть строкой.')
+            project = Project(secrets.token_hex(8), alias, Project.settings_from_request(request, token))
+            projects.append(project)
+        return project
+
+    def update(self, alias: str, request: dict[str, object], token: str | None) -> Project:
+        with self.editing() as projects:
+            project = self.find(projects, alias)
+            renamed = request.pop('alias', None)
+            current = project.summary()
+            merged = {key: current[key] for key in ('provider', 'origin', 'repository', 'write', 'writeBranch',
+                                                    'readBranches')}
+            if request.get('provider') == 'github' and 'origin' not in request:
+                merged['origin'] = None
+            merged.update(request)
+            target_changed = any(merged[key] != current[key] for key in ('provider', 'origin', 'repository'))
+            if target_changed and token is None:
+                raise SettingsRefused('При смене репозитория или провайдера задайте новый токен.')
+            settings = Project.settings_from_request(merged, token if token is not None else str(
+                project.settings['token']))
+            if target_changed:
+                # Новое назначение начинает с чистого хранилища: снимки и
+                # правила прежнего upstream к нему не относятся.
+                project.store = secrets.token_hex(8)
+            project.settings = settings
+            if renamed is not None:
+                if not isinstance(renamed, str):
+                    raise SettingsRefused('Алиас должен быть строкой.')
+                project.alias = renamed
+        return project
+
+    def remove(self, alias: str) -> None:
+        with self.editing() as projects:
+            projects.remove(self.find(projects, alias))
+
+    def set_rules(self, alias: str, kind: str, text: str) -> None:
+        """Правила фильтрации и аудита свои у каждого проекта."""
+        store = self.store_of(alias)
+        private = self.store_private(store)
+        with AtomicFile.locked(private / 'publish.lock'):
+            project = self.project_of_store(store)
+            with tempfile.TemporaryDirectory(dir=private) as scratch:
+                draft = Path(scratch) / 'rules.json'
+                draft.write_text(text)
+                if kind == 'filter':
+                    MirrorEngine.validate_filter(draft)
+                    name = 'filter-rules.json'
+                else:
+                    MirrorEngine.validate_audit(text, project.settings)
+                    name = 'audit-rules.json'
+                os.replace(draft, private / name)
+            self.publish()
+
+    def set_ca(self, alias: str, action: str, text: str) -> None:
+        """Доверенный CA свой у каждого проекта и входит в отпечаток снимка."""
+        store = self.store_of(alias)
+        private = self.store_private(store)
+        with AtomicFile.locked(private / 'publish.lock'):
+            self.project_of_store(store)
+            if action == 'clear':
+                (private / 'ca.pem').unlink(missing_ok=True)
+            else:
+                pem = TrustAnchor.validate(text)
+                with tempfile.TemporaryDirectory(dir=private) as scratch:
+                    draft = Path(scratch) / 'ca.pem'
+                    draft.write_text(pem)
+                    os.replace(draft, private / 'ca.pem')
+            self.publish()
+
+    def free_alias(self, projects: list[Project]) -> str:
+        taken = {project.alias for project in projects}
+        for number in range(1, self.LIMIT + 1):
+            if f'p{number}' not in taken:
+                return f'p{number}'
+        raise SettingsRefused(f'Можно подключить не больше {self.LIMIT} проектов.')
+
+    # Синхронизация и публикация.
+
+    def materialize(self, store: str) -> Path:
+        """Записывает настройку хранилища для движка. Вызывается под блокировкой хранилища."""
+        project = self.project_of_store(store)
+        path = self.store_private(store) / 'repository.json'
+        AtomicFile.write_json(path, project.settings)
+        return path
+
+    def project_of_store(self, store: str) -> Project:
+        for project in self.load():
+            if project.store == store:
+                return project
+        raise SettingsRefused('Проект снят с назначения.')
+
+    def record(self, store: str, outcome: str, config: Path | None = None, reason: str = '') -> None:
+        """Итог синхронизации. Успех записывается под блокировкой хранилища,
+        с настройкой, по которой собран снимок, и действующими правилами.
+
+        Временный сбой оставляет последнюю проверенную копию (stale). Отзыв
+        держится, пока синхронизация снова не пройдёт: временный сбой после
+        отзыва выдачу не возвращает."""
+        path = self.status_path(store)
+        status = StoreStatus.load(path)
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        status.last_attempt = now
+        if outcome == 'ok':
+            if config is None:
+                raise SettingsRefused('Для успешной синхронизации нужна использованная настройка.')
+            status.state = 'ok'
+            status.view_digest = self.content_digest(json.loads(config.read_text()), store)
+            status.last_success = now
+            status.reason = ''
+        elif outcome == 'revoked':
+            status.state = 'revoked'
+            status.reason = 'denied'
+        else:
+            if reason not in StoreStatus.REASONS or reason in ('', 'denied'):
+                reason = 'network'
+            if status.state != 'revoked':
+                status.state = 'stale' if status.last_success else 'failed'
+                status.reason = reason
+        status.save(path)
+        self.publish()
+
+    def published_view(self, store: str) -> str | None:
+        try:
+            view = (self.store_public(store) / 'current').read_text().strip()
+        except OSError:
+            return None
+        return view if self.VIEW.fullmatch(view) and (self.store_public(store) / view / 'clean.git').is_dir() else None
+
+    def entries(self) -> list[tuple[Project, StoreStatus, bool, bool]]:
+        """Проект, его состояние, выдаётся ли он гостю и разрешена ли запись."""
+        rows = []
+        for project in self.load():
+            status = StoreStatus.load(self.status_path(project.store))
+            served = (status.serves and status.view_digest == self.content_digest(project.settings, project.store)
+                      and self.published_view(project.store) is not None)
+            rows.append((project, status, served, served and status.state == 'ok' and project.writable))
+        return rows
+
+    def publish(self) -> None:
+        """Пересобирает манифест шлюза и убирает хранилища снятых проектов."""
+        with AtomicFile.locked(self.lock_path):
+            self.write_manifest()
+
+    def set_delivery(self, enabled: bool) -> None:
+        """Выключение снимает с выдачи все алиасы сразу и держится до явного включения."""
+        with AtomicFile.locked(self.lock_path):
+            if enabled:
+                self.disabled_flag.unlink(missing_ok=True)
+            else:
+                self.disabled_flag.touch()
+            self.write_manifest()
+
+    def write_manifest(self) -> None:
+        """Вызывается под блокировкой каталога. Манифест заменяется атомарно:
+        шлюз видит либо прежний, либо новый набор алиасов целиком."""
+        projects: dict[str, dict[str, object]] = {}
+        stores: set[str] = set()
+        disabled = self.disabled_flag.exists()
+        for project, _, served, writable in self.entries():
+            stores.add(project.store)
+            if served and not disabled:
+                projects[project.alias] = {'store': project.store, 'write': writable}
+        AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
+        self.collect_garbage(stores)
+
+    def collect_garbage(self, keep: set[str]) -> None:
+        """Удаляет хранилища снятых проектов. Занятое хранилище ждёт следующего раза."""
+        for parent in (self.private / 'projects', self.public / 'projects'):
+            if not parent.is_dir():
+                continue
+            for store in parent.iterdir():
+                if store.name in keep or not Project.STORE.fullmatch(store.name):
+                    continue
+                private = self.store_private(store.name)
+                private.mkdir(parents=True, exist_ok=True)
+                with AtomicFile.locked(private / 'publish.lock', blocking=False) as acquired:
+                    if acquired:
+                        shutil.rmtree(self.store_public(store.name), ignore_errors=True)
+                        shutil.rmtree(private, ignore_errors=True)
+
+    def authorize_receive(self, store: str, alias: str) -> Path:
+        """Проверка на хосте перед публикацией: шлюзу и манифесту она не доверяет.
+
+        Вызывается под блокировкой хранилища и заново записывает настройку
+        движка из каталога, чтобы публикация шла ровно по действующей настройке.
+        """
+        for project, _, _, writable in self.entries():
+            if project.store == store and project.alias == alias:
+                if not writable or self.disabled_flag.exists():
+                    raise SettingsRefused('Запись в этот проект сейчас не разрешена.')
+                with WriteClaims(self.vm_state).locked():
+                    WriteClaims(self.vm_state).check([project])
+                return self.materialize(store)
+        raise SettingsRefused('Проект недоступен для публикации.')
+
+    def store_of(self, alias: str) -> str:
+        return self.find(self.load(), alias).store
+
+    # Отчёты.
+
+    def sync_required(self, project: Project, status: StoreStatus) -> bool:
+        return status.view_digest != self.content_digest(project.settings, project.store)
+
+    def listing(self) -> dict[str, object]:
+        rows = []
+        for project, status, served, writable in self.entries():
+            rows.append({**project.summary(), 'state': status.state, 'served': served, 'writeOpen': writable,
+                         'lastSuccess': status.last_success or None, 'lastAttempt': status.last_attempt or None,
+                         'reason': status.reason or None,
+                         'ca': (self.store_private(project.store) / 'ca.pem').is_file(),
+                         'syncRequired': self.sync_required(project, status)})
+        return {'limit': self.LIMIT, 'projects': rows}
+
+    REASON_LABELS = {'network': 'upstream временно недоступен', 'timeout': 'upstream не ответил вовремя',
+                     'tls': 'сертификат upstream не прошёл проверку', 'denied': 'провайдер подтвердил отказ',
+                     'publish': 'ошибка публикации на хосте'}
+
+    def status_text(self, writer_running: bool) -> str:
+        labels = {'pending': 'ожидает первой синхронизации', 'ok': 'синхронизирован',
+                  'stale': 'upstream недоступен, выдаётся последняя проверенная копия только для чтения',
+                  'failed': 'синхронизация не удалась, проверенной копии нет',
+                  'revoked': 'доступ отозван провайдером, выдача выключена'}
+        lines = [f'Проектов: {len(self.load())} из {self.LIMIT}. Режим: зеркала хоста.']
+        for project, status, served, writable in self.entries():
+            summary = project.summary()
+            target = ('GitLab ' + project.origin if project.provider == 'gitlab' else 'GitHub')
+            lines.append(f'{project.alias}: {summary["guestUrl"]}')
+            lines.append(f'  Провайдер: {target}; репозиторий: {project.repository}')
+            if project.writable:
+                lines.append(f'  Ветка записи: {summary["writeBranch"]}')
+            else:
+                lines.append('  Режим: только чтение')
+            if summary['readBranches']:
+                lines.append('  Ветки чтения: ' + ','.join(f'{key}={value}'
+                                                          for key, value in sorted(summary['readBranches'].items())))
+            lines.append(f'  Состояние: {labels[status.state]}')
+            if status.reason and status.state != 'ok':
+                lines.append(f'  Причина: {self.REASON_LABELS[status.reason]}')
+            if (self.store_private(project.store) / 'ca.pem').is_file():
+                lines.append('  TLS: доверенный CA проекта')
+            if status.view_digest and self.sync_required(project, status):
+                lines.append('  Настройка или правила изменены: выдача выключена до синхронизации.')
+            lines.append(f'  Последняя проверенная копия: {status.last_success or "нет"}')
+            if status.last_attempt and status.last_attempt != status.last_success:
+                lines.append(f'  Последняя попытка: {status.last_attempt}')
+            if not served:
+                access = 'не выдаётся'
+            elif writable and writer_running:
+                access = 'чтение и публикация в work'
+            elif writable:
+                access = 'только чтение, обработчик публикации не запущен'
+            else:
+                access = 'только чтение'
+            lines.append(f'  Гостю: {access}')
+        return '\n'.join(lines)
+
+
+class LegacyMigration:
+    """Явный и обратимый перенос прежнего /project.git в каталог проектов.
+
+    Перенос сохраняет адрес /project.git и SHA, которые уже видел гость:
+    каталог движка вместе с его секретом и опубликованные снимки переезжают
+    в хранилище проекта project без пересборки. Все проверки идут до первого
+    изменения. Единственная точка переключения для шлюза — атомарная запись
+    манифеста; до неё любой сбой возвращает прежнее состояние. Откат делает
+    то же в обратную сторону, точкой переключения служит удаление манифеста.
+
+    Порядок блокировок: прежняя блокировка публикации, блокировка хранилища,
+    блокировка каталога. Обработчик публикации и синхронизация прежнего
+    режима берут ту же прежнюю блокировку и ждут окончания переноса.
+    """
+
+    def __init__(self, catalog: ProjectCatalog) -> None:
+        self.catalog = catalog
+        self.private = catalog.private
+        self.public = catalog.public
+
+    @staticmethod
+    def heads(repository: Path) -> str:
+        result = subprocess.run(
+            ['git', '-C', str(repository), 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/'],
+            env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GIT_CONFIG_NOSYSTEM': '1',
+                 'GIT_CONFIG_GLOBAL': os.devnull, 'LC_ALL': 'C'},
+            capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise SettingsRefused('Опубликованная копия не читается.')
+        return result.stdout
+
+    def published_view(self, public: Path) -> str:
+        try:
+            view = (public / 'current').read_text().strip()
+        except OSError:
+            raise SettingsRefused('Нет опубликованной копии /project.git. Выполните host-sync и повторите.') from None
+        if not ProjectCatalog.VIEW.fullmatch(view) or not (public / view / 'clean.git').is_dir():
+            raise SettingsRefused('Указатель опубликованной копии повреждён. Выполните host-sync и повторите.')
+        return view
+
+    def check_engine(self, engine: Path, view: Path) -> None:
+        """Снимок должен совпадать с тем зеркалом движка, которое выберет
+        следующая синхронизация при текущей настройке и точных байтах правил
+        фильтрации. Тогда перенос продолжит ту же историю, а изменённые
+        правила фильтрации обнаруживаются по содержимому, а не по времени файла."""
+        if not (engine / 'secret').is_file():
+            raise SettingsRefused('Движок прежнего зеркала не найден. Выполните host-sync и повторите.')
+        policy = self.private / 'filter-rules.json'
+        environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        environment.update(GIT_HOST_DIRECT='1', GIT_MIRROR_ROOT=str(engine),
+                           GIT_MIRROR_CONFIG=str(self.catalog.legacy_config),
+                           GIT_HOST_CONTENT_POLICY=str(policy) if policy.is_file() else '',
+                           PYTHONDONTWRITEBYTECODE='1')
+        located = subprocess.run([sys.executable, str(V2 / 'git-mirror.py'), 'host-locate'], env=environment,
+                                 capture_output=True, text=True, timeout=120)
+        home = located.stdout.strip()
+        if located.returncode or not re.fullmatch(r'mirrors/[0-9a-f]{64}', home):
+            raise SettingsRefused('Для текущей настройки и правил фильтрации зеркало не построено. '
+                                  'Выполните host-sync и повторите перенос.')
+        if self.heads(engine / home / 'clean.git') != self.heads(view / 'clean.git'):
+            raise SettingsRefused('Опубликованная копия не совпадает с зеркалом движка. '
+                                  'Выполните host-sync и повторите перенос.')
+
+    def check_audit(self, view: Path) -> None:
+        """Переносится только копия, которая проходит аудит публикации по всем
+        веткам и истории с действующими правилами. Отчёт и черновик правил
+        пишутся во временный каталог: проверка ничего не меняет в состоянии."""
+        with tempfile.TemporaryDirectory() as scratch:
+            rules = Path(scratch) / 'audit-rules.json'
+            source = self.private / 'audit-rules.json'
+            rules.write_bytes(source.read_bytes() if source.is_file() else b'{}\n')
+            environment = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}
+            result = subprocess.run(
+                [sys.executable, str(V2 / 'host' / 'git_audit.py'), str(self.public),
+                 str(self.catalog.legacy_config), str(rules), str(Path(scratch) / 'report.json'),
+                 '--candidate', str(view / 'clean.git')],
+                env=environment, capture_output=True, text=True, timeout=600)
+        if result.returncode:
+            raise SettingsRefused('Опубликованная копия не проходит аудит публикации. '
+                                  'Пересоберите зеркало (vm-git-host-rebuild) и повторите перенос.')
+
+    @staticmethod
+    def link_views(source: Path, target: Path, view: str) -> None:
+        """Снимок копируется жёсткими ссылками: без пересборки и без смены SHA."""
+        shutil.copytree(source / view, target / view, copy_function=os.link, symlinks=True)
+        pointer = target / '.current.migrate'
+        pointer.write_text(view + '\n')
+        os.replace(pointer, target / 'current')
+
+    @staticmethod
+    def sync_rules(source: Path, target: Path) -> None:
+        for name in ProjectCatalog.RULE_FILES:
+            if (source / name).is_file():
+                shutil.copy2(source / name, target / name)
+            else:
+                (target / name).unlink(missing_ok=True)
+
+    def migrate(self) -> Project:
+        catalog = self.catalog
+        legacy_lock = self.private / 'publish.lock'
+        with AtomicFile.locked(legacy_lock):
+            # Проверки: до них ничего не меняется.
+            if catalog.exists() or catalog.manifest_path.exists():
+                raise SettingsRefused('Каталог Git-проектов уже создан: переносить нечего.')
+            try:
+                settings = json.loads(catalog.legacy_config.read_text())
+                MirrorEngine.validate(settings)
+            except (OSError, ValueError, SettingsRefused):
+                raise SettingsRefused('Прежняя настройка Git не найдена или не читается.') from None
+            if (self.private / 'filter-required').is_file() and not (self.private / 'filter-rules.json').is_file():
+                raise SettingsRefused('Правила фильтрации удалены. Восстановите их и выполните host-sync.')
+            if (self.private / 'switch.journal').exists():
+                # Пересборка или её откат оборваны: движок и снимок могут быть
+                # разных поколений. Их разбирает manage.sh под этой блокировкой.
+                raise SettingsRefused('Незавершённое переключение зеркала. Выполните vm-git-audit или host-sync.')
+            view = self.published_view(self.public)
+            self.check_engine(self.private / 'engine', self.public / view)
+            self.check_audit(self.public / view)
+            pointer_time = (self.public / 'current').stat().st_mtime
+            project = Project(secrets.token_hex(8), Project.LEGACY_ALIAS, settings)
+            catalog.check([project])
+            claims = WriteClaims(catalog.vm_state)
+            store_private = catalog.store_private(project.store)
+            store_public = catalog.store_public(project.store)
+            # Блокировка занятости веток держится до точки переключения: другая
+            # ВМ не откроет запись в ту же ветку между проверкой и каталогом.
+            with claims.locked():
+                claims.check([project])
+                self.switch(project, settings, view, pointer_time, store_private, store_public)
+            # После переключения прежняя публикация и копия токена не нужны:
+            # откат восстанавливает их из каталога.
+            (self.public / 'current').unlink(missing_ok=True)
+            for old in self.public.glob('view-*'):
+                shutil.rmtree(old, ignore_errors=True)
+            catalog.legacy_config.unlink(missing_ok=True)
+            return project
+
+    def switch(self, project: Project, settings: dict[str, object], view: str, pointer_time: float,
+               store_private: Path, store_public: Path) -> None:
+        """Перенос под прежней блокировкой; сбой до записи манифеста откатывается."""
+        catalog = self.catalog
+        engine_moved = False
+        try:
+            store_private.mkdir(parents=True)
+            store_public.mkdir(parents=True)
+            with AtomicFile.locked(store_private / 'publish.lock'), AtomicFile.locked(catalog.lock_path):
+                self.sync_rules(self.private, store_private)
+                os.rename(self.private / 'engine', store_private / 'engine')
+                engine_moved = True
+                self.link_views(self.public, store_public, view)
+                now = datetime.fromtimestamp(pointer_time, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                StoreStatus('ok', catalog.content_digest(settings, project.store), now, now).save(
+                    catalog.status_path(project.store))
+                catalog.save([project])
+                catalog.write_manifest()  # Точка переключения шлюза.
+        except BaseException:
+            if engine_moved:
+                os.rename(store_private / 'engine', self.private / 'engine')
+            catalog.manifest_path.unlink(missing_ok=True)
+            catalog.path.unlink(missing_ok=True)
+            shutil.rmtree(store_public, ignore_errors=True)
+            shutil.rmtree(store_private, ignore_errors=True)
+            raise
+
+    def rollback(self) -> None:
+        catalog = self.catalog
+        with AtomicFile.locked(self.private / 'publish.lock'):
+            projects = catalog.load()
+            if [project.alias for project in projects] != [Project.LEGACY_ALIAS]:
+                raise SettingsRefused('Откат возможен, когда в каталоге остался только проект project. '
+                                      'Удалите остальные проекты и повторите.')
+            project = projects[0]
+            if catalog.disabled_flag.exists():
+                raise SettingsRefused('Выдача проектов выключена. Включите её синхронизацией и повторите откат.')
+            store_private = catalog.store_private(project.store)
+            store_public = catalog.store_public(project.store)
+            with AtomicFile.locked(store_private / 'publish.lock'):
+                served = [row for row in catalog.entries() if row[0].store == project.store and row[2]]
+                if not served:
+                    raise SettingsRefused('Проект project сейчас не выдаётся. Синхронизируйте его и повторите.')
+                view = self.published_view(store_public)
+                if (self.private / 'engine').exists() or (self.public / 'current').exists():
+                    raise SettingsRefused('В прежнем каталоге уже есть зеркало. Откат остановлен без изменений.')
+                if not (store_private / 'engine').is_dir():
+                    raise SettingsRefused('Движок проекта не найден.')
+                if (store_private / 'switch.journal').exists() or (self.private / 'switch.journal').exists():
+                    raise SettingsRefused('Незавершённое переключение зеркала. '
+                                          'Выполните vm-git-audit или host-sync и повторите.')
+                legacy_written = engine_moved = False
+                try:
+                    with AtomicFile.locked(catalog.lock_path):
+                        catalog.legacy_config.parent.mkdir(parents=True, exist_ok=True)
+                        AtomicFile.write_json(catalog.legacy_config, project.settings)
+                        legacy_written = True
+                        self.sync_rules(store_private, self.private)
+                        self.link_views(store_public, self.public, view)
+                        os.rename(store_private / 'engine', self.private / 'engine')
+                        engine_moved = True
+                        catalog.manifest_path.unlink()  # Точка переключения шлюза.
+                        catalog.path.unlink()
+                except BaseException:
+                    if engine_moved:
+                        os.rename(self.private / 'engine', store_private / 'engine')
+                    (self.public / 'current').unlink(missing_ok=True)
+                    shutil.rmtree(self.public / view, ignore_errors=True)
+                    if legacy_written:
+                        catalog.legacy_config.unlink(missing_ok=True)
+                    if catalog.path.exists():
+                        catalog.write_manifest()
+                    raise
+            shutil.rmtree(store_public, ignore_errors=True)
+            shutil.rmtree(store_private, ignore_errors=True)
+            catalog.disabled_flag.unlink(missing_ok=True)
+
+
+class ProjectCommand:
+    """Разбор аргументов и вывод: ошибки не раскрывают токены и пути движка."""
+
+    def __init__(self, arguments: argparse.Namespace) -> None:
+        self.arguments = arguments
+        self.catalog = ProjectCatalog(arguments.state)
+
+    @staticmethod
+    def parser() -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(description='Каталог Git-проектов ВМ на хосте.')
+        parser.add_argument('--state', type=Path, required=True)
+        commands = parser.add_subparsers(dest='command', required=True)
+        commands.add_parser('list')
+        add = commands.add_parser('add')
+        add.add_argument('--token-fd', type=int, required=True)
+        update = commands.add_parser('update')
+        update.add_argument('alias')
+        update.add_argument('--token-fd', type=int)
+        commands.add_parser('remove').add_argument('alias')
+        rules = commands.add_parser('rules')
+        rules.add_argument('alias')
+        rules.add_argument('kind', choices=('filter', 'audit'))
+        ca = commands.add_parser('ca')
+        ca.add_argument('alias')
+        ca.add_argument('action', choices=('set', 'clear'))
+        commands.add_parser('migrate')
+        commands.add_parser('rollback')
+        status = commands.add_parser('status')
+        status.add_argument('--writer-running', action='store_true')
+        stores = commands.add_parser('stores')
+        stores.add_argument('--alias')
+        commands.add_parser('materialize').add_argument('store')
+        record = commands.add_parser('record')
+        record.add_argument('store')
+        record.add_argument('outcome', choices=('ok', 'failed', 'revoked'))
+        record.add_argument('--config', type=Path)
+        record.add_argument('--reason', choices=[reason for reason in StoreStatus.REASONS if reason], default='')
+        commands.add_parser('publish')
+        commands.add_parser('store-of').add_argument('alias')
+        authorize = commands.add_parser('authorize-receive')
+        authorize.add_argument('store')
+        authorize.add_argument('alias')
+        commands.add_parser('has-writable')
+        commands.add_parser('enable')
+        commands.add_parser('disable')
+        return parser
+
+    @staticmethod
+    def read_token(descriptor: int) -> str:
+        with os.fdopen(descriptor, 'r', encoding='utf8', closefd=True) as handle:
+            token = handle.readline(1024).rstrip('\n')
+        if not token:
+            raise SettingsRefused('Токен не передан.')
+        return token
+
+    @staticmethod
+    def read_request() -> dict[str, object]:
+        try:
+            request = json.loads(sys.stdin.read(65536))
+        except ValueError:
+            raise SettingsRefused('Ожидается JSON-объект настроек проекта.') from None
+        if not isinstance(request, dict):
+            raise SettingsRefused('Ожидается JSON-объект настроек проекта.')
+        if 'token' in request:
+            raise SettingsRefused('Токен передаётся только отдельным дескриптором.')
+        return request
+
+    def run(self) -> None:
+        arguments, catalog = self.arguments, self.catalog
+        command = arguments.command
+        if command == 'list':
+            print(json.dumps(catalog.listing(), ensure_ascii=False))
+        elif command == 'add':
+            token = self.read_token(arguments.token_fd)
+            project = catalog.add(self.read_request(), token)
+            print(json.dumps({'alias': project.alias, 'guestUrl': project.summary()['guestUrl']}))
+        elif command == 'update':
+            token = self.read_token(arguments.token_fd) if arguments.token_fd is not None else None
+            project = catalog.update(arguments.alias, self.read_request(), token)
+            print(json.dumps({'alias': project.alias, 'guestUrl': project.summary()['guestUrl']}))
+        elif command == 'remove':
+            catalog.remove(arguments.alias)
+        elif command == 'rules':
+            catalog.set_rules(arguments.alias, arguments.kind, sys.stdin.read(1024 * 1024))
+        elif command == 'ca':
+            catalog.set_ca(arguments.alias, arguments.action,
+                           sys.stdin.read(TrustAnchor.LIMIT + 1) if arguments.action == 'set' else '')
+        elif command == 'migrate':
+            project = LegacyMigration(catalog).migrate()
+            print(json.dumps({'alias': project.alias, 'guestUrl': project.summary()['guestUrl']}))
+        elif command == 'rollback':
+            LegacyMigration(catalog).rollback()
+        elif command == 'status':
+            print(catalog.status_text(arguments.writer_running))
+        elif command == 'stores':
+            projects = catalog.load()
+            if arguments.alias:
+                projects = [catalog.find(projects, arguments.alias)]
+            for project in projects:
+                print(project.store, project.alias)
+        elif command == 'materialize':
+            catalog.materialize(arguments.store)
+        elif command == 'record':
+            catalog.record(arguments.store, arguments.outcome, arguments.config, arguments.reason)
+        elif command == 'publish':
+            catalog.publish()
+        elif command == 'store-of':
+            print(catalog.store_of(arguments.alias))
+        elif command == 'authorize-receive':
+            catalog.authorize_receive(arguments.store, arguments.alias)
+        elif command == 'has-writable':
+            if not any(project.writable for project in catalog.load()):
+                raise SettingsRefused('Ни в одном проекте не задана ветка записи.')
+        elif command in ('enable', 'disable'):
+            catalog.set_delivery(command == 'enable')
+
+
+if __name__ == '__main__':
+    parsed = ProjectCommand.parser().parse_args()
+    if not Project.STORE.fullmatch(getattr(parsed, 'store', None) or '0' * 16):
+        sys.exit('Некорректный идентификатор хранилища.')
+    try:
+        ProjectCommand(parsed).run()
+    except SettingsRefused as refusal:
+        print(refusal, file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError):
+        print('Не удалось обработать каталог Git-проектов.', file=sys.stderr)
+        sys.exit(1)

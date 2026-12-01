@@ -32,6 +32,11 @@ type chatEntry struct {
 	note    string
 	failed  bool
 	pending bool
+	// started — когда ушёл запрос; reasoning — поток уже прислал непустой
+	// reasoning_content. Нужны только индикатору «Модель рассуждает»: текст
+	// рассуждения не показывается, не хранится и в контекст не входит.
+	started   time.Time
+	reasoning bool
 }
 
 // chatSession — диалог: контекст для модели и то, что видно на экране.
@@ -70,14 +75,22 @@ func (session *chatSession) send(ctx context.Context, text string) error {
 	messages := session.request(text)
 	session.mutex.Lock()
 	session.entries = append(session.entries, chatEntry{role: "user", text: text},
-		chatEntry{role: "assistant", pending: true})
+		chatEntry{role: "assistant", pending: true, started: time.Now()})
 	answer := len(session.entries) - 1
 	session.mutex.Unlock()
-	result, err := session.connection.complete(ctx, messages, chatOutputTokens, true, 0, func(delta string) {
-		session.mutex.Lock()
-		session.entries[answer].text += delta
-		session.mutex.Unlock()
-	})
+	result, err := session.connection.completeWith(ctx, generationRequest{messages: messages,
+		tokens: chatOutputTokens, stream: true, usage: true, observer: streamObserver{
+			content: func(delta string) {
+				session.mutex.Lock()
+				session.entries[answer].text += delta
+				session.mutex.Unlock()
+			},
+			reasoning: func() {
+				session.mutex.Lock()
+				session.entries[answer].reasoning = true
+				session.mutex.Unlock()
+			},
+		}})
 	session.mutex.Lock()
 	defer session.mutex.Unlock()
 	entry := &session.entries[answer]
@@ -96,15 +109,62 @@ func (session *chatSession) send(ctx context.Context, text string) error {
 		return err
 	}
 	entry.text = result.text
-	entry.note = fmt.Sprintf("%s до начала ответа, %s всего", seconds(result.firstByte), seconds(result.total))
-	if !result.streamed {
-		entry.note += ", без потока"
-	}
+	entry.note = chatMetrics(result)
 	if result.finish == "length" {
 		entry.note += fmt.Sprintf("; ответ обрезан лимитом %d токенов", chatOutputTokens)
 	}
+	if len(result.notes) > 0 {
+		entry.note += "; " + strings.Join(result.notes, "; ")
+	}
 	session.context = append(messages, chatMessage{Role: "assistant", Content: result.text})
 	return nil
+}
+
+// chatMetrics — пометка под ответом: время до первого содержательного
+// фрагмента потока, до первого видимого текста, полное время и usage. Для
+// ответа без потока время до первого токена не измерено и не выдаётся.
+func chatMetrics(result completion) string {
+	var parts []string
+	if result.streamed {
+		parts = append(parts, moment(result.firstFragment, "до первого фрагмента", "фрагментов не было"),
+			moment(result.firstContent, "до первого текста", "видимого текста не было"))
+	} else {
+		parts = append(parts, "ответ без потока: время до первого токена не измерено")
+	}
+	note := strings.Join(append(parts, seconds(result.total)+" всего"), ", ")
+	switch usage := result.usage; {
+	case usage.present:
+		var counts []string
+		if usage.reasoningTokens != nil {
+			counts = append(counts, fmt.Sprintf("reasoning_tokens %d", *usage.reasoningTokens))
+		} else {
+			counts = append(counts, "в usage нет reasoning_tokens")
+		}
+		if usage.completionTokens != nil {
+			counts = append(counts, fmt.Sprintf("completion_tokens %d", *usage.completionTokens))
+		}
+		note += "; " + strings.Join(counts, ", ")
+	case result.usageRefused:
+		note += "; usage не запрошен: сервер отклонил stream_options"
+	case result.usageLost && result.usageWait > 0:
+		note += "; usage не пришёл за " + seconds(result.usageWait) + " после конца ответа"
+	case result.usageLost:
+		note += "; usage не получен: поток прервался после конца ответа"
+	default:
+		note += "; сервер не прислал usage"
+	}
+	if result.reasoning && result.usage.reasoningTokens == nil {
+		note += "; модель рассуждала"
+	}
+	return note
+}
+
+// moment — измеренный момент словами или пометка, что его не было.
+func moment(value elapsed, label, absent string) string {
+	if !value.known {
+		return absent
+	}
+	return seconds(value.duration) + " " + label
 }
 
 // contextOverflow — отказ сервера из-за длины контекста.
@@ -241,7 +301,11 @@ func renderChatScreen(view chatView, width, height int) string {
 			label, paint = "Модель: ", func(text string) string { return text }
 		}
 		rows := wrapText(displayText(entry.text), width-len([]rune(label)))
-		if entry.pending {
+		switch {
+		case entry.pending && entry.text == "" && entry.reasoning:
+			// Текст рассуждения не показывается: только факт и время ожидания.
+			rows = []string{colors.muted("Модель рассуждает · ждём ответ " + seconds(time.Since(entry.started)))}
+		case entry.pending:
 			rows[len(rows)-1] += "▍"
 		}
 		for index, row := range rows {

@@ -55,7 +55,7 @@ func TestChatSecondTurnCarriesContext(t *testing.T) {
 			t.Fatalf("тело запроса чата: %v", body)
 		}
 	}
-	if entry := lastEntry(session); entry.text != "Помню" || !strings.Contains(entry.note, "до начала ответа") {
+	if entry := lastEntry(session); entry.text != "Помню" || !strings.Contains(entry.note, "до первого текста") {
 		t.Fatalf("ответ: %+v", entry)
 	}
 }
@@ -215,7 +215,9 @@ func TestChatWithoutStreamSupport(t *testing.T) {
 	if err := session.send(context.Background(), "Ау"); err != nil {
 		t.Fatal(err)
 	}
-	if entry := lastEntry(session); entry.text != "Целиком" || !strings.Contains(entry.note, "без потока") {
+	if entry := lastEntry(session); entry.text != "Целиком" ||
+		!strings.Contains(entry.note, "без потока: время до первого токена не измерено") ||
+		strings.Contains(entry.note, "до первого текста") || strings.Contains(entry.note, "до первого фрагмента") {
 		t.Fatalf("ответ без потока: %+v", entry)
 	}
 }

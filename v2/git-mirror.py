@@ -66,6 +66,94 @@ class Refused(Exception):
     pass
 
 
+class UpstreamDenied(Refused):
+    """Подтверждённый отказ провайдера в чтении: токен отозван или репозиторий закрыт.
+
+    Отличается от временной недоступности тем, что последнюю копию больше
+    нельзя выдавать гостю. Хост узнаёт об этом по отдельному коду выхода.
+    """
+
+    EXIT_CODE = 3
+
+
+class UpstreamUnavailable(Refused):
+    """Временный сбой upstream: сеть, ответ 5xx, разовый отказ или TLS.
+
+    Последняя проверенная копия остаётся у гостя только для чтения. Ошибка
+    проверки сертификата получает свой код выхода: её нужно показать
+    оператору отдельно, но выдачу она, как и любой временный сбой, не снимает.
+    """
+
+    TLS_EXIT_CODE = 4
+
+    def __init__(self, message: str, tls: bool = False) -> None:
+        super().__init__(message)
+        self.tls = tls
+
+
+class Upstream:
+    """Сетевые вызовы git к upstream и разбор их отказов.
+
+    Отказ в доступе считается подтверждённым, только если провайдер ответил
+    401, 403 или 404 и повторная проверка чтения сразу после этого тоже
+    отказала. Отказ при записи (защищённая ветка, права токена) отзывом не
+    считается, пока чтение работает. Текст ошибок git разбирается в локали C:
+    clean_env её задаёт, иначе переведённые сообщения выглядели бы как сбой сети.
+    """
+
+    DENIED = (
+        'returned error: 401', 'returned error: 403', 'returned error: 404',
+        'authentication failed', 'could not read username', 'repository not found',
+        'access denied', 'not authorized',
+    )
+    DENIED_PATTERN = re.compile(r"repository '[^']*' not found")
+    TLS = (
+        'ssl certificate problem', 'server certificate verification failed', 'certificate verify failed',
+        'unable to get local issuer certificate', 'self-signed certificate', 'self signed certificate',
+        'ssl: no alternative certificate subject name', 'certificate has expired', 'ssl_connect',
+        # Сборки git с libcurl-gnutls (Debian) пишут иначе, чем с OpenSSL.
+        'server verification failed', 'certificate signer not trusted', 'certificate is not trusted',
+        'ssl peer certificate', 'gnutls_handshake',
+    )
+    CONFIRM_DELAY = float(os.environ.get('GIT_HOST_DENIAL_CONFIRM_DELAY', '1'))
+
+    @classmethod
+    def denied(cls, stderr: bytes) -> bool:
+        text = stderr.decode('utf8', errors='replace').casefold()
+        return any(marker in text for marker in cls.DENIED) or bool(cls.DENIED_PATTERN.search(text))
+
+    @classmethod
+    def tls_failure(cls, stderr: bytes) -> bool:
+        text = stderr.decode('utf8', errors='replace').casefold()
+        return any(marker in text for marker in cls.TLS)
+
+    @classmethod
+    def read_denied(cls, url: str, env: dict[str, str]) -> bool:
+        time.sleep(cls.CONFIRM_DELAY)
+        probe = git(ROOT, 'ls-remote', url, 'HEAD', env=env, check=False)
+        return probe.returncode != 0 and cls.denied(probe.stderr)
+
+    @classmethod
+    def run(cls, repo, *args, url: str, env: dict[str, str], writing: bool = False) -> subprocess.CompletedProcess:
+        """Вызов git с адресом upstream. Отказ переводится в понятное исключение."""
+        try:
+            result = git(repo, *args, env=env, check=False)
+        except subprocess.TimeoutExpired:
+            # Тайм-аут — временный сбой с общим текстом, как любая сетевая ошибка.
+            raise subprocess.CalledProcessError(1, 'git') from None
+        if result.returncode == 0:
+            return result
+        if cls.tls_failure(result.stderr):
+            raise UpstreamUnavailable('Сертификат upstream не прошёл проверку.', tls=True)
+        if cls.denied(result.stderr):
+            if cls.read_denied(url, env):
+                raise UpstreamDenied('Репозиторий отказал в доступе.')
+            if writing:
+                raise Refused('Провайдер не принял запись: проверьте права токена и защиту ветки.')
+            raise UpstreamUnavailable('Провайдер временно отказал в доступе.')
+        return result
+
+
 class MirrorConfig(TypedDict):
     provider: str
     origin: str
@@ -123,7 +211,10 @@ class GitCommitGraph(CommitGraph):
     @staticmethod
     def upstream_refs(url: str, env: dict[str, str], patterns: list[str]) -> dict[str, str]:
         listing = {}
-        for line in output(SOURCE, 'ls-remote', url, *patterns, env=env).splitlines():
+        result = Upstream.run(SOURCE, 'ls-remote', url, *patterns, url=url, env=env)
+        if result.returncode:
+            raise subprocess.CalledProcessError(1, 'git')
+        for line in result.stdout.decode().strip().splitlines():
             sha, name = line.split('\t', 1)
             listing[name] = sha
         return listing
@@ -244,7 +335,9 @@ class HistoryProjection:
                    if ref(SOURCE, f'refs/source/{alias}') != remote[name]}
         if changed:
             refspecs = [f'+{name}:refs/source/{alias}' for alias, name in changed.items()]
-            git(SOURCE, 'fetch', '-q', '--atomic', '--no-tags', url, *refspecs, env=env)
+            if Upstream.run(SOURCE, 'fetch', '-q', '--atomic', '--no-tags', url, *refspecs,
+                            url=url, env=env).returncode:
+                raise subprocess.CalledProcessError(1, 'git')
         tips = {alias: remote[name] for alias, name in refs.items()}
         if not all(ref(SOURCE, f'refs/source/{alias}') == value for alias, value in tips.items()):
             raise Refused('Ветка изменилась при обновлении. Повторите git fetch.')
@@ -314,10 +407,16 @@ def excluded(path):
     return parts[0] in EXCLUDED_ROOTS or path in EXCLUDED_FILES or parts[-1] == 'CODEOWNERS'
 
 
+# Переменные, которые меняют доверие TLS у curl и OpenSSL в обход настроек git.
+TLS_OVERRIDES = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE')
+
+
 def clean_env(**extra):
-    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('GIT_') and key not in TLS_OVERRIDES and key != 'LANGUAGE'}
+    # Отказы upstream разбираются по тексту git: он должен быть в локали C.
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
-               HOME=str(ROOT), TMPDIR=str(ROOT / 'tmp'), **extra)
+               HOME=str(ROOT), TMPDIR=str(ROOT / 'tmp'), LC_ALL='C', **extra)
     return env
 
 
@@ -339,7 +438,10 @@ def github_host(origin):
 
 
 def load_config() -> MirrorConfig:
-    config = json.loads(CONFIG.read_text())
+    return parse_config(json.loads(CONFIG.read_text()))
+
+
+def parse_config(config: object) -> MirrorConfig:
     if not isinstance(config, dict):
         raise ValueError('Некорректная конфигурация Git-шлюза.')
     token, write = config.get('token'), config.get('write')
@@ -369,8 +471,17 @@ def remote_env(config):
     username = PROVIDERS[config['provider']]['username']
     credentials = base64.b64encode(f'{username}:{config["token"]}'.encode()).decode()
     proxy = '' if HOST_DIRECT else UPSTREAM.read_text().strip()
+    # TLS проверяется всегда. Доверенный CA проекта задаётся только на хосте и
+    # заменяет системный набор: доверие к upstream не шире указанного CA.
+    # Порог скорости обрывает зависшее соединение раньше общего тайм-аута.
     options = [('http.proxy', proxy), ('http.followRedirects', 'false'),
-               ('http.extraHeader', f'Authorization: Basic {credentials}'), ('credential.helper', '')]
+               ('http.extraHeader', f'Authorization: Basic {credentials}'), ('credential.helper', ''),
+               ('http.sslVerify', 'true'), ('http.lowSpeedLimit', '1000'), ('http.lowSpeedTime', '60')]
+    ca_file = os.environ.get('GIT_HOST_CA_FILE', '')
+    if ca_file:
+        if not HOST_DIRECT or not Path(ca_file).is_file():
+            raise Refused('Доверенный CA задаётся только для зеркала хоста.')
+        options.append(('http.sslCAInfo', ca_file))
     env = clean_env(GIT_CONFIG_COUNT=str(len(options)))
     if HOST_DIRECT:
         env = {key: value for key, value in env.items() if not key.lower().endswith('_proxy')}
@@ -514,7 +625,8 @@ def fetch(config, branch):
         return head, write
     url, env = remote_env(config)
     refspecs = ['+HEAD:refs/source/head'] + ([f'+refs/heads/{branch}:refs/source/write'] if write else [])
-    git(SOURCE, 'fetch', '-q', '--no-tags', '--depth=1', url, *refspecs, env=env)
+    if Upstream.run(SOURCE, 'fetch', '-q', '--no-tags', '--depth=1', url, *refspecs, url=url, env=env).returncode:
+        raise subprocess.CalledProcessError(1, 'git')
     head = ref(SOURCE, 'refs/source/head')
     write = ref(SOURCE, 'refs/source/write') if write else None
     return head, write
@@ -620,6 +732,21 @@ def sync():
         print(home.relative_to(ROOT))
 
 
+def host_locate():
+    """Путь зеркала, которое выбрала бы синхронизация при текущей настройке и
+    правилах фильтрации. Без обращения к upstream и без удаления других зеркал."""
+    if not HOST_DIRECT:
+        raise Refused('Поиск зеркала доступен только на хосте.')
+    with locked():
+        config = load_config()
+        policy_path = os.environ.get('GIT_HOST_CONTENT_POLICY')
+        policy = ContentPolicy.load(Path(policy_path)) if policy_path else None
+        key, home = select(config, policy)
+        if saved_state(key) is None:
+            raise Refused('Зеркало для текущей настройки и правил не построено.')
+        print(home.relative_to(ROOT))
+
+
 def resolve():
     with locked():
         key, home = select(load_config())
@@ -686,7 +813,8 @@ def export(config, state, old, new, *, incoming: dict[str, str] | None = None,
         if current != entry['upstream']:
             raise Refused('Ветка изменилась. Выполните git pull --rebase и повторите push.')
         lease = f'--force-with-lease=refs/heads/{branch}:{current or ""}'
-        if git(SOURCE, 'push', '-q', url, f'{tip}:refs/heads/{branch}', lease, env=env, check=False).returncode:
+        if Upstream.run(SOURCE, 'push', '-q', url, f'{tip}:refs/heads/{branch}', lease, url=url, env=env,
+                        writing=True).returncode:
             raise Refused('Репозиторий не принял изменения. Выполните git pull --rebase и повторите push.')
     raw_ref = 'refs/source/work' if config['readBranches'] else 'refs/source/write'
     git(SOURCE, 'update-ref', raw_ref, tip)
@@ -757,7 +885,10 @@ class HostPush:
     @staticmethod
     def verify_target(config: MirrorConfig) -> None:
         url, env = remote_env(config)
-        symbolic = output(SOURCE, 'ls-remote', '--symref', url, 'HEAD', env=env)
+        listing = Upstream.run(SOURCE, 'ls-remote', '--symref', url, 'HEAD', url=url, env=env)
+        if listing.returncode:
+            raise subprocess.CalledProcessError(1, 'git')
+        symbolic = listing.stdout.decode()
         match = re.search(r'^ref: (refs/heads/[^\t\n]+)\tHEAD$', symbolic, re.MULTILINE)
         if not match or match[1] == f"refs/heads/{config['branch']}":
             raise Refused('Публикация в основную ветку запрещена или основная ветка недоступна.')
@@ -773,7 +904,7 @@ class HostPush:
         rule_path = os.environ.get('GIT_HOST_AUDIT_RULES')
         saved = json.loads(Path(rule_path).read_text()) if rule_path else {}
         rules = AuditRules.load(saved, json.loads(CONFIG.read_text()))
-        strict = AuditRules(rules.domains, rules.markers, (), rules.assigned_token)
+        strict = rules.strict()
         commits = output(repo, 'rev-list', '--max-count=' + str(MAX_COMMITS + 1), f'{old}..{new}').split()
         if not 1 <= len(commits) <= MAX_COMMITS:
             raise Refused(f'Отправьте от 1 до {MAX_COMMITS} коммитов.')
@@ -781,17 +912,19 @@ class HostPush:
             if int(output(repo, 'cat-file', '-s', commit)) > MAX_FILTERED_BLOB:
                 raise Refused('Метаданные одного из коммитов слишком велики.')
             metadata = output(repo, 'cat-file', 'commit', commit)
-            if strict.matches(metadata):
+            if AuditRules.blocking(strict.matches(metadata)):
                 raise Refused('Метаданные одного из коммитов не прошли проверку публикации.')
         result = MirrorAudit(GitAuditRepository(repo, clean_env(), f'{old}..{new}'), strict).run()
-        if result['skipped'] or any(item['rule'] != 'url-credentials-template' for item in result['findings']):
+        if result['skipped'] or AuditRules.blocking([item['rule'] for item in result['findings']]):
             raise Refused('Полученные изменения не прошли проверку публикации.')
 
 
 def main():
     commands = {'sync': sync, 'resolve': resolve, 'receive': receive}
     try:
-        if len(sys.argv) == 2 and sys.argv[1] == 'host-check-write':
+        if len(sys.argv) == 2 and sys.argv[1] == 'host-locate':
+            host_locate()
+        elif len(sys.argv) == 2 and sys.argv[1] == 'host-check-write':
             if not load_config()['branch']:
                 raise Refused('Для публикации укажите разрешённую ветку записи.')
         elif len(sys.argv) == 5 and sys.argv[1] == 'host-receive':
@@ -802,6 +935,10 @@ def main():
             sys.exit('Использование: git-mirror.py sync|resolve|receive|host-receive')
     except Refused as refusal:
         print(f'agent-docker: {refusal}', file=sys.stderr)
+        if isinstance(refusal, UpstreamDenied):
+            sys.exit(UpstreamDenied.EXIT_CODE)
+        if isinstance(refusal, UpstreamUnavailable) and refusal.tls:
+            sys.exit(UpstreamUnavailable.TLS_EXIT_CODE)
         sys.exit(1)
     except Exception:
         print('agent-docker: Git-шлюз не смог обработать запрос.', file=sys.stderr)

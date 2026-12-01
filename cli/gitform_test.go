@@ -90,7 +90,7 @@ func TestGitFormGitLab(t *testing.T) {
 	}
 	form.origin = line{}.replace("https://gitlab.example.com/")
 	form.repo = line{}.replace("group/subgroup/project")
-	form.token = line{}.replace("glpat-fixture.token")
+	form.token = line{}.replace("fixture.gitlab-token")
 	form, ok := form.validate()
 	if !ok {
 		t.Fatalf("верная настройка GitLab: %v", form.problems)
@@ -162,7 +162,7 @@ func typeInput(t *testing.T, typed ...string) {
 
 // gitProject — проект с подставным manage.sh: статус печатает режим шлюза,
 // а vm-git записывает окружение и токен, прочитанный из GIT_TOKEN_FD.
-func gitProject(t *testing.T) (string, string) {
+func gitProjectFixture(t *testing.T) (string, string) {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "v2"), 0o700); err != nil {
@@ -188,7 +188,7 @@ func gitProject(t *testing.T) (string, string) {
 // /git: статус и режим сверху, форма с проверкой по месту, токен на экране
 // не виден и уходит в manage.sh отдельным дескриптором, а не окружением.
 func TestGitScreenSavesThroughDescriptor(t *testing.T) {
-	root, log := gitProject(t)
+	root, log := gitProjectFixture(t)
 	vm := VM{Name: "vm-01", Dir: t.TempDir(), Resources: &Resources{2, 4096, 12}, Proxy: true}
 	typeInput(t, "\r", "owner/name", "\r", "\x1b[C", "\r", "main", "\r", "\x15", "agent/task-1", "\r",
 		"reference=release/test", "\r", "fixture_token_hidden", "\r", "\r", "\x1b")
@@ -225,7 +225,7 @@ func TestGitScreenSavesThroughDescriptor(t *testing.T) {
 // Опубликованное зеркало блокирует новую настройку: экран предлагает только
 // проверку того, что видно агенту, и Enter подтверждает выделенный пункт.
 func TestGitScreenWithPublishedMirror(t *testing.T) {
-	root, log := gitProject(t)
+	root, log := gitProjectFixture(t)
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "git-host-public"), 0o700); err != nil {
 		t.Fatal(err)

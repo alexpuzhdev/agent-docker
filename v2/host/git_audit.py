@@ -8,11 +8,11 @@ import tempfile
 from collections import Counter
 from collections.abc import Generator
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 MAX_BLOB_BYTES = 2 * 1024 * 1024
@@ -27,6 +27,15 @@ SECRET_PATTERNS = {
 
 URL_CREDENTIALS = re.compile(r"""https?://[^\s/:"']+:(?P<password>[^\s/"']+?)@""", re.IGNORECASE)
 ENV_REFERENCE = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})')
+# Публичный хост провайдера, упоминание которого не блокирует публикацию
+# (решение владельца): только github.com и только для назначения на нём.
+PUBLIC_PROVIDER_HOSTS = {'github': ('https://github.com', 'github.com')}
+# Символы, которые продолжают ссылку: всё, кроме пробелов, кавычек и скобок.
+LINK_CHARS = r'[^\s\'"<>()\[\]{}`|]'
+# Граница учётной части ссылки перед @хостом.
+USERINFO_STOP = re.compile(r'[\s\'"<>()\[\]{}`|/@]')
+# Находки, которые попадают в отчёт, но публикацию не останавливают.
+ALLOWED_RULES = frozenset({'url-credentials-template', 'public-provider-host'})
 
 
 @dataclass(frozen=True)
@@ -153,10 +162,23 @@ class GitAuditRepository(AuditRepository):
 
 @dataclass(frozen=True)
 class AuditRules:
+    """Правила проверки зеркала.
+
+    public_hosts — автоматически добавленный публичный хост провайдера
+    (сейчас только github.com для назначения на github.com). Его упоминание
+    не блокирует публикацию, пока оно публичное: в распознанной форме хоста,
+    URL или scp-пути и без владельца нашего репозитория в поддомене или в
+    сегментах пути. Иначе это обычная находка domain. Маркеры, токены и URL
+    с учётными данными проверяются по всей строке как раньше; домен, который
+    оператор сам указал в domains, исключения не получает.
+    """
+
     domains: tuple[str, ...]
     markers: tuple[str, ...]
     ignored_paths: tuple[str, ...]
     assigned_token: str = field(repr=False)
+    public_hosts: tuple[str, ...] = ()
+    owner: str = field(default='', repr=False)
 
     @classmethod
     def load(cls, saved: object, settings: object) -> 'AuditRules':
@@ -172,26 +194,91 @@ class AuditRules:
             ):
                 raise ValueError(f'Поле {key} должно быть списком непустых строк.')
             values[key] = items
+        user_domains = {item.casefold() for item in values['domains']}
+        provider = settings.get('provider', 'github')
         origin = settings.get('origin', 'https://github.com')
+        public_hosts: tuple[str, ...] = ()
         if isinstance(origin, str) and (host := urlsplit(origin).hostname):
             values['domains'].append(host)
+            public = PUBLIC_PROVIDER_HOSTS.get(provider) if isinstance(provider, str) else None
+            if public is not None and origin == public[0] and host == public[1] and host not in user_domains:
+                public_hosts = (host,)
         project = settings.get('project', settings.get('repository'))
+        owner = ''
         if isinstance(project, str) and '/' in project:
             values['markers'].append(project)
+            owner = project.split('/', 1)[0].casefold()
         token = settings.get('token')
         return cls(
             tuple(sorted(set(item.casefold() for item in values['domains']))),
             tuple(sorted(set(item.casefold() for item in values['markers']))),
             tuple(values['ignored_paths']),
             token if isinstance(token, str) and len(token) >= 10 else '',
+            public_hosts,
+            owner,
         )
+
+    def strict(self) -> 'AuditRules':
+        """Правила для публикации: исключения по путям не действуют."""
+        return replace(self, ignored_paths=())
+
+    @staticmethod
+    def blocking(rules: list[str]) -> list[str]:
+        return [rule for rule in rules if rule not in ALLOWED_RULES]
+
+    def public_mention(self, folded: str, host: str) -> bool:
+        """Каждое вхождение host в строке — публичное упоминание.
+
+        Разбирается вся ссылка вокруг хоста: учётная часть перед @, поддомены
+        и хвост после хоста до конца ссылки — порт, путь (URL или scp-форма
+        через :), query и fragment. Хвост декодируется из %XX и делится на
+        слова по любым разделителям, поэтому ?, #, ;, &, = или кодирование не
+        скрывают владельца нашего репозитория: он не должен встречаться ни в
+        одной части ссылки. Хвост кончается перед следующим вхождением хоста,
+        чтобы несколько ссылок подряд разбирались каждая отдельно.
+        """
+        pattern = re.compile(
+            r'(?<![a-z0-9-])(?P<sub>\.?(?:[a-z0-9-]+\.)*)' + re.escape(host) +
+            r'(?!\.?[a-z0-9-])(?P<tail>(?:(?!' + re.escape(host) + ')' + LINK_CHARS + r')*)')
+        found = list(pattern.finditer(folded))
+        if len(found) != folded.count(host):
+            return False
+        if not self.owner:
+            return True
+        for match in found:
+            user = ''
+            if folded[match.start() - 1:match.start()] == '@':
+                window = folded[max(0, match.start() - 4097):match.start() - 1]
+                user = USERINFO_STOP.split(window)[-1]
+            parts = [match['sub'], match['tail'], user]
+            if any(self.owner_in(part) for part in parts):
+                return False
+        return True
+
+    def owner_in(self, part: str) -> bool:
+        """Владелец — отдельное слово части ссылки, в том числе после %XX."""
+        for _ in range(3):
+            decoded = unquote(part)
+            if decoded == part:
+                break
+            part = decoded
+        part = part.casefold()
+        if re.fullmatch(r'[a-z0-9_-]+', self.owner):
+            return self.owner in re.split(r'[^a-z0-9_-]+', part)
+        return self.owner in part
 
     def matches(self, text: str) -> list[str]:
         folded = text.casefold()
         result: list[str] = []
-        for name, entries in (('domain', self.domains), ('marker', self.markers)):
-            if any(entry in folded for entry in entries):
-                result.append(name)
+        if any(entry in folded for entry in self.domains if entry not in self.public_hosts):
+            result.append('domain')
+        else:
+            for host in self.public_hosts:
+                if host in folded:
+                    result.append('public-provider-host' if self.public_mention(folded, host) else 'domain')
+                    break
+        if any(entry in folded for entry in self.markers):
+            result.append('marker')
         result.extend(name for name, pattern in SECRET_PATTERNS.items() if pattern.search(text))
         if self.assigned_token and self.assigned_token in text:
             result.append('assigned-token')
@@ -273,7 +360,7 @@ class HostAuditCommand:
         saved = json.loads(self.rules.read_text())
         rules = AuditRules.load(saved, json.loads(self.settings.read_text()))
         if candidate is not None:
-            rules = AuditRules(rules.domains, rules.markers, (), rules.assigned_token)
+            rules = rules.strict()
         return generation, candidate or (self.public / generation / 'clean.git'), rules
 
     def write(self, generation: str, result: dict[str, object]) -> None:
@@ -308,8 +395,8 @@ if __name__ == '__main__':
         env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH='1')
         result = MirrorAudit(GitAuditRepository(mirror, env), rules).run()
         command.write(generation, result)
-        if arguments.candidate and (result['skipped'] or any(
-            item['rule'] != 'url-credentials-template' for item in result['findings']
+        if arguments.candidate and (result['skipped'] or AuditRules.blocking(
+            [item['rule'] for item in result['findings']]
         )):
             parser.exit(2, 'В копии остались запрещённые данные или непроверенные файлы. Публикация отклонена.\n')
     except (OSError, ValueError, subprocess.SubprocessError):

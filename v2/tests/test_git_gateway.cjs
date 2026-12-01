@@ -159,7 +159,7 @@ test('settings parser accepts GitHub and self-managed GitLab and hides the token
         await fs.writeFile(config, JSON.stringify(value));
         return run(process.execPath, [path.join(__dirname, '..', 'git-gateway.cjs'), '--settings', config]);
     };
-    const gitlabToken = 'glpat-fixture.settings-0007';
+    const gitlabToken = 'fixture.gitlab-settings-0007';
     assert.equal((await settings({ repository: 'owner/project', token, write: false })).stdout,
         'github https://github.com owner/project false \n');
     const gitlab = await settings({
@@ -221,7 +221,7 @@ test('GitLab assignment is served through the same guest URL', async t => {
     await git('-C', seed, 'add', '-A');
     await git('-C', seed, ...owner, 'commit', '-m', 'GitLab owner commit');
     await git('-C', seed, 'push', upstream, 'main');
-    const gitlabToken = 'glpat-fixture.handler-0008';
+    const gitlabToken = 'fixture.gitlab-handler-0008';
     await fs.writeFile(config, JSON.stringify({
         provider: 'gitlab', origin: 'https://gitlab.fixture.invalid/scm', project: 'group/sub/project',
         token: gitlabToken, write: true, writeBranch: 'agent/task-1',
@@ -277,4 +277,70 @@ test('host publication can be cloned without provider settings and refuses all w
     await git('-C', clone, ...guest, 'commit', '--allow-empty', '-m', 'Попытка отправки');
     await assert.rejects(git('-C', clone, 'push', 'origin', 'HEAD:main'), /403/);
     assert.equal(locatorCalls, 0);
+});
+
+test('host projects are served only by neutral alias from the manifest', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-git-projects-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const git = (...args) => run('git', args);
+    const publicRoot = path.join(root, 'public');
+    const stores = { p1: 'a1a1a1a1a1a1a1a1', docs: 'b2b2b2b2b2b2b2b2' };
+    for (const [alias, store] of Object.entries(stores)) {
+        const generation = 'view-' + alias.padEnd(10, '0');
+        const clean = path.join(publicRoot, 'projects', store, generation, 'clean.git');
+        const seed = path.join(root, 'seed-' + alias);
+        await fs.mkdir(path.dirname(clean), { recursive: true });
+        await git('init', '--bare', '--initial-branch=main', clean);
+        await git('init', '--initial-branch=main', seed);
+        await fs.writeFile(path.join(seed, alias + '.txt'), alias + '\n');
+        await git('-C', seed, 'add', '-A');
+        await git('-C', seed, ...guest, 'commit', '-m', 'Снимок ' + alias);
+        await git('-C', seed, 'push', clean, 'HEAD:main', 'HEAD:work');
+        await fs.writeFile(path.join(publicRoot, 'projects', store, 'current'), generation + '\n');
+    }
+    const manifest = projects => fs.writeFile(path.join(publicRoot, 'projects.json'),
+        JSON.stringify({ version: 1, projects }));
+    const socket = path.join(root, 'publish.sock');
+    const { createGitHandler } = require('../git-gateway.cjs');
+    const gateway = http.createServer(createGitHandler(path.join(root, 'none.json'), root,
+        async () => assert.fail('в режиме хоста движок не вызывается'), publicRoot, socket));
+    t.after(() => gateway.close());
+    const base = 'http://127.0.0.1:' + await listen(gateway);
+    const refs = alias => fetch(base + '/' + alias + '.git/info/refs?service=git-upload-pack');
+    const receive = alias => fetch(base + '/' + alias + '.git/info/refs?service=git-receive-pack');
+
+    // Без манифеста действует прежний режим: только /project.git.
+    assert.equal((await refs('p1')).status, 404);
+
+    await manifest({ p1: { store: stores.p1, write: true }, docs: { store: stores.docs, write: false } });
+    for (const alias of ['p1', 'docs']) {
+        const copy = path.join(root, 'clone-' + alias);
+        await git('clone', base + '/' + alias + '.git', copy);
+        assert.deepEqual((await git('-C', copy, 'ls-files')).stdout.split('\n').filter(Boolean), [alias + '.txt']);
+    }
+    for (const missing of ['project', 'p2', 'P1', '-p1', 'p1.git/x', '%70%31']) {
+        assert.equal((await refs(missing)).status, 404, missing);
+    }
+    // Запись: флаг манифеста и работающий обработчик на хосте.
+    assert.equal((await receive('docs')).status, 403);
+    assert.equal((await receive('p1')).status, 403, 'обработчик публикации не запущен');
+    const listener = require('node:net').createServer(connection => connection.end());
+    await new Promise(resolve => listener.listen(socket, resolve));
+    t.after(() => listener.close());
+    assert.equal((await receive('p1')).status, 200);
+    assert.equal((await receive('docs')).status, 403);
+    const listing = await (await refs('p1')).text();
+    for (const secret of [stores.p1, stores.docs, 'view-', 'projects']) assert.ok(!listing.includes(secret), secret);
+
+    // Снятие алиаса из манифеста выключает выдачу сразу.
+    await manifest({ docs: { store: stores.docs, write: false } });
+    assert.equal((await refs('p1')).status, 404);
+    for (const broken of [
+        '{', JSON.stringify({ version: 2, projects: {} }),
+        JSON.stringify({ version: 1, projects: { p1: { store: '../escape', write: true } } }),
+        JSON.stringify({ version: 1, projects: { p1: { store: stores.p1, write: 'yes' } } }),
+    ]) {
+        await fs.writeFile(path.join(publicRoot, 'projects.json'), broken);
+        assert.equal((await refs('docs')).status, 503, broken);
+    }
 });

@@ -36,9 +36,15 @@ type modelConnection struct {
 	// тесты задают их короткими.
 	streamIdle time.Duration
 	firstByte  time.Duration
+	// usageWait — сколько после finish_reason ждать финальный chunk с usage,
+	// если он запрошен; срок не сдвигается keepalive-строками.
+	usageWait time.Duration
 	// limit — параметр лимита вывода, который принял сервер; общий для
 	// копий соединения, чтобы чат не переспрашивал его на каждом ходе.
 	limit *string
+	// usageRefused — сервер явно отклонил stream_options: дальше в этом
+	// сеансе usage не запрашивается.
+	usageRefused *bool
 }
 
 // modelCheck — итог проверки: state и строки для экрана.
@@ -75,6 +81,8 @@ const (
 	// defaultStreamIdle и defaultFirstByte — сроки потока чата.
 	defaultStreamIdle = 2 * time.Minute
 	defaultFirstByte  = 3 * time.Minute
+	// defaultUsageWait — сколько после finish_reason ждать chunk с usage.
+	defaultUsageWait = 5 * time.Second
 )
 
 // outputLimitParameters — имена лимита вывода в порядке попыток. OpenAI и
@@ -112,7 +120,8 @@ func newModelConnection(profile orchestratorProfile, key string) (modelConnectio
 	client := &http.Client{Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
 	return modelConnection{base: orchestratorAPIBase(profile.BaseURL), model: profile.Model, key: key,
-		client: client, streamIdle: defaultStreamIdle, firstByte: defaultFirstByte, limit: new(string)}, nil
+		client: client, streamIdle: defaultStreamIdle, firstByte: defaultFirstByte, usageWait: defaultUsageWait,
+		limit: new(string), usageRefused: new(bool)}, nil
 }
 
 var errRedirect = errors.New("перенаправление")
@@ -265,6 +274,9 @@ func (connection modelConnection) transportProblem(err error, limit time.Duratio
 var (
 	errStreamStalled = errors.New("поток ответа молчит")
 	errFirstByte     = errors.New("нет начала ответа")
+	// errUsageWait — после finish_reason финальный chunk с usage не пришёл
+	// за usageWait: ответ полный, usage нет.
+	errUsageWait = errors.New("usage не пришёл")
 	// errStreamTruncated — поток закончился без [DONE] и без finish_reason:
 	// ответ неполный, даже если соединение закрылось «чисто» (так бывает при
 	// отмене и у прокси, обрывающих долгие ответы).
@@ -377,17 +389,97 @@ type completion struct {
 	text      string
 	finish    string
 	parameter string
-	firstByte time.Duration
-	total     time.Duration
-	streamed  bool
+	// headers — время до заголовков ответа. У ответа без потока это почти
+	// вся генерация, поэтому за время до первого токена оно не выдаётся.
+	headers time.Duration
+	// firstFragment — первый содержательный фрагмент потока: непустой
+	// reasoning_content или текст; keepalive и role-only не в счёт.
+	firstFragment elapsed
+	// firstContent — первый непустой delta.content.
+	firstContent elapsed
+	total        time.Duration
+	streamed     bool
+	// reasoning — модель присылала непустой reasoning_content. Сам текст
+	// рассуждения не хранится и не показывается.
+	reasoning bool
+	usage     usageReport
+	// usageRequested — в запросе был stream_options.include_usage;
+	// usageRefused — сервер явно отклонил stream_options (ход ушёл без него);
+	// usageLost — finish_reason пришёл, а usage не получен: истёк usageWait
+	// (usageWait > 0) или поток после конца ответа прервался — ошибкой,
+	// обрывом или Esc. Ответ при этом полный.
+	usageRequested bool
+	usageRefused   bool
+	usageLost      bool
+	usageWait      time.Duration
 	// notes — что произошло по дороге, например отказ от параметра лимита.
 	notes []string
+}
+
+// elapsed — измеренный момент от начала запроса; known=false — не измерен.
+type elapsed struct {
+	duration time.Duration
+	known    bool
+}
+
+func (moment *elapsed) mark(started time.Time) {
+	if !moment.known {
+		*moment = elapsed{duration: time.Since(started), known: true}
+	}
+}
+
+// usageReport — usage из ответа сервера. Указатели различают «не прислано»
+// и ноль.
+type usageReport struct {
+	present          bool
+	completionTokens *int
+	reasoningTokens  *int
+}
+
+// parseUsage разбирает usage; null, пустое и неразборчивое — «нет usage»
+// (ответ из-за этого не бракуется).
+func parseUsage(raw json.RawMessage) (usageReport, bool) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return usageReport{}, false
+	}
+	var usage struct {
+		CompletionTokens *int `json:"completion_tokens"`
+		Details          *struct {
+			ReasoningTokens *int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	}
+	if json.Unmarshal(raw, &usage) != nil {
+		return usageReport{}, false
+	}
+	report := usageReport{present: true, completionTokens: usage.CompletionTokens}
+	if usage.Details != nil {
+		report.reasoningTokens = usage.Details.ReasoningTokens
+	}
+	return report, true
+}
+
+// nonEmptyText — поле JSON содержит непустую строку (reasoning у разных
+// серверов бывает и строкой, и объектом; объект здесь не в счёт).
+func nonEmptyText(raw json.RawMessage) bool {
+	var text string
+	return json.Unmarshal(raw, &text) == nil && text != ""
+}
+
+// streamObserver — что поток сообщает по ходу ответа: видимый текст и сам
+// факт рассуждения (без текста рассуждения).
+type streamObserver struct {
+	content   func(text string)
+	reasoning func()
 }
 
 // generationFailure — отказ генерации: текст для экрана и признак отмены.
 type generationFailure struct {
 	message  string
 	canceled bool
+	// serverError — сырой JSON ошибки из потока (не показывается): по нему
+	// узнаётся явный отказ от stream_options.
+	serverError []byte
 }
 
 func (failure *generationFailure) Error() string { return failure.message }
@@ -401,6 +493,12 @@ func rejectsParameter(status int, data []byte, parameter string) bool {
 	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
 		return false
 	}
+	return refusesParameter(data, parameter)
+}
+
+// refusesParameter — текст ошибки явно отказывается от параметра; общий
+// для ответа с кодом и для события ошибки в потоке.
+func refusesParameter(data []byte, parameter string) bool {
 	var envelope struct {
 		Error struct {
 			Message string `json:"message"`
@@ -432,17 +530,38 @@ func rejectsParameter(status int, data []byte, parameter string) bool {
 	return false
 }
 
-// complete отправляет диалог модели с лимитом вывода tokens. Параметр лимита
-// выбирается по outputLimitParameters: при явном отказе от одного — одна
-// попытка с другим; если отклонены оба, запрос без лимита не отправляется.
-// stream просит потоковый ответ; onDelta получает текст по мере поступления
-// (и целиком, если сервер ответил без потока). limit — срок до конца
+// streamOptionsParameter — параметр запроса usage в потоке.
+const streamOptionsParameter = "stream_options"
+
+// generationRequest — один ход генерации. usage просит
+// stream_options.include_usage (только для потока); limit — срок до конца
 // ответа (0 — без общего срока, только сроки начала ответа и простоя потока).
+type generationRequest struct {
+	messages []chatMessage
+	tokens   int
+	stream   bool
+	usage    bool
+	limit    time.Duration
+	observer streamObserver
+}
+
+// complete — ход без запроса usage; onDelta получает видимый текст.
 func (connection modelConnection) complete(parent context.Context, messages []chatMessage, tokens int,
 	stream bool, limit time.Duration, onDelta func(string)) (completion, error) {
+	return connection.completeWith(parent, generationRequest{messages: messages, tokens: tokens, stream: stream,
+		limit: limit, observer: streamObserver{content: onDelta}})
+}
+
+// completeWith отправляет диалог модели с лимитом вывода request.tokens.
+// Параметр лимита выбирается по outputLimitParameters: при явном отказе от
+// одного — одна попытка с другим; если отклонены оба, запрос без лимита не
+// отправляется. Если сервер явно отклонил stream_options до начала ответа
+// (кодом ошибки или событием ошибки до первого фрагмента), ход один раз
+// повторяется без него с тем же лимитом; после частичного ответа повтора нет.
+func (connection modelConnection) completeWith(parent context.Context, request generationRequest) (completion, error) {
 	ctx, cancel := parent, context.CancelFunc(func() {})
-	if limit > 0 {
-		ctx, cancel = context.WithTimeout(parent, limit)
+	if request.limit > 0 {
+		ctx, cancel = context.WithTimeout(parent, request.limit)
 	}
 	defer cancel()
 	order := outputLimitParameters
@@ -450,15 +569,33 @@ func (connection modelConnection) complete(parent context.Context, messages []ch
 		order = []string{outputLimitParameters[1], outputLimitParameters[0]}
 	}
 	var notes []string
-	for attempt, parameter := range order {
-		body := map[string]any{"model": connection.model, "messages": messages, "stream": stream, parameter: tokens}
-		result, status, data, err := connection.generate(ctx, body, stream, onDelta)
+	usageRetried := false
+	for attempt := 0; attempt < len(order); {
+		parameter := order[attempt]
+		body := map[string]any{"model": connection.model, "messages": request.messages, "stream": request.stream,
+			parameter: request.tokens}
+		withUsage := request.stream && request.usage && !*connection.usageRefused
+		if withUsage {
+			body[streamOptionsParameter] = map[string]any{"include_usage": true}
+		}
+		result, status, data, err := connection.generate(ctx, body, request.stream, withUsage, request.observer)
+		result.usageRequested = withUsage
+		result.usageRefused = request.stream && request.usage && *connection.usageRefused
 		if err != nil {
 			var failure *generationFailure
 			if errors.As(err, &failure) {
+				if withUsage && !usageRetried && failure.serverError != nil && !result.firstFragment.known &&
+					refusesParameter(failure.serverError, streamOptionsParameter) {
+					notes = append(notes, "Сервер отклонил stream_options в потоке: "+
+						connection.serverMessage(failure.serverError)+"; повтор без него, лимит прежний")
+					*connection.usageRefused, usageRetried = true, true
+					continue
+				}
+				result.notes = notes
 				return result, err
 			}
-			return result, &generationFailure{message: connection.transportProblem(err, limit),
+			result.notes = notes
+			return result, &generationFailure{message: connection.transportProblem(err, request.limit),
 				canceled: errors.Is(err, context.Canceled) && parent.Err() != nil}
 		}
 		if status == http.StatusOK {
@@ -467,9 +604,16 @@ func (connection modelConnection) complete(parent context.Context, messages []ch
 			result.notes = notes
 			return result, nil
 		}
+		if withUsage && !usageRetried && rejectsParameter(status, data, streamOptionsParameter) {
+			notes = append(notes, "Сервер отклонил stream_options: "+connection.serverMessage(data)+
+				"; повтор без него, лимит прежний")
+			*connection.usageRefused, usageRetried = true, true
+			continue
+		}
 		if rejectsParameter(status, data, parameter) {
 			notes = append(notes, "Сервер отклонил "+parameter+": "+connection.serverMessage(data))
 			if attempt == 0 {
+				attempt++
 				continue
 			}
 			return completion{notes: notes}, &generationFailure{message: "Сервер отклонил и max_completion_tokens, и " +
@@ -489,9 +633,10 @@ type chatMessage struct {
 // generate выполняет один POST /chat/completions. Код не 200 возвращается
 // вызывающему вместе с телом; ответ 200 разбирается как поток SSE или как
 // обычный chat.completion. Сроки: начало ответа — firstByte, простой
-// потока — streamIdle; оба обрывают запрос с понятной причиной.
+// потока — streamIdle; оба обрывают запрос с понятной причиной. awaitUsage —
+// после finish_reason ещё до usageWait ждать финальный chunk с usage.
 func (connection modelConnection) generate(parent context.Context, body map[string]any, stream bool,
-	onDelta func(string)) (completion, int, []byte, error) {
+	awaitUsage bool, observer streamObserver) (completion, int, []byte, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	encoded, err := json.Marshal(body)
@@ -515,12 +660,23 @@ func (connection modelConnection) generate(parent context.Context, body map[stri
 		return completion{}, 0, nil, causeOf(ctx, err)
 	}
 	defer response.Body.Close()
-	result := completion{firstByte: time.Since(started)}
+	result := completion{headers: time.Since(started)}
 	// Дальше сторож следит за простоем — и для тела ответа, и для тела
-	// ошибки: каждый пришедший кусок его сдвигает.
+	// ошибки: каждый пришедший кусок его сдвигает. После finish_reason,
+	// пока ждётся usage, действует короткий несдвигаемый срок usageWait.
 	watchdog.Stop()
 	watchdog = time.AfterFunc(connection.streamIdle, func() { cancel(errStreamStalled) })
-	reader := &idleReader{source: response.Body, onData: func() { watchdog.Reset(connection.streamIdle) }}
+	waitingUsage := false
+	reader := &idleReader{source: response.Body, onData: func() {
+		if !waitingUsage {
+			watchdog.Reset(connection.streamIdle)
+		}
+	}}
+	answerFinished := func() {
+		watchdog.Stop()
+		waitingUsage = true
+		watchdog = time.AfterFunc(connection.usageWait, func() { cancel(errUsageWait) })
+	}
 	if response.StatusCode != http.StatusOK {
 		data, err := io.ReadAll(io.LimitReader(reader, 1<<20))
 		if err == nil && ctx.Err() != nil {
@@ -534,12 +690,23 @@ func (connection modelConnection) generate(parent context.Context, body map[stri
 	}
 	if strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 		result.streamed = true
-		err = connection.readStream(reader, &result, started, onDelta)
+		err = connection.readStream(reader, &result, started, awaitUsage, observer, answerFinished)
 	} else {
-		err = connection.readWhole(reader, &result, onDelta)
+		err = connection.readWhole(reader, &result, observer)
 	}
-	result.total = time.Since(started)
-	if err == nil && ctx.Err() != nil {
+	if result.total == 0 {
+		result.total = time.Since(started)
+	}
+	switch {
+	case waitingUsage && (err != nil || ctx.Err() != nil):
+		// Ответ полный (finish_reason пришёл), а usage не получен: истёк
+		// срок ожидания, поток после ответа сломался или нажат Esc. Ответ
+		// не выбрасывается.
+		err, result.usageLost = nil, true
+		if errors.Is(context.Cause(ctx), errUsageWait) {
+			result.usageWait = connection.usageWait
+		}
+	case err == nil && ctx.Err() != nil:
 		// Тело дочитано, но запрос уже отменён: ответ не считается полным.
 		err = ctx.Err()
 	}
@@ -575,7 +742,7 @@ func (reader *idleReader) Read(buffer []byte) (int, error) {
 }
 
 // readWhole разбирает обычный ответ chat.completion.
-func (connection modelConnection) readWhole(reader io.Reader, result *completion, onDelta func(string)) error {
+func (connection modelConnection) readWhole(reader io.Reader, result *completion, observer streamObserver) error {
 	data, err := io.ReadAll(io.LimitReader(reader, 4<<20))
 	if err != nil {
 		return err
@@ -583,18 +750,22 @@ func (connection modelConnection) readWhole(reader io.Reader, result *completion
 	var reply struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string          `json:"content"`
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage json.RawMessage `json:"usage"`
 	}
 	if json.Unmarshal(data, &reply) != nil || len(reply.Choices) == 0 {
 		return &generationFailure{message: "Сервер ответил 200, но не в формате OpenAI chat.completion."}
 	}
 	result.text = reply.Choices[0].Message.Content
 	result.finish = reply.Choices[0].FinishReason
-	if onDelta != nil && result.text != "" {
-		onDelta(result.text)
+	result.reasoning = nonEmptyText(reply.Choices[0].Message.ReasoningContent)
+	result.usage, _ = parseUsage(reply.Usage)
+	if observer.content != nil && result.text != "" {
+		observer.content(result.text)
 	}
 	return nil
 }
@@ -606,13 +777,18 @@ const streamLineLimit = 1 << 20
 // readStream разбирает поток SSE: события из строк data: до пустой строки
 // (несколько строк data: одного события склеиваются через перевод строки),
 // комментарии «:» пропускаются, конец — data: [DONE] или finish_reason.
-// Ошибка внутри потока ({"error": {...}}, но не "error": null) — отказ.
+// Если запрошен usage (awaitUsage), после finish_reason поток читается
+// дальше до chunk с usage, [DONE] или конца тела; answerFinished включает
+// короткий срок этого ожидания. Непустой reasoning_content отмечается через
+// observer.reasoning, его текст никуда не сохраняется. Ошибка внутри потока
+// ({"error": {...}}, но не "error": null) — отказ.
 func (connection modelConnection) readStream(reader io.Reader, result *completion, started time.Time,
-	onDelta func(string)) error {
+	awaitUsage bool, observer streamObserver, answerFinished func()) error {
 	lines := bufio.NewReaderSize(reader, streamLineLimit)
 	var text strings.Builder
+	defer func() { result.text = text.String() }()
 	var event []string
-	finished := false
+	finished, answered := false, false
 	dispatch := func() error {
 		if len(event) == 0 {
 			return nil
@@ -627,32 +803,56 @@ func (connection modelConnection) readStream(reader io.Reader, result *completio
 			Choices []struct {
 				Delta struct {
 					Content string `json:"content"`
+					// reasoning_content — поле LiteLLM; reasoning — то же у
+					// части OpenAI-совместимых серверов (vLLM).
+					ReasoningContent json.RawMessage `json:"reasoning_content"`
+					Reasoning        json.RawMessage `json:"reasoning"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
+			Usage json.RawMessage `json:"usage"`
 			Error json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
 			return &generationFailure{message: "Поток ответа не разобран: событие не JSON."}
 		}
 		if errorText := strings.TrimSpace(string(chunk.Error)); errorText != "" && errorText != "null" {
-			return &generationFailure{message: "Ошибка в потоке ответа: " +
-				connection.serverMessage([]byte(`{"error":`+errorText+`}`))}
+			raw := []byte(`{"error":` + errorText + `}`)
+			return &generationFailure{message: "Ошибка в потоке ответа: " + connection.serverMessage(raw),
+				serverError: raw}
+		}
+		if usage, present := parseUsage(chunk.Usage); present {
+			result.usage = usage
 		}
 		for _, choice := range chunk.Choices {
+			if nonEmptyText(choice.Delta.ReasoningContent) || nonEmptyText(choice.Delta.Reasoning) {
+				result.firstFragment.mark(started)
+				result.reasoning = true
+				if observer.reasoning != nil {
+					observer.reasoning()
+				}
+			}
 			if choice.Delta.Content != "" {
-				if text.Len() == 0 {
-					result.firstByte = time.Since(started)
-				}
+				result.firstFragment.mark(started)
+				result.firstContent.mark(started)
 				text.WriteString(choice.Delta.Content)
-				if onDelta != nil {
-					onDelta(choice.Delta.Content)
+				if observer.content != nil {
+					observer.content(choice.Delta.Content)
 				}
 			}
-			if choice.FinishReason != "" {
+			if choice.FinishReason != "" && !answered {
 				result.finish = choice.FinishReason
-				finished = true
+				// Полное время — до конца ответа, без ожидания usage.
+				result.total = time.Since(started)
+				answered = true
 			}
+		}
+		switch {
+		case answered && (!awaitUsage || result.usage.present):
+			finished = true
+		case answered && !finished && answerFinished != nil:
+			answerFinished()
+			answerFinished = nil
 		}
 		if text.Len() > 4<<20 {
 			return &generationFailure{message: "Ответ модели больше 4 МБ: поток прерван."}
@@ -684,8 +884,7 @@ func (connection modelConnection) readStream(reader io.Reader, result *completio
 			return err
 		}
 	}
-	result.text = text.String()
-	if !finished {
+	if !finished && !answered {
 		return errStreamTruncated
 	}
 	return nil

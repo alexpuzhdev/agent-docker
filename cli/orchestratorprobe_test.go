@@ -47,6 +47,13 @@ type scriptedLiteLLM struct {
 	streamRaw []string
 	// errorBodyStall — заголовки 400 приходят, а тело ошибки не приходит.
 	errorBodyStall bool
+	// rawPauses — пауза перед строкой streamRaw с этим номером; rawHold —
+	// после streamRaw соединение остаётся открытым до отмены запроса.
+	rawPauses map[int]time.Duration
+	rawHold   bool
+	// streamOptionsError — на запрос со stream_options сервер отвечает 200
+	// и событием ошибки в потоке с этим текстом.
+	streamOptionsError string
 }
 
 func newScriptedLiteLLM(t *testing.T) *scriptedLiteLLM {
@@ -127,12 +134,29 @@ func (fake *scriptedLiteLLM) serve(writer http.ResponseWriter, request *http.Req
 		<-request.Context().Done()
 		return
 	}
+	if _, sent := body["stream_options"]; sent && fake.streamOptionsError != "" {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		writer.WriteHeader(http.StatusOK)
+		encoded, _ := json.Marshal(fake.streamOptionsError)
+		// role-only chunk до ошибки: он не считается началом ответа.
+		io.WriteString(writer, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n")
+		fmt.Fprintf(writer, "data: {\"error\":{\"message\":%s,\"code\":400}}\n\n", encoded)
+		return
+	}
 	if body["stream"] == true && fake.streamRaw != nil {
 		writer.Header().Set("Content-Type", "Text/Event-Stream; charset=utf-8")
 		writer.WriteHeader(http.StatusOK)
-		for _, row := range fake.streamRaw {
+		for index, row := range fake.streamRaw {
+			select {
+			case <-time.After(fake.rawPauses[index]):
+			case <-request.Context().Done():
+				return
+			}
 			io.WriteString(writer, row)
 			writer.(http.Flusher).Flush()
+		}
+		if fake.rawHold {
+			<-request.Context().Done()
 		}
 		return
 	}

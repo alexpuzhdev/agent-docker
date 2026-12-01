@@ -41,7 +41,10 @@ positive() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]]; }
 compose() {
     local GIT_CONTAINER_CONFIG="$VM_STATE/git" GIT_CONTAINER_MIRROR="$VM_STATE/git-mirror" GIT_HOST_PUBLISHED_ROOT= GIT_HOST_PUBLISH_SOCKET=
     mkdir -p "$GIT_CONTAINER_CONFIG" "$GIT_CONTAINER_MIRROR" "$VM_STATE/git-host-public" "$VM_STATE/git-host-ipc"
-    if test -f "$VM_STATE/git-host-public/current" || test -f "$VM_STATE/git-host-private/filter-required"; then
+    # Каталог проектов работает только через зеркала хоста: прямого режима с
+    # токеном в контейнере шлюза для него нет.
+    if test -f "$VM_STATE/git-host-public/current" || test -f "$VM_STATE/git-host-private/filter-required" ||
+        test -f "$VM_STATE/git-host-private/projects.json"; then
         GIT_CONTAINER_CONFIG="$VM_STATE/git-host-empty/config"
         GIT_CONTAINER_MIRROR="$VM_STATE/git-host-empty/mirror"
         GIT_HOST_PUBLISHED_ROOT=/host-git
@@ -447,8 +450,27 @@ git_mirror_status() {
     esac
 }
 
+git_projects_status() {
+    local gateway writer=()
+    printf 'Git-шлюз %s\n' "$VM_NAME"
+    if git_writer_running; then writer=(--writer-running); fi
+    git_projects status "${writer[@]}" || fail 'Не удалось прочитать каталог Git-проектов.'
+    gateway=$(git_gateway_state)
+    case $gateway in
+        mirror-running) printf 'Шлюз: работает с зеркалами хоста.\n' ;;
+        mirror-stopped) printf 'Шлюз: остановлен. Git в госте недоступен. Запустите ВМ: atrice up %s.\n' "$VM_NAME" ;;
+        direct-*) printf 'Шлюз: создан до подключения проектов. Выполните atrice git host-activate %s.\n' "$VM_NAME" ;;
+        absent) printf 'Шлюз: ещё не создан, проекты подключатся при запуске ВМ.\n' ;;
+        *) printf 'Шлюз: состояние проверить не удалось, Docker не ответил.\n' ;;
+    esac
+}
+
 git_status() {
     local current saved_provider saved_origin saved_repository saved_writable saved_branch saved_reads
+    if git_projects_enabled; then
+        git_projects_status
+        return
+    fi
     if ! test -e "$VM_STATE/git/repository.json" && ! test -L "$VM_STATE/git/repository.json"; then
         printf 'Git-шлюз %s не настроен. Назначьте репозиторий: make vm-git VM=%s REPO=owner/name\n' "$VM_NAME" "$VM_NAME"
         return
@@ -480,19 +502,80 @@ git_status() {
 }
 host_git_sync() (
     configured
-    local config="$VM_STATE/git/repository.json" private="$VM_STATE/git-host-private"
-    local public="$VM_STATE/git-host-public" location draft work old current pointer= view filter= audit= backup
-    test -f "$config" || fail 'Сначала назначьте репозиторий через atrice git.'
+    if git_projects_enabled; then
+        host_git_projects_sync
+        return
+    fi
+    test -f "$VM_STATE/git/repository.json" || fail 'Сначала назначьте репозиторий через atrice git.'
+    host_git_sync_store "$VM_STATE/git/repository.json" "$VM_STATE/git-host-private" \
+        "$VM_STATE/git-host-public" "${1:-}" ''
+)
+
+# git_projects_migration_ready проверяет шлюз до переноса /project.git в
+# каталог: шлюз должен уже работать с зеркалом хоста (или ещё не быть
+# создан), а его образ — понимать манифест проектов. Иначе после переноса
+# старый шлюз продолжил бы искать прежний указатель и /project.git пропал бы.
+# Ничего не меняет: образ проверяется в отдельном контейнере без сети.
+git_projects_migration_ready() {
+    local gateway proxy_image
+    gateway=$(git_gateway_state)
+    case $gateway in
+        mirror-running|mirror-stopped|absent) ;;
+        direct-*) fail 'Шлюз работает в прямом режиме. Сначала выполните host-sync и host-activate, затем перенос.' ;;
+        *) fail 'Состояние шлюза проверить не удалось: Docker не ответил. Перенос не начат.' ;;
+    esac
+    if [[ $gateway != absent ]]; then
+        local proxy_id
+        proxy_id=$(docker ps --all --quiet \
+            --filter "label=com.docker.compose.project=$project_prefix-$VM_NAME" \
+            --filter 'label=com.docker.compose.service=proxy') ||
+            fail 'Не удалось найти контейнер шлюза. Перенос не начат.'
+        test -n "$proxy_id" || fail 'Контейнер шлюза исчез. Перенос не начат.'
+        proxy_image=$(docker inspect --format '{{.Image}}' "${proxy_id%%$'\n'*}") ||
+            fail 'Не удалось определить образ контейнера шлюза. Перенос не начат.'
+        test -n "$proxy_image" || fail 'Не удалось определить образ контейнера шлюза. Перенос не начат.'
+        docker run --rm --pull never --network none "$proxy_image" \
+            node /opt/agent-docker/git-gateway.cjs --host-projects >/dev/null ||
+            fail 'Образ шлюза не поддерживает Git-проекты. Установите новый образ; перенос не начат.'
+    fi
+}
+
+# git_projects вызывает контракт каталога Git-проектов на хосте.
+git_projects() { python3 "$root/v2/host/git_projects.py" --state "$VM_STATE" "$@"; }
+git_projects_enabled() { test -f "$VM_STATE/git-host-private/projects.json"; }
+
+# host_git_sync_store обновляет и публикует одно хранилище: прежнее
+# единственное назначение (store пуст) или проект каталога. Раскладка у них
+# одна: приватный каталог с движком, правилами и доверенным CA и публичный с
+# current и view-*. Для проекта каталога настройка движка записывается из
+# каталога под блокировкой хранилища, а итог отмечается там же.
+#
+# Обращение движка к upstream ограничено GIT_HOST_SYNC_TIMEOUT секундами.
+# Коды выхода: 3 — провайдер подтвердил отказ, проект снят с выдачи; 4 —
+# временный сбой upstream (сеть, тайм-аут, TLS), он уже отмечен в каталоге и
+# гостю остаётся последняя проверенная копия только для чтения; прочие — сбой
+# публикации на хосте.
+host_git_sync_store() (
+    local config=$1 private=$2 public=$3 lock_mode=$4 store=$5
+    local location draft work old current pointer= view filter= audit= backup engine_status=0 ca= reason
     mkdir -p "$private" "$public"
-    if [[ ${1:-} != locked ]]; then
+    if [[ $lock_mode != locked ]]; then
         exec 9>"$private/publish.lock"
         flock 9
+    fi
+    git_switch_recover "$private" "$public" || exit 1
+    if [[ -n $store ]]; then
+        git_projects materialize "$store" || fail 'Проект снят с назначения или его настройка не читается.'
     fi
     work=$(mktemp -d "$private/job.XXXXXXXXXX")
     draft=
     trap 'rm -rf -- "$work" "$draft" "$pointer"' EXIT
     draft=$(mktemp -d "$work/view-XXXXXXXXXX")
     cp -- "$config" "$work/repository.json"
+    if test -f "$private/ca.pem"; then
+        ca="$work/ca.pem"
+        cp -- "$private/ca.pem" "$ca"
+    fi
     if test -f "$private/filter-rules.json"; then
         filter="$work/filter-rules.json"
         cp -- "$private/filter-rules.json" "$filter"
@@ -507,20 +590,35 @@ host_git_sync() (
             [[ ${view##*/} =~ ^view-[a-zA-Z0-9]{10}$ ]] || continue
             if ! test -f "$view/.filtered"; then mv -T -- "$view" "$work/${view##*/}"; fi
         done
-        audit="$work/audit-rules.json"
-        if test -f "$private/audit-rules.json"; then
-            cp -- "$private/audit-rules.json" "$audit"
-        else
-            printf '{}\n' > "$audit"
-        fi
     elif test -f "$private/filter-required"; then
         fail 'Правила фильтрации удалены. Восстановите filter-rules.json перед обновлением.'
     fi
-    if ! location=$(env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM \
-        GIT_HOST_DIRECT=1 GIT_HOST_CONTENT_POLICY="$filter" \
+    # Аудит всех выдаваемых веток и истории проходит перед любой публикацией,
+    # с фильтром и без него: исключения по путям при этом не действуют.
+    audit="$work/audit-rules.json"
+    if test -f "$private/audit-rules.json"; then
+        cp -- "$private/audit-rules.json" "$audit"
+    else
+        printf '{}\n' > "$audit"
+    fi
+    location=$(env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM \
+        GIT_HOST_DIRECT=1 GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_CA_FILE="$ca" \
         GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$work/repository.json" \
-        python3 "$root/v2/git-mirror.py" sync); then
-        fail 'Хост не смог обновить Git-зеркало. Новая копия не опубликована.'
+        timeout -k 10 "${GIT_HOST_SYNC_TIMEOUT:-600}" python3 "$root/v2/git-mirror.py" sync) || engine_status=$?
+    if (( engine_status == 3 )); then
+        if [[ -n $store ]]; then git_projects record "$store" revoked || true; fi
+        printf 'Провайдер подтвердил отказ в доступе. Новая копия не опубликована.\n' >&2
+        exit 3
+    fi
+    if (( engine_status != 0 )); then
+        case $engine_status in
+            4) reason=tls ;;
+            124|137) reason=timeout ;;
+            *) reason=network ;;
+        esac
+        if [[ -n $store ]]; then git_projects record "$store" failed --reason "$reason" || true; fi
+        printf 'Хост не смог обновить Git-зеркало (%s). Новая копия не опубликована.\n' "$reason" >&2
+        exit 4
     fi
     [[ $location =~ ^mirrors/[0-9a-f]{64}$ ]] || fail 'Не удалось определить путь очищенного зеркала.'
     local -a isolated_git=(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git)
@@ -529,15 +627,22 @@ host_git_sync() (
         "$private/engine/$location/clean.git" 'refs/heads/*:refs/heads/*'
     cmp -s -- "$config" "$work/repository.json" ||
         fail 'Назначение Git-шлюза изменилось во время синхронизации. Повторите команду.'
+    if [[ -n $ca ]]; then
+        cmp -s -- "$ca" "$private/ca.pem" || fail 'Доверенный CA изменился во время синхронизации. Повторите команду.'
+    elif test -f "$private/ca.pem"; then
+        fail 'Доверенный CA изменился во время синхронизации. Повторите команду.'
+    fi
+    if ! python3 "$root/v2/host/git_audit.py" "$public" "$work/repository.json" \
+        "$audit" "$private/audit-candidate.json" --candidate "$draft/clean.git"; then
+        fail "Новая копия не опубликована: аудит публикации не пройден. Отчёт: $private/audit-candidate.json"
+    fi
+    if test -f "$private/audit-rules.json"; then
+        cmp -s -- "$audit" "$private/audit-rules.json" || fail 'Правила аудита изменились. Повторите команду.'
+    else
+        printf '{}\n' | cmp -s -- "$audit" - || fail 'Правила аудита изменились. Повторите команду.'
+    fi
     if test -n "$filter"; then
-        if ! python3 "$root/v2/host/git_audit.py" "$public" "$work/repository.json" \
-            "$audit" "$private/audit-candidate.json" --candidate "$draft/clean.git"; then
-            fail "Новая копия не опубликована. Отчёт: $private/audit-candidate.json"
-        fi
         cmp -s -- "$filter" "$private/filter-rules.json" || fail 'Правила фильтрации изменились. Повторите команду.'
-        if test -f "$private/audit-rules.json" && ! cmp -s "$audit" "$private/audit-rules.json"; then
-            fail 'Правила аудита изменились. Повторите команду.'
-        fi
         touch "$draft/.filtered"
     fi
     old=
@@ -551,21 +656,370 @@ host_git_sync() (
     mv -T -- "$pointer" "$public/current"
     draft=
     pointer=
+    if [[ -n $store ]]; then
+        git_projects record "$store" ok --config "$work/repository.json" ||
+            fail 'Копия опубликована, но не отмечена в каталоге. Повторите синхронизацию.'
+    fi
     for view in "$public"/view-*; do
         [[ ${view##*/} =~ ^view-[a-zA-Z0-9]{10}$ ]] || continue
         if [[ ${view##*/} != "$current" && ( -n $filter || ${view##*/} != "$old" ) ]]; then rm -rf -- "$view"; fi
     done
+    if [[ -n $store ]]; then return; fi
     printf '%s: очищенное зеркало обновлено на хосте.\n' "$VM_NAME"
     if test -z "$old"; then
         printf 'Для подключения выполните atrice git host-activate %s.\n' "$VM_NAME"
     fi
 )
 
+# host_git_projects_sync обновляет проекты каталога параллельно, не больше
+# GIT_HOST_SYNC_JOBS одновременно. У каждого проекта своё хранилище, своя
+# блокировка и свой тайм-аут обращения к upstream, поэтому зависший или
+# отказавший upstream не задерживает и не затрагивает остальные. Временный
+# сбой оставляет последнюю проверенную копию только для чтения,
+# подтверждённый отказ провайдера снимает проект с выдачи.
+host_git_projects_sync() (
+    local listing id alias status failures=0 jobs pid
+    local -A aliases=() stores=()
+    listing=$(git_projects stores ${ALIAS:+--alias "$ALIAS"}) || fail 'Не удалось прочитать каталог Git-проектов.'
+    git_projects enable || fail 'Не удалось включить выдачу Git-проектов.'
+    jobs=${GIT_HOST_SYNC_JOBS:-4}
+    [[ $jobs =~ ^[1-9][0-9]?$ ]] || fail 'GIT_HOST_SYNC_JOBS задаёт число от 1 до 99.'
+    report() {
+        local alias=$1 id=$2 status=$3
+        if (( status == 0 )); then
+            printf '%s: проект %s обновлён.\n' "$VM_NAME" "$alias"
+            return
+        fi
+        failures=$((failures + 1))
+        case $status in
+            3) printf '%s: проект %s снят с выдачи: провайдер подтвердил отказ в доступе.\n' "$VM_NAME" "$alias" >&2 ;;
+            4) printf '%s: проект %s не обновлён; гостю остаётся последняя проверенная копия только для чтения.\n' \
+                "$VM_NAME" "$alias" >&2 ;;
+            *)
+                (
+                    flock 9
+                    git_projects record "$id" failed --reason publish
+                ) 9>"$VM_STATE/git-host-private/projects/$id/publish.lock" || true
+                printf '%s: проект %s не обновлён: сбой публикации на хосте; гостю остаётся последняя проверенная копия.\n' \
+                    "$VM_NAME" "$alias" >&2
+                ;;
+        esac
+    }
+    collect() {
+        local status=0 finished
+        # Фоновые задания вместо «команда || status=$?»: в условии bash
+        # отключает errexit во всём теле функции, и сбой шага публикации
+        # остался бы незамеченным. В задании errexit действует как обычно.
+        wait -n -p finished || status=$?
+        report "${aliases[$finished]}" "${stores[$finished]}" "$status"
+        unset "aliases[$finished]" "stores[$finished]"
+    }
+    while read -r id alias; do
+        test -n "$id" || continue
+        while (( ${#aliases[@]} >= jobs )); do collect; done
+        host_git_sync_store "$VM_STATE/git-host-private/projects/$id/repository.json" \
+            "$VM_STATE/git-host-private/projects/$id" "$VM_STATE/git-host-public/projects/$id" '' "$id" &
+        pid=$!
+        aliases[$pid]=$alias
+        stores[$pid]=$id
+    done <<<"$listing"
+    while (( ${#aliases[@]} > 0 )); do collect; done
+    (( failures == 0 )) || exit 1
+)
+
+# git_store_paths выбирает хранилище для пересборки: прежнее единственное
+# зеркало или, при каталоге проектов, проект ALIAS. Печатает настройку,
+# приватный и публичный каталоги и идентификатор хранилища (пусто — прежнее).
+git_store_paths() {
+    local store
+    if git_projects_enabled; then
+        test -n "${ALIAS:-}" || fail 'Укажите проект: ALIAS=p1.'
+        store=$(git_projects store-of "$ALIAS") || exit 1
+        [[ $store =~ ^[0-9a-f]{16}$ ]] || fail 'Проект недоступен.'
+        printf '%s\n' "$VM_STATE/git-host-private/projects/$store/repository.json" \
+            "$VM_STATE/git-host-private/projects/$store" "$VM_STATE/git-host-public/projects/$store" "$store"
+    else
+        test -f "$VM_STATE/git/repository.json" || fail 'Сначала назначьте репозиторий через atrice git.'
+        printf '%s\n' "$VM_STATE/git/repository.json" "$VM_STATE/git-host-private" "$VM_STATE/git-host-public" ''
+    fi
+}
+
+# Журнал переключения хранилища (пересборка и её откат) лежит в
+# <private>/switch.journal. Строка пишется до действия, которое она описывает:
+#   target VIEW     снимок, на который переключается указатель current;
+#   move FROM TO    перенос каталога, откат — обратно;
+#   created PATH    созданный файл, откат — удалить;
+#   drop DIR        каталог этой операции, удаляется после отката, если в нём
+#                   не осталось движка и снимков;
+#   scratch DIR     черновик операции, удаляется всегда;
+#   retire DIR      после переключения все прочие снимки переносятся сюда.
+# Пока журнал есть, переключение не завершено. Точка фиксации — атомарная
+# замена current: если current уже указывает на target, операция доводится
+# (прочие снимки уходят в retire, журнал и черновик убираются), иначе все
+# переносы откатываются в обратном порядке и движок снова соответствует
+# выдаваемому снимку. Снимки при этом не удаляются.
+git_switch_journal_move() {
+    printf 'move\t%s\t%s\n' "$2" "$3" >> "$1"
+    mv -T -- "$2" "$3"
+}
+
+# git_switch_recover разбирает журнал под блокировкой хранилища: из ловушки
+# завершения операции или, после обрыва без ловушек (SIGKILL, сбой хоста),
+# первой следующей командой этого хранилища. Код 1 — откат не удался, журнал
+# оставлен для ручного разбора, ничего не удалено.
+git_switch_recover() {
+    local private=$1 public=$2 journal="$1/switch.journal" line kind from to target= current= ok=1 index view
+    local -a lines
+    test -f "$journal" || return 0
+    mapfile -t lines < "$journal"
+    for line in "${lines[@]}"; do
+        if [[ $line == target$'\t'* ]]; then target=${line#target$'\t'}; fi
+    done
+    if test -f "$public/current"; then read -r current < "$public/current" || current=; fi
+    if ! [[ -n $target && $current == "$target" ]]; then
+        for (( index = ${#lines[@]} - 1; index >= 0; index-- )); do
+            IFS=$'\t' read -r kind from to <<<"${lines[index]}"
+            case $kind in
+                move)
+                    [[ $from == "$private/"* || $from == "$public/"* ]] &&
+                        [[ $to == "$private/"* || $to == "$public/"* ]] || { ok=0; continue; }
+                    if test -e "$to" && ! test -e "$from"; then
+                        mv -T -- "$to" "$from" || ok=0
+                    elif ! test -e "$from"; then
+                        ok=0
+                    fi
+                    ;;
+                created)
+                    [[ $from == "$private/"* || $from == "$public/"* ]] || { ok=0; continue; }
+                    rm -f -- "$from" || ok=0
+                    ;;
+            esac
+        done
+        if (( ! ok )); then
+            printf 'Незавершённое переключение зеркала не откатилось. Журнал: %s.\n' "$journal" >&2
+            return 1
+        fi
+    fi
+    for line in "${lines[@]}"; do
+        IFS=$'\t' read -r kind from to <<<"$line"
+        [[ $from == "$private/"* ]] || continue
+        case $kind in
+            retire)
+                [[ $current == "$target" ]] || continue
+                for view in "$public"/view-*; do
+                    [[ ${view##*/} =~ ^view-[a-zA-Z0-9]{10}$ && ${view##*/} != "$target" ]] || continue
+                    mkdir -p -- "$from" && ! test -e "$from/${view##*/}" && mv -T -- "$view" "$from/${view##*/}" ||
+                        printf 'Снимок %s остался в публичном каталоге: перенесите его в %s вручную.\n' \
+                            "${view##*/}" "$from" >&2
+                done
+                ;;
+            scratch) rm -rf -- "$from" ;;
+            drop)
+                if [[ $current != "$target" ]] && ! test -e "$from/engine" &&
+                    ! compgen -G "$from/views/view-*" >/dev/null; then
+                    rm -rf -- "$from"
+                fi
+                ;;
+        esac
+    done
+    rm -f -- "$journal"
+}
+
+# git_switch_undo — ловушка завершения операции переключения: если журнал
+# остался, а указатель не переключён на target, откатывает и печатает итог.
+# Код 1 — откат не удался: журнал и все каталоги, на которые он ссылается
+# (в том числе черновик), должны сохраниться для повторного восстановления.
+# Без журнала (он ещё не создавался или операция завершена) — код 0.
+git_switch_undo() {
+    local current=
+    test -f "$1/switch.journal" || return 0
+    if test -f "$2/current"; then read -r current < "$2/current" || current=; fi
+    git_switch_recover "$1" "$2" || return 1
+    if [[ $current != "$3" ]]; then printf '%s\n' "$4" >&2; fi
+}
+
+# git_switch_exit — тело ловушки EXIT операции переключения. Черновик
+# (необязательный третий аргумент после сообщения) удаляется только после
+# успешного отката или если журнала не было; иначе он сохраняется, а код
+# выхода остаётся ошибкой, даже если операция дошла до конца. В ловушке
+# вызывается как «git_switch_exit $? ... || exit $?»: return в ловушке EXIT
+# код выхода не меняет.
+git_switch_exit() {
+    local status=$1
+    shift
+    if git_switch_undo "$1" "$2" "$3" "$4"; then
+        if [[ -n ${5:-} ]]; then rm -rf -- "$5"; fi
+        return "$status"
+    fi
+    return $(( status ? status : 1 ))
+}
+
+# git_switch_guard выполняется в начале операции переключения: доводит или
+# откатывает прежнюю и при выходе (в том числе по сигналу) откатывает свою.
+git_switch_guard() {
+    git_switch_recover "$1" "$2" || exit 1
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+# host_git_rebuild пересобирает обезличенное зеркало хранилища с нуля: новый
+# движок со своим секретом проецирует текущие ветки заново, поэтому SHA,
+# старые снимки, ветки и коммиты прежнего зеркала гостю больше не выдаются.
+# Новая копия публикуется только после аудита всех её веток и истории.
+#
+# Прежнее зеркало не удаляется: его движок, снимки и bundle всех опубликованных
+# веток (в том числе коммитов гостя) переносятся в retired/<метка>. Откат —
+# vm-git-host-rebuild-rollback. Сбой до переключения указателя ничего не
+# меняет: гостю продолжает выдаваться прежняя копия.
+host_git_rebuild() (
+    configured
+    local -a paths
+    mapfile -t paths < <(git_store_paths) || exit 1
+    (( ${#paths[@]} == 4 )) || exit 1
+    local config=${paths[0]} private=${paths[1]} public=${paths[2]} store=${paths[3]}
+    local stamp stage retired old= new= pointer status=0 name journal="$private/switch.journal"
+    local -a isolated_git=(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git)
+    mkdir -p "$private" "$public"
+    exec 9>"$private/publish.lock"
+    flock 9
+    git_switch_guard "$private" "$public"
+    if [[ -n $store ]]; then git_projects materialize "$store" || fail 'Проект снят с назначения.'; fi
+    test -f "$config" || fail 'Настройка хранилища не найдена.'
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    retired="$private/retired/$stamp"
+    test ! -e "$retired" || fail 'Пересборка с этой меткой уже есть. Повторите через секунду.'
+    stage=$(mktemp -d "$private/rebuild.XXXXXXXXXX")
+    # Ловушка сначала откатывает незавершённое переключение этой пересборки.
+    trap 'git_switch_exit $? "$private" "$public" "$new" \
+        "Не удалось переключить выдачу на пересобранную копию. Прежняя копия выдаётся без изменений." \
+        "$stage" || exit $?' EXIT
+    mkdir -p "$stage/private" "$stage/public"
+    cp -- "$config" "$stage/private/repository.json"
+    for name in filter-rules.json audit-rules.json filter-required ca.pem; do
+        if test -f "$private/$name"; then cp -p -- "$private/$name" "$stage/private/$name"; fi
+    done
+    # Фоновое задание вместо «команда || status=$?»: в условии bash отключил
+    # бы errexit во всём теле host_git_sync_store.
+    host_git_sync_store "$stage/private/repository.json" "$stage/private" "$stage/public" locked '' >/dev/null &
+    wait "$!" || status=$?
+    if (( status != 0 )); then
+        # Отчёт содержит только пути, строки и правила, без значений.
+        if test -f "$stage/private/audit-candidate.json"; then
+            cp -- "$stage/private/audit-candidate.json" "$private/audit-rebuild-candidate.json"
+            fail "Пересборка не опубликована: аудит не пройден. Отчёт: $private/audit-rebuild-candidate.json. Гостю по-прежнему выдаётся прежняя копия."
+        fi
+        fail "Пересборка не опубликована (код $status). Гостю по-прежнему выдаётся прежняя копия."
+    fi
+    read -r new < "$stage/public/current"
+    [[ $new =~ ^view-[a-zA-Z0-9]{10}$ ]] || fail 'Пересборка не дала снимка.'
+    # Настройка и правила не должны были измениться за время пересборки.
+    cmp -s -- "$config" "$stage/private/repository.json" || fail 'Настройка изменилась во время пересборки. Повторите.'
+    for name in filter-rules.json audit-rules.json ca.pem; do
+        if test -f "$private/$name" || test -f "$stage/private/$name"; then
+            cmp -s -- "$private/$name" "$stage/private/$name" 2>/dev/null ||
+                fail 'Правила изменились во время пересборки. Повторите.'
+        fi
+    done
+    # С этой строки любой сбой откатывается по журналу; retired/<метка> этой
+    # попытки удаляется, если прежний движок и снимки уже вернулись на место.
+    printf 'target\t%s\nscratch\t%s\ndrop\t%s\nretire\t%s\n' "$new" "$stage" "$retired" "$retired/views" > "$journal"
+    mkdir -p "$retired/views"
+    cp -p -- "$stage/private/audit-candidate.json" "$retired/audit-rebuilt.json"
+    if test -f "$public/current"; then read -r old < "$public/current"; fi
+    if [[ -n $old ]]; then
+        [[ $old =~ ^view-[a-zA-Z0-9]{10}$ ]] || fail 'Указатель прежней копии повреждён.'
+        # Всё, что было опубликовано, сохраняется отдельно от выдачи.
+        "${isolated_git[@]}" -C "$public/$old/clean.git" bundle create -q "$retired/published.bundle" --all ||
+            fail 'Не удалось сохранить прежнюю копию в bundle. Пересборка не опубликована.'
+        printf '%s\n' "$old" > "$retired/previous-view"
+    fi
+    # Переключение: движок, снимок, затем атомарный указатель. Сбой любого
+    # шага (в том числе записи и замены указателя) возвращает прежний движок
+    # и снимок через ловушку завершения.
+    if test -d "$private/engine"; then
+        git_switch_journal_move "$journal" "$private/engine" "$retired/engine"
+    fi
+    git_switch_journal_move "$journal" "$stage/private/engine" "$private/engine"
+    git_switch_journal_move "$journal" "$stage/public/$new" "$public/$new"
+    if test -f "$private/filter-rules.json" && ! test -e "$private/filter-required"; then
+        printf 'created\t%s\n' "$private/filter-required" >> "$journal"
+        touch "$private/filter-required"
+    fi
+    pointer=$(mktemp "$public/.current.XXXXXXXXXX")
+    printf 'created\t%s\n' "$pointer" >> "$journal"
+    printf '%s\n' "$new" > "$pointer"
+    mv -T -- "$pointer" "$public/current"
+    # Зафиксировано: прежние снимки уходят в retired/<метка>/views.
+    git_switch_recover "$private" "$public"
+    if [[ -n $store ]]; then
+        git_projects record "$store" ok --config "$config" ||
+            fail 'Копия пересобрана, но не отмечена в каталоге. Повторите синхронизацию.'
+    fi
+    printf '%s: обезличенное зеркало пересобрано и опубликовано после аудита всей истории.\n' "$VM_NAME"
+    printf 'Прежняя копия сохранена: %s. Откат: vm-git-host-rebuild-rollback REBUILD=%s.\n' "$retired" "$stamp"
+    printf 'SHA изменились: гостю нужен свежий клон; неопубликованные коммиты сохраните перед этим (git bundle).\n'
+)
+
+# host_git_rebuild_rollback возвращает зеркало, сохранённое пересборкой
+# REBUILD (по умолчанию последней). Пересобранная копия тоже не удаляется:
+# она переносится в retired/<метка>-rolled-back. Прежняя копия публикуется
+# так, как была до пересборки, без нового аудита — это явное решение оператора.
+host_git_rebuild_rollback() (
+    configured
+    local -a paths
+    mapfile -t paths < <(git_store_paths) || exit 1
+    (( ${#paths[@]} == 4 )) || exit 1
+    local private=${paths[1]} public=${paths[2]} store=${paths[3]} stamp=${REBUILD:-} retired back old current pointer
+    local journal="$private/switch.journal"
+    exec 9>"$private/publish.lock"
+    flock 9
+    git_switch_guard "$private" "$public"
+    if [[ -z $stamp ]]; then
+        stamp=$(find "$private/retired" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+            -regex '.*/[0-9]{8}T[0-9]{6}Z' -printf '%f\n' 2>/dev/null | sort | tail -n 1)
+    fi
+    [[ $stamp =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || fail 'Сохранённой пересборки нет.'
+    retired="$private/retired/$stamp"
+    test -d "$retired/engine" && test -s "$retired/previous-view" || fail 'В сохранённой пересборке нет прежнего зеркала.'
+    read -r old < "$retired/previous-view"
+    [[ $old =~ ^view-[a-zA-Z0-9]{10}$ ]] && test -d "$retired/views/$old/clean.git" ||
+        fail 'Прежний снимок не найден.'
+    read -r current < "$public/current" || fail 'Текущий снимок не найден.'
+    back="$private/retired/$stamp-rolled-back"
+    test ! -e "$back" || fail 'Эта пересборка уже откатывалась.'
+    trap 'git_switch_exit $? "$private" "$public" "$old" \
+        "Откат пересборки не выполнен. Выдаётся пересобранная копия без изменений." || exit $?' EXIT
+    printf 'target\t%s\ndrop\t%s\nretire\t%s\n' "$old" "$back" "$back/views" > "$journal"
+    mkdir -p "$back/views"
+    printf '%s\n' "$current" > "$back/previous-view"
+    git_switch_journal_move "$journal" "$private/engine" "$back/engine"
+    git_switch_journal_move "$journal" "$retired/engine" "$private/engine"
+    git_switch_journal_move "$journal" "$retired/views/$old" "$public/$old"
+    pointer=$(mktemp "$public/.current.XXXXXXXXXX")
+    printf 'created\t%s\n' "$pointer" >> "$journal"
+    printf '%s\n' "$old" > "$pointer"
+    mv -T -- "$pointer" "$public/current"
+    # Зафиксировано: пересобранный снимок уходит в <метка>-rolled-back/views.
+    git_switch_recover "$private" "$public"
+    if [[ -n $store ]]; then
+        git_projects record "$store" ok --config "$private/repository.json" ||
+            fail 'Прежняя копия восстановлена, но не отмечена в каталоге. Повторите синхронизацию.'
+    fi
+    printf '%s: восстановлена копия до пересборки %s. Пересобранная сохранена в %s.\n' "$VM_NAME" "$stamp" "$back"
+)
+
 host_git_worker() (
     configured
     local private="$VM_STATE/git-host-private" ipc="$VM_STATE/git-host-ipc"
-    test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
-    GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" python3 "$root/v2/git-mirror.py" host-check-write
+    if git_projects_enabled; then
+        # Один обработчик на ВМ принимает публикации всех проектов: проект
+        # указан в запросе, и хост заново проверяет право записи в него.
+        git_projects has-writable || exit 1
+    else
+        test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
+        GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" python3 "$root/v2/git-mirror.py" host-check-write
+    fi
     mkdir -p "$private" "$ipc"
     exec 8>"$private/writer.lock"
     flock -n 8 || fail 'Публикация этой ВМ уже запущена.'
@@ -574,10 +1028,45 @@ host_git_worker() (
 )
 
 host_git_receive() (
-    local generation=$1 old=$2 new=$3 pack=$4 current private="$VM_STATE/git-host-private"
-    local public="$VM_STATE/git-host-public" filter= audit=
+    local generation=$1 old=$2 new=$3 pack=$4 private="$VM_STATE/git-host-private"
+    if git_projects_enabled; then fail 'Публикация без указания проекта не принимается.'; fi
     exec 9>"$private/publish.lock"
     flock 9
+    host_git_receive_into "$VM_STATE/git/repository.json" "$private" "$VM_STATE/git-host-public" \
+        "$generation" "$old" "$new" "$pack"
+    host_git_sync locked
+)
+
+# host_git_receive_project принимает публикацию в проект каталога. Алиас
+# пришёл от шлюза, поэтому право записи, назначение и поколение снимка хост
+# проверяет сам под блокировкой хранилища этого проекта.
+host_git_receive_project() (
+    local generation=$1 old=$2 new=$3 pack=$4 alias=$5 store private public
+    git_projects_enabled || fail 'Публикация в проект без каталога проектов не принимается.'
+    store=$(git_projects store-of "$alias") || fail 'Проект недоступен для публикации.'
+    [[ $store =~ ^[0-9a-f]{16}$ ]] || fail 'Проект недоступен для публикации.'
+    private="$VM_STATE/git-host-private/projects/$store"
+    public="$VM_STATE/git-host-public/projects/$store"
+    test -d "$private" || fail 'Проект недоступен для публикации.'
+    exec 9>"$private/publish.lock"
+    flock 9
+    git_projects authorize-receive "$store" "$alias" || exit 1
+    local status=0
+    host_git_receive_into "$private/repository.json" "$private" "$public" "$generation" "$old" "$new" "$pack" ||
+        status=$?
+    if (( status == 3 )); then
+        git_projects record "$store" revoked || true
+        exit 3
+    fi
+    (( status == 0 )) || exit "$status"
+    host_git_sync_store "$private/repository.json" "$private" "$public" locked "$store"
+)
+
+# host_git_receive_into выполняет публикацию в одно хранилище под уже
+# взятой блокировкой этого хранилища.
+host_git_receive_into() {
+    local config=$1 private=$2 public=$3 generation=$4 old=$5 new=$6 pack=$7 current filter= audit= ca=
+    git_switch_recover "$private" "$public" || exit 1
     read -r current < "$public/current" || fail 'Зеркало ожидает синхронизации.'
     test "$generation" = "$current" || fail 'Поколение зеркала изменилось.'
     if test -f "$private/filter-rules.json"; then
@@ -586,20 +1075,41 @@ host_git_receive() (
         fail 'Правила фильтрации отсутствуют.'
     fi
     if test -f "$private/audit-rules.json"; then audit="$private/audit-rules.json"; fi
+    if test -f "$private/ca.pem"; then ca="$private/ca.pem"; fi
     env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM GIT_HOST_DIRECT=1 \
-        GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_AUDIT_RULES="$audit" \
-        GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" \
+        GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_AUDIT_RULES="$audit" GIT_HOST_CA_FILE="$ca" \
+        GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$config" \
         python3 "$root/v2/git-mirror.py" host-receive "$old" "$new" "$pack"
-    host_git_sync locked
-)
+}
 
 audit_git_publication() (
-    local private="$VM_STATE/git-host-private" public="$VM_STATE/git-host-public"
+    local private="$VM_STATE/git-host-private" public="$VM_STATE/git-host-public" config store rules
+    config="$VM_STATE/git/repository.json"
+    if git_projects_enabled; then
+        test -n "${ALIAS:-}" || fail 'Укажите проект: ALIAS=p1.'
+        store=$(git_projects store-of "$ALIAS") || exit 1
+        private="$private/projects/$store"
+        public="$public/projects/$store"
+    fi
     test -f "$public/current" || fail 'Сначала создайте зеркало через atrice git host-sync.'
     exec 9>"$private/publish.lock"
     flock 9
-    python3 "$root/v2/host/git_audit.py" "$public" "$VM_STATE/git/repository.json" \
-        "$private/audit-rules.json" "$private/audit-report.json"
+    git_switch_recover "$private" "$public" || exit 1
+    test -f "$public/current" || fail 'Сначала создайте зеркало через atrice git host-sync.'
+    rules="$private/audit-rules.json"
+    if [[ -n ${store:-} ]]; then
+        git_projects materialize "$store" || exit 1
+        config="$private/repository.json"
+    fi
+    # Отчёт не создаёт файл правил: его появление изменило бы отпечаток снимка
+    # проекта, а в прежнем режиме выглядело бы как изменение правил перед
+    # переносом. Без файла действуют правила по умолчанию.
+    if ! test -f "$rules"; then
+        rules=$(mktemp "$private/.audit-rules.XXXXXX")
+        trap 'rm -f -- "$rules"' EXIT
+        printf '{}\n' > "$rules"
+    fi
+    python3 "$root/v2/host/git_audit.py" "$public" "$config" "$rules" "$private/audit-report.json"
 )
 
 host_git_activate() (
@@ -607,11 +1117,18 @@ host_git_activate() (
     test -d "$VM_STATE/git-host-private" || fail 'Сначала обновите зеркало через atrice git host-sync.'
     exec 9>"$VM_STATE/git-host-private/publish.lock"
     flock 9
-    test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
-    local proxy_image
+    local proxy_image probe=--host-write
+    if git_projects_enabled; then
+        # Манифест пишется при каждом изменении каталога; шлюз без поддержки
+        # проектов его не читает и не выдаёт ничего, поэтому образ проверяется.
+        git_projects publish || fail 'Не удалось обновить манифест Git-проектов.'
+        probe=--host-projects
+    else
+        test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
+    fi
     proxy_image=$(compose config --images proxy)
     if ! docker run --rm --pull never --network none "$proxy_image" \
-        node /opt/agent-docker/git-gateway.cjs --host-write; then
+        node /opt/agent-docker/git-gateway.cjs "$probe"; then
         fail 'Установите образ шлюза с поддержкой зеркала хоста.'
     fi
     compose up -d --no-deps --no-build --pull never --force-recreate proxy
@@ -626,6 +1143,9 @@ host_git_activate() (
 
 configure_git() (
     configured
+    if git_projects_enabled; then
+        fail 'Для этой ВМ подключены Git-проекты. Настройка ведётся на хосте: /settings → Git-шлюз.'
+    fi
     mkdir -p "$VM_STATE/git-host-private"
     exec 9>"$VM_STATE/git-host-private/publish.lock"
     flock 9
@@ -639,6 +1159,9 @@ configure_git() (
 setup_git() (
     local provider origin repository mode branch writable current update read_aliases read_config
     local saved_provider saved_origin saved_repository saved_writable saved_branch saved_reads
+    if git_projects_enabled; then
+        fail 'Для этой ВМ подключены Git-проекты. Настройка ведётся на хосте: /settings → Git-шлюз.'
+    fi
     git_settings
     update="make vm-git VM=$VM_NAME REPO=$repository"
     if [[ $provider = gitlab ]]; then update+=" GIT_PROVIDER=gitlab GIT_URL=$origin"; fi
@@ -843,9 +1366,35 @@ if [[ $target = vm-git-audit ]]; then
 fi
 
 if [[ $target = vm-git-host-receive ]]; then
-    test "$#" -eq 5 || fail 'Некорректный запрос публикации.'
     set_name "${VM:?}"
-    host_git_receive "$2" "$3" "$4" "$5"
+    if test "$#" -eq 6; then
+        [[ $6 =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || fail 'Некорректный запрос публикации.'
+        host_git_receive_project "$2" "$3" "$4" "$5" "$6"
+    else
+        test "$#" -eq 5 || fail 'Некорректный запрос публикации.'
+        host_git_receive "$2" "$3" "$4" "$5"
+    fi
+    exit
+fi
+
+# Контракт настроек Git-проектов для /settings → Git-шлюз. Docker не нужен:
+# каталог и манифест живут в каталоге состояния ВМ на хосте. Токен приходит
+# через GIT_TOKEN_FD и передаётся каталогу отдельным дескриптором.
+if [[ $target = vm-git-projects ]]; then
+    test -n "${VM:-}" || fail 'Укажите ВМ явно.'
+    set_name "$VM"
+    configured
+    shift
+    case ${1:-} in
+        list|add|update|remove|rules|ca|status|rollback) ;;
+        migrate) git_projects_migration_ready ;;
+        *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit, ca ALIAS set|clear, status, migrate, rollback.' ;;
+    esac
+    if [[ $1 = add || ( $1 = update && -n ${GIT_TOKEN_FD:-} ) ]]; then
+        git_projects "$@" --token-fd 3 3< <(printf '%s\n' "$git_token")
+    else
+        git_projects "$@"
+    fi
     exit
 fi
 
@@ -854,14 +1403,26 @@ set_name "${VM:-vm-01}"
 case "$target" in
     vm-setup|init-claude) setup ;;
     vm-git) configure_git ;;
-    vm-git-host-sync) host_git_sync ;;
+    vm-git-host-sync|vm-git-projects-sync) host_git_sync ;;
     vm-git-host-writer) host_git_worker ;;
+    vm-git-host-rebuild|vm-git-host-rebuild-rollback)
+        test -n "${VM:-}" || fail 'Укажите ВМ явно.'
+        if [[ $target = vm-git-host-rebuild ]]; then host_git_rebuild; else host_git_rebuild_rollback; fi
+        ;;
     vm-git-host-activate) host_git_activate ;;
     vm-git-host-disable)
         test -n "${VM:-}" || fail 'Укажите ВМ явно.'
+        if git_projects_enabled; then
+            # Пустой манифест сразу снимает с выдачи все алиасы, а шлюз
+            # остаётся в режиме зеркал хоста: прямого режима у проектов нет.
+            git_projects disable || fail 'Не удалось снять Git-проекты с выдачи.'
+            printf 'Все Git-проекты сняты с выдачи. Вернуть: atrice git host-sync %s.\n' "$VM_NAME"
+            exit
+        fi
         if test -d "$VM_STATE/git-host-private"; then
             (
                 flock 9
+                git_switch_recover "$VM_STATE/git-host-private" "$VM_STATE/git-host-public" || exit 1
                 rm -f -- "$VM_STATE/git-host-public/current"
             ) 9>"$VM_STATE/git-host-private/publish.lock"
         fi
