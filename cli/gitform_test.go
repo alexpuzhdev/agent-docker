@@ -90,7 +90,7 @@ func TestGitFormGitLab(t *testing.T) {
 	}
 	form.origin = line{}.replace("https://gitlab.example.com/")
 	form.repo = line{}.replace("group/subgroup/project")
-	form.token = line{}.replace("glpat-fixture.token")
+	form.token = line{}.replace("fixture.gitlab-token")
 	form, ok := form.validate()
 	if !ok {
 		t.Fatalf("верная настройка GitLab: %v", form.problems)

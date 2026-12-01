@@ -159,7 +159,7 @@ test('settings parser accepts GitHub and self-managed GitLab and hides the token
         await fs.writeFile(config, JSON.stringify(value));
         return run(process.execPath, [path.join(__dirname, '..', 'git-gateway.cjs'), '--settings', config]);
     };
-    const gitlabToken = 'glpat-fixture.settings-0007';
+    const gitlabToken = 'fixture.gitlab-settings-0007';
     assert.equal((await settings({ repository: 'owner/project', token, write: false })).stdout,
         'github https://github.com owner/project false \n');
     const gitlab = await settings({
@@ -221,7 +221,7 @@ test('GitLab assignment is served through the same guest URL', async t => {
     await git('-C', seed, 'add', '-A');
     await git('-C', seed, ...owner, 'commit', '-m', 'GitLab owner commit');
     await git('-C', seed, 'push', upstream, 'main');
-    const gitlabToken = 'glpat-fixture.handler-0008';
+    const gitlabToken = 'fixture.gitlab-handler-0008';
     await fs.writeFile(config, JSON.stringify({
         provider: 'gitlab', origin: 'https://gitlab.fixture.invalid/scm', project: 'group/sub/project',
         token: gitlabToken, write: true, writeBranch: 'agent/task-1',
