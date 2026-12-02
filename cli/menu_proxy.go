@@ -395,7 +395,7 @@ func proxyHint(field proxyField) string {
 	case proxyFieldMode:
 		return "←→ или пробел — способ ввода; заполненное переносится"
 	case proxyFieldLine:
-		return "например http://логин:пароль@proxy.example:3128; схему можно не писать"
+		return "например http://proxy.example:3128 или логин:пароль@proxy.example:3128; схему можно не писать"
 	case proxyFieldHost:
 		return "proxy.example или IP-адрес; IPv6 без скобок"
 	case proxyFieldPort:

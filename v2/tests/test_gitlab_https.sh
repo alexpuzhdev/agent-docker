@@ -25,7 +25,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-token=glpat-fixture-token-00000001
+token=fixture-gitlab-token-00000001
 project=group/sub/project
 real_branch=agent/work-2026
 failures=0
@@ -515,13 +515,13 @@ named 'в успешном пути не было 401' lacks "$requests" '401 '
 echo '=== Отказы ==='
 bad=$work/bad
 mkdir -p "$bad"
-sed 's/"token":"[^"]*"/"token":"glpat-wrong-token-99999999"/' \
+sed 's/"token":"[^"]*"/"token":"fixture-wrong-token-99999999"/' \
     "$work/repository.json" > "$bad/repository.json"
 bad_output=$(env GIT_MIRROR_ROOT="$bad/mirror" GIT_MIRROR_CONFIG="$bad/repository.json" \
     GIT_MIRROR_UPSTREAM="$work/upstream" AGD_TEST_CA="$work/tls/ca.crt" PATH="$PATH" \
     timeout 60 python3 "$mirror_script" sync 2>&1); bad_status=$?
 named 'неверный токен отклонён' test "$bad_status" -ne 0
-named 'токен не попал в сообщение об ошибке' lacks "$bad_output" 'glpat-wrong-token-99999999'
+named 'токен не попал в сообщение об ошибке' lacks "$bad_output" 'fixture-wrong-token-99999999'
 named 'адрес сервера не раскрыт при отказе' lacks "$bad_output" 'gitlab.localtest'
 named 'имя проекта не раскрыто при отказе' lacks "$bad_output" "$project"
 named 'сервер ответил 401 на чужой токен' has "$(cat "$journal")" '401 GET'
