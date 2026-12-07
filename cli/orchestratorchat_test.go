@@ -224,10 +224,10 @@ func TestChatWithoutStreamSupport(t *testing.T) {
 
 // Без профиля или ключа чат ведёт в /orchestrator и не отправляет запросов.
 func TestChatScreenRequiresSavedProfile(t *testing.T) {
-	_, store := orchestratorRoot(t)
+	root, store := orchestratorRoot(t)
 	typeInput(t, "x")
 	output := &strings.Builder{}
-	chatScreen(store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
+	chatScreen(root, store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
 	if !strings.Contains(output.String(), "откройте /orchestrator") {
 		t.Fatalf("нет подсказки про /orchestrator:\n%s", output.String())
 	}
@@ -235,7 +235,7 @@ func TestChatScreenRequiresSavedProfile(t *testing.T) {
 	store.save(fake.profile(), "")
 	typeInput(t, "x")
 	output.Reset()
-	chatScreen(store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
+	chatScreen(root, store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
 	if !strings.Contains(output.String(), "нет ключа") {
 		t.Fatal("нет подсказки о ключе")
 	}

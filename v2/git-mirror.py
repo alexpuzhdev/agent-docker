@@ -27,7 +27,9 @@ UPSTREAM = Path(os.environ.get('GIT_MIRROR_UPSTREAM', '/config/upstream'))
 REMOTE = os.environ.get('GIT_MIRROR_REMOTE', '')
 HOST_DIRECT = os.environ.get('GIT_HOST_DIRECT') == '1'
 if HOST_DIRECT:
-    from host.git_audit import AuditRules, GitAuditRepository, MirrorAudit
+    # Только на хосте: в образ шлюза копируются файлы верхнего уровня v2/
+    # (Dockerfile), каталога host/ там нет, а аудит публикации выполняет хост.
+    from host.git_audit import AuditRules, GitAuditRepository, MirrorAudit, VisualApprovals
 MIRRORS = ROOT / 'mirrors'
 LEGACY = (ROOT / 'clean.git', ROOT / 'source.git', ROOT / 'state.json')
 CLEAN = SOURCE = STATE = None
@@ -59,11 +61,25 @@ ZERO = '0' * 40
 READ_ALIAS = re.compile(r'[a-z][a-z0-9-]{0,31}')
 MAX_FILTERED_BLOB = 2 * 1024 * 1024
 PROJECTION_FILE = 'projection.sqlite3'
-UPSTREAM_BRANCH = re.compile(r'(?:[a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*')
+# Имя ветки upstream: части через /, каждая с буквы или цифры; точка допустима
+# внутри части (release/1.0), но не «..», не в конце части и не суффикс .lock —
+# подмножество правил git check-ref-format без символов оболочки и JSON.
+UPSTREAM_BRANCH = re.compile(r'(?!.*\.\.)(?!.*\.lock(?:/|$))'
+                             r'(?:[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?/)*'
+                             r'[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?')
 
 
 class Refused(Exception):
     pass
+
+
+class MissingBranch(Refused):
+    """Явно указанная базовая ветка или ветка чтения отсутствует в upstream.
+
+    Синхронизация останавливается без возврата к ветке по умолчанию: гостю
+    остаётся последняя проверенная копия только для чтения."""
+
+    EXIT_CODE = 6
 
 
 class UpstreamDenied(Refused):
@@ -161,6 +177,7 @@ class MirrorConfig(TypedDict):
     token: str
     branch: str | None
     readBranches: dict[str, str]
+    baseBranch: str | None
 
 
 class BranchTip(TypedDict):
@@ -321,14 +338,16 @@ class HistoryProjection:
 
     def remote_tips(self) -> tuple[dict[str, str], str | None]:
         refs = {alias: f'refs/heads/{branch}' for alias, branch in self.config['readBranches'].items()}
-        refs[READ_BRANCH] = 'HEAD'
+        refs[READ_BRANCH] = MirrorSettings.base_ref(self.config)
         write_branch = self.config['branch']
         write_ref = f'refs/heads/{write_branch}' if write_branch else None
         url, env = remote_env(self.config)
         requested = list(refs.values()) + ([write_ref] if write_ref else [])
         remote = self.graph.upstream_refs(url, env, requested)
+        if MirrorSettings.base_ref(self.config) not in remote:
+            raise MissingBranch(MirrorSettings.base_missing(self.config))
         if not all(name in remote for name in refs.values()):
-            raise Refused('Одна из разрешённых веток чтения недоступна.')
+            raise MissingBranch('Одна из разрешённых веток чтения недоступна.')
         if write_ref and write_ref in remote:
             refs[WORK_BRANCH] = write_ref
         changed = {alias: name for alias, name in refs.items()
@@ -438,31 +457,81 @@ def github_host(origin):
 
 
 def load_config() -> MirrorConfig:
-    return parse_config(json.loads(CONFIG.read_text()))
+    return MirrorSettings.parse_config(json.loads(CONFIG.read_text()))
 
 
-def parse_config(config: object) -> MirrorConfig:
-    if not isinstance(config, dict):
-        raise ValueError('Некорректная конфигурация Git-шлюза.')
-    token, write = config.get('token'), config.get('write')
-    provider = config.get('provider', 'github')
-    origin = config.get('origin', GITHUB if provider == 'github' else None)
-    rules = PROVIDERS.get(provider) if isinstance(provider, str) else None
-    repository = config.get(rules['field']) if rules else None
-    if (not rules or any(field in config for field in ('repository', 'project') if field != rules['field']) or
-            not isinstance(repository, str) or repository.endswith(rules['suffixes']) or
-            len(repository) > 1024 or not re.fullmatch(rules['repository'], repository) or
-            not isinstance(token, str) or not re.fullmatch(rules['token'], token) or
-            not isinstance(write, bool) or not isinstance(origin, str) or not re.fullmatch(ORIGIN_PATTERN, origin) or
-            len(origin) > 512 or (provider == 'github') != (origin == GITHUB) or
-            (provider != 'github' and github_host(origin))):
-        raise ValueError('Некорректная конфигурация Git-шлюза.')
-    branch = config.get('writeBranch')
-    writable = (write and isinstance(branch, str) and len(branch) <= 120 and branch not in ('main', 'master') and
-                UPSTREAM_BRANCH.fullmatch(branch))
-    return {'provider': provider, 'origin': origin, 'repository': repository, 'token': token,
-            'branch': branch if writable else None,
-            'readBranches': HistoryProjection.configured_branches(config.get('readBranches', {}))}
+class MirrorSettings:
+    """Настройка зеркала: строгий разбор repository.json и базовая ветка проекта (main гостя)."""
+
+    @staticmethod
+    def parse_config(config: object) -> MirrorConfig:
+        if not isinstance(config, dict):
+            raise ValueError('Некорректная конфигурация Git-шлюза.')
+        token, write = config.get('token'), config.get('write')
+        provider = config.get('provider', 'github')
+        origin = config.get('origin', GITHUB if provider == 'github' else None)
+        rules = PROVIDERS.get(provider) if isinstance(provider, str) else None
+        repository = config.get(rules['field']) if rules else None
+        if (not rules or any(field in config for field in ('repository', 'project') if field != rules['field']) or
+                not isinstance(repository, str) or repository.endswith(rules['suffixes']) or
+                len(repository) > 1024 or not re.fullmatch(rules['repository'], repository) or
+                not isinstance(token, str) or not re.fullmatch(rules['token'], token) or
+                not isinstance(write, bool) or not isinstance(origin, str) or
+                not re.fullmatch(ORIGIN_PATTERN, origin) or
+                len(origin) > 512 or (provider == 'github') != (origin == GITHUB) or
+                (provider != 'github' and github_host(origin))):
+            raise ValueError('Некорректная конфигурация Git-шлюза.')
+        reads = HistoryProjection.configured_branches(config.get('readBranches', {}))
+        # Базовая ветка проекта: гость видит её как main, от неё строится новая
+        # ветка записи. Без поля — ветка по умолчанию upstream (HEAD), как раньше.
+        # Явное значение закреплено, даже если совпадает с текущей веткой по
+        # умолчанию: смена default branch у владельца на него не влияет.
+        base = config.get('baseBranch')
+        if base is not None and (not isinstance(base, str) or not base or len(base) > 120 or
+                                 not UPSTREAM_BRANCH.fullmatch(base)):
+            raise ValueError('Некорректная базовая ветка.')
+        branch = config.get('writeBranch')
+        writable = (write and isinstance(branch, str) and len(branch) <= 120 and branch not in ('main', 'master') and
+                    UPSTREAM_BRANCH.fullmatch(branch) and branch != base and branch not in reads.values())
+        return {'provider': provider, 'origin': origin, 'repository': repository, 'token': token,
+                'branch': branch if writable else None, 'readBranches': reads, 'baseBranch': base}
+
+    @staticmethod
+    def base_ref(config: MirrorConfig) -> str:
+        """Ссылка upstream, которую гость видит как main."""
+        return f'refs/heads/{config["baseBranch"]}' if config['baseBranch'] else 'HEAD'
+
+    @staticmethod
+    def base_missing(config: MirrorConfig) -> str:
+        if config['baseBranch']:
+            return 'Базовая ветка проекта не найдена в upstream. Новая копия не опубликована.'
+        return 'В репозитории нет ветки по умолчанию.'
+
+
+class HostLocate:
+    """Команда host-locate: путь зеркала, которое выбрала бы синхронизация, без обращения к upstream."""
+
+    @staticmethod
+    def run() -> None:
+        """Путь зеркала, которое выбрала бы синхронизация при текущей настройке и
+        правилах фильтрации. Без обращения к upstream и без удаления других зеркал."""
+        if not HOST_DIRECT:
+            raise Refused('Поиск зеркала доступен только на хосте.')
+        with locked():
+            config = load_config()
+            policy_path = os.environ.get('GIT_HOST_CONTENT_POLICY')
+            policy = ContentPolicy.load(Path(policy_path)) if policy_path else None
+            key, home = select(config, policy)
+            if saved_state(key) is None:
+                raise Refused('Зеркало для текущей настройки и правил не построено.')
+            print(home.relative_to(ROOT))
+
+
+# Прежние имена модуля: совместимость импортов (тесты, стенды, внешние вызовы).
+parse_config = MirrorSettings.parse_config
+base_ref = MirrorSettings.base_ref
+base_missing = MirrorSettings.base_missing
+host_locate = HostLocate.run
 
 
 def remote_env(config):
@@ -611,12 +680,14 @@ def ref(repo, name, env=None):
 
 
 def upstream_heads(config, branch):
+    """Вершины базовой ветки (main гостя) и ветки записи в upstream."""
     url, env = remote_env(config)
-    patterns = ['HEAD'] + ([f'refs/heads/{branch}'] if branch else [])
+    base = MirrorSettings.base_ref(config)
+    patterns = [base] + ([f'refs/heads/{branch}'] if branch else [])
     listing = GitCommitGraph.upstream_refs(url, env, patterns)
-    if 'HEAD' not in listing:
-        raise RuntimeError('В репозитории нет ветки по умолчанию.')
-    return listing['HEAD'], listing.get(f'refs/heads/{branch}') if branch else None
+    if base not in listing:
+        raise MissingBranch(MirrorSettings.base_missing(config))
+    return listing[base], listing.get(f'refs/heads/{branch}') if branch else None
 
 
 def fetch(config, branch):
@@ -624,7 +695,9 @@ def fetch(config, branch):
     if ref(SOURCE, 'refs/source/head') == head and (not write or ref(SOURCE, 'refs/source/write') == write):
         return head, write
     url, env = remote_env(config)
-    refspecs = ['+HEAD:refs/source/head'] + ([f'+refs/heads/{branch}:refs/source/write'] if write else [])
+    refspecs = [f'+{MirrorSettings.base_ref(config)}:refs/source/head']
+    if write:
+        refspecs.append(f'+refs/heads/{branch}:refs/source/write')
     if Upstream.run(SOURCE, 'fetch', '-q', '--no-tags', '--depth=1', url, *refspecs, url=url, env=env).returncode:
         raise subprocess.CalledProcessError(1, 'git')
     head = ref(SOURCE, 'refs/source/head')
@@ -729,21 +802,6 @@ def sync():
                 git(SOURCE, 'update-ref', 'refs/source/base', head)
                 state['branches'][WORK_BRANCH] = {'upstream': None, 'base': head, 'clean': main}
         save_state(state)
-        print(home.relative_to(ROOT))
-
-
-def host_locate():
-    """Путь зеркала, которое выбрала бы синхронизация при текущей настройке и
-    правилах фильтрации. Без обращения к upstream и без удаления других зеркал."""
-    if not HOST_DIRECT:
-        raise Refused('Поиск зеркала доступен только на хосте.')
-    with locked():
-        config = load_config()
-        policy_path = os.environ.get('GIT_HOST_CONTENT_POLICY')
-        policy = ContentPolicy.load(Path(policy_path)) if policy_path else None
-        key, home = select(config, policy)
-        if saved_state(key) is None:
-            raise Refused('Зеркало для текущей настройки и правил не построено.')
         print(home.relative_to(ROOT))
 
 
@@ -892,6 +950,8 @@ class HostPush:
         match = re.search(r'^ref: (refs/heads/[^\t\n]+)\tHEAD$', symbolic, re.MULTILINE)
         if not match or match[1] == f"refs/heads/{config['branch']}":
             raise Refused('Публикация в основную ветку запрещена или основная ветка недоступна.')
+        if config['branch'] in (config['baseBranch'], *config['readBranches'].values()):
+            raise Refused('Публикация в базовую ветку или ветку чтения запрещена.')
 
     @staticmethod
     def limit_import() -> None:
@@ -914,7 +974,12 @@ class HostPush:
             metadata = output(repo, 'cat-file', 'commit', commit)
             if AuditRules.blocking(strict.matches(metadata)):
                 raise Refused('Метаданные одного из коммитов не прошли проверку публикации.')
-        result = MirrorAudit(GitAuditRepository(repo, clean_env(), f'{old}..{new}'), strict).run()
+        # Подтверждения визуальной проверки проекта действуют и для push: только
+        # точная версия картинки по пути и SHA-256, только после чистой машинной проверки.
+        approvals_path = os.environ.get('GIT_HOST_VISUAL_APPROVALS')
+        approvals = VisualApprovals.load(Path(approvals_path), os.environ.get('GIT_HOST_STORE', '')) \
+            if approvals_path else frozenset()
+        result = MirrorAudit(GitAuditRepository(repo, clean_env(), f'{old}..{new}'), strict, approvals).run()
         if result['skipped'] or AuditRules.blocking([item['rule'] for item in result['findings']]):
             raise Refused('Полученные изменения не прошли проверку публикации.')
 
@@ -923,7 +988,7 @@ def main():
     commands = {'sync': sync, 'resolve': resolve, 'receive': receive}
     try:
         if len(sys.argv) == 2 and sys.argv[1] == 'host-locate':
-            host_locate()
+            HostLocate.run()
         elif len(sys.argv) == 2 and sys.argv[1] == 'host-check-write':
             if not load_config()['branch']:
                 raise Refused('Для публикации укажите разрешённую ветку записи.')
@@ -937,6 +1002,8 @@ def main():
         print(f'agent-docker: {refusal}', file=sys.stderr)
         if isinstance(refusal, UpstreamDenied):
             sys.exit(UpstreamDenied.EXIT_CODE)
+        if isinstance(refusal, MissingBranch):
+            sys.exit(MissingBranch.EXIT_CODE)
         if isinstance(refusal, UpstreamUnavailable) and refusal.tls:
             sys.exit(UpstreamUnavailable.TLS_EXIT_CODE)
         sys.exit(1)

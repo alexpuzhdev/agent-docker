@@ -21,7 +21,10 @@ unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GI
 real_git=$(command -v git)
 work=$(mktemp -d)
 cleanup() {
-    for pid in ${server_pid:-} ${proxy_pid:-} ${writer_pid:-} ${gateway_pid:-}; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+    # Обработчик публикации запускается в своей группе: vm-git-host-writer
+    # выполняет его в подоболочке через exec, завершать нужно всю группу.
+    if [[ -n ${writer_pid:-} ]]; then kill -- -"$writer_pid" 2>/dev/null; wait "$writer_pid" 2>/dev/null; fi
+    for pid in ${server_pid:-} ${proxy_pid:-} ${gateway_pid:-}; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -376,7 +379,11 @@ direct_state=$work/host-state
 mkdir -p "$direct_root/v2/host" "$direct_state/vm-05/git"
 cp "$source_root/.env.example" "$direct_root/"
 cp "$source_root/v2/manage.sh" "$mirror_script" "$direct_root/v2/"
-cp "$source_root/v2/host/git_audit.py" "$source_root/v2/host/git-push-worker.py" "$direct_root/v2/host/"
+# Хостовая часть аудита: git_audit.py загружает соседний audit_inspect.py
+# (разбор нетекстовых файлов в отдельном процессе).
+cp "$source_root/v2/host/git_audit.py" "$source_root/v2/host/audit_inspect.py" \
+    "$source_root/v2/host/git-push-worker.py" "$direct_root/v2/host/"
+named 'хостовый аудит загружается из копии стенда' python3 -B "$direct_root/v2/host/git_audit.py" --help
 if [[ $mirror_script != */git-mirror.py ]]; then cp "$mirror_script" "$direct_root/v2/git-mirror.py"; fi
 printf '2 1024 8\n' > "$direct_state/vm-05/resources"
 printf 'http://127.0.0.1:1\n' > "$direct_state/vm-05/upstream"
@@ -436,7 +443,7 @@ named 'журнал недоступен в истории' test -z "$(git -C "$
 echo '=== Публикация из гостя через хост ==='
 wire="$work/gateway-tmp"
 mkdir "$wire"
-env AGD_DROP_ACK_FILE="$work/drop-ack" VM=vm-05 V2_STATE_DIR="$direct_state" bash "$direct_root/v2/manage.sh" vm-git-host-writer >"$work/writer.log" 2>&1 &
+setsid env AGD_DROP_ACK_FILE="$work/drop-ack" VM=vm-05 V2_STATE_DIR="$direct_state" bash "$direct_root/v2/manage.sh" vm-git-host-writer >"$work/writer.log" 2>&1 &
 writer_pid=$!
 socket="$direct_state/vm-05/git-host-ipc/publish.sock"
 for _ in $(seq 1 30); do

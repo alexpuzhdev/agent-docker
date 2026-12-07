@@ -210,6 +210,16 @@ missing 'консоль не открывалась' 'console.py' "$work/docker.
 code=$(RESUME= target vm-session-direct-check 0)
 check 'на остановленной ВМ цель отказала' "$code" 1
 
+printf '== vm-task-relay: канал сервиса задач без новых портов ==\n'
+code=$(RESUME= target vm-task-relay 1)
+check 'цель завершилась успешно' "$code" 0
+contains 'байты идут на сокет прямого входа' '/guest/session.sock' "$work/docker.log"
+contains 'обмен через exec без tty' 'exec -T vm python3 -I -c' "$work/docker.log"
+missing 'ВМ не поднималась' ' up ' "$work/docker.log"
+missing 'консоль не открывалась' 'console.py' "$work/docker.log"
+code=$(RESUME= target vm-task-relay 0)
+check 'на остановленной ВМ цель отказала' "$code" 1
+
 printf '== vm-shell-check: читающая диагностика оболочки ==\n'
 code=$(RESUME= target vm-shell-check 1)
 check 'цель завершилась успешно' "$code" 0

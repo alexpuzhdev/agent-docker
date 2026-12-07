@@ -94,10 +94,13 @@ function publishedTarget(publishedRoot, alias) {
     return { root: path.join(publishedRoot, 'projects', entry.store), write: entry.write, project: alias };
 }
 
+// Имя ветки upstream: тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
+const branchPattern = /^(?!.*\.\.)(?!.*\.lock(?:\/|$))(?:[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?\/)*[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?$/;
+
 function isWritableBranch(branch) {
     return typeof branch === 'string' && branch.length <= 120 &&
         branch !== 'main' && branch !== 'master' &&
-        /^(?:[a-zA-Z0-9][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(branch);
+        branchPattern.test(branch);
 }
 
 function readBranches(config) {
@@ -108,7 +111,7 @@ function readBranches(config) {
     for (const [alias, branch] of Object.entries(branches)) {
         if (!/^[a-z][a-z0-9-]{0,31}$/.test(alias) || ['main', 'work'].includes(alias) ||
             typeof branch !== 'string' || branch.length > 120 ||
-            !/^(?:[a-zA-Z0-9][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(branch)) {
+            !branchPattern.test(branch)) {
             throw new Error('Некорректная конфигурация веток чтения.');
         }
     }

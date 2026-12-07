@@ -128,7 +128,7 @@ class ForgeHandler(http.server.BaseHTTPRequestHandler):
         repository = path.split('.git/', 1)[0].lstrip('/') if '.git/' in path else ''
         token = self.token()
         forge.log(repository, token, writing, self.command)
-        mode = forge.take_mode()
+        mode = forge.repository_modes.get(repository) or forge.take_mode()
         if mode == 'hang':
             forge.release.wait(120)
             self.close_connection = True
@@ -199,6 +199,8 @@ class FakeForge:
         self.lock = threading.Lock()
         self.mode = 'ok'
         self.mode_count = 0
+        # Режим отказа одного репозитория: остальные на том же сервере работают.
+        self.repository_modes: dict[str, str] = {}
         self.release = threading.Event()
         self.server = ForgeServer(self)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -224,6 +226,14 @@ class FakeForge:
                 self.release.set()
             else:
                 self.release.clear()
+
+    def set_repository_mode(self, repository: str, mode: str) -> None:
+        """error или deny только для одного репозитория; ok снимает режим."""
+        with self.lock:
+            if mode == 'ok':
+                self.repository_modes.pop(repository, None)
+            else:
+                self.repository_modes[repository] = mode
 
     def take_mode(self) -> str:
         with self.lock:

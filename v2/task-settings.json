@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 -I /usr/local/lib/atrice/task-hook.py"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 -I /usr/local/lib/atrice/task-hook.py"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 -I /usr/local/lib/atrice/task-hook.py"}]}],
+    "Notification": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 -I /usr/local/lib/atrice/task-hook.py"}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 -I /usr/local/lib/atrice/task-hook.py"}]}]
+  },
+  "permissions": {
+    "additionalDirectories": ["/var/lib/atrice/tasks"],
+    "allow": ["Read(//var/lib/atrice/tasks/**)", "Write(//var/lib/atrice/tasks/**)", "Edit(//var/lib/atrice/tasks/**)"]
+  }
+}

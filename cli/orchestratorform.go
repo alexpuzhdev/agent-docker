@@ -24,11 +24,14 @@ const (
 	orchestratorChat
 	orchestratorSave
 	orchestratorClear
+	// orchestratorProjects — проекты в ВМ, разрешённые чату.
+	orchestratorProjects
 	orchestratorCancel
 )
 
 var orchestratorFields = []orchestratorField{orchestratorURL, orchestratorModel, orchestratorCA, orchestratorKey,
-	orchestratorCheck, orchestratorProbe, orchestratorChat, orchestratorSave, orchestratorClear, orchestratorCancel}
+	orchestratorCheck, orchestratorProbe, orchestratorChat, orchestratorSave, orchestratorClear, orchestratorProjects,
+	orchestratorCancel}
 
 // formProbe — кнопка «Пробный запрос». События формы Git общие; новое
 // объявлено здесь, чтобы не менять файлы чужих форм.
@@ -36,6 +39,9 @@ const formProbe = formClear + 1
 
 // formChat — кнопка «Чат с моделью».
 const formChat = formClear + 2
+
+// formProjects — кнопка «Проекты в ВМ».
+const formProjects = formClear + 3
 
 // orchestratorForm — форма профиля. Новый ключ живёт только здесь и только
 // до сохранения или проверки; на экран выводится лишь признак, что он введён.
@@ -156,6 +162,8 @@ func (form orchestratorForm) confirm() (orchestratorForm, formEvent) {
 		return form, formSave
 	case orchestratorClear:
 		return form, formClear
+	case orchestratorProjects:
+		return form, formProjects
 	case orchestratorCancel:
 		return form, formCancel
 	}
@@ -259,11 +267,15 @@ func orchestratorScreen(root string, console streams) error {
 		case formProbe:
 			view = checkOrchestrator(view, console, true)
 		case formChat:
-			if err := chatScreen(view.store, view.feed, console); err != nil {
+			if err := chatScreen(root, view.store, view.feed, console); err != nil {
 				return err
 			}
 			if view.form.profile(view.saved) != view.saved || view.form.key.text() != "" {
 				view.notice = colors.muted("Чат шёл по сохранённому профилю: несохранённые изменения формы в нём не участвовали.")
+			}
+		case formProjects:
+			if err := projectsScreen(root, view.feed, console); err != nil {
+				return err
 			}
 		case formClear:
 			if view.keyState == keyMissing {
@@ -501,7 +513,7 @@ func renderOrchestratorScreen(view orchestratorView, width, height int) string {
 		field orchestratorField
 		label string
 	}{{orchestratorCheck, "Проверить ключ и модель"}, {orchestratorProbe, "Пробный запрос"}, {orchestratorChat, "Чат с моделью"}, {orchestratorSave, "Сохранить"},
-		{orchestratorClear, "Удалить ключ"}, {orchestratorCancel, "Отмена"}}
+		{orchestratorClear, "Удалить ключ"}, {orchestratorProjects, "Проекты в ВМ"}, {orchestratorCancel, "Отмена"}}
 	// Кнопки двумя рядами — действия с моделью и действия с профилем, а в
 	// узком окне по одной в строке: кнопка в фокусе не уходит за край.
 	var rows []string

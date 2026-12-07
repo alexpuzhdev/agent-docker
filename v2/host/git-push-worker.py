@@ -18,7 +18,7 @@ class PushRequest(socketserver.StreamRequestHandler):
 
     def handle(self) -> None:
         try:
-            self.wfile.write(b'ok\n' if self.publish() else b'failed\n')
+            self.wfile.write(self.publish())
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             try:
                 self.wfile.write(b'failed\n')
@@ -37,7 +37,16 @@ class PushRequest(socketserver.StreamRequestHandler):
         self.request.settimeout(seconds)
         return self.rfile.read1(size)
 
-    def publish(self) -> bool:
+    # Ответ хука: ok — записано и опубликовано; partial — запись в upstream
+    # подтверждена, но новая копия не опубликована (код задания 5); failed —
+    # ничего не записано или исход неизвестен.
+    REPLIES = {0: b'ok\n', 5: b'partial\n'}
+
+    def publish(self) -> bytes:
+        return self.REPLIES.get(self.receive(), b'failed\n')
+
+    def receive(self) -> int:
+        """Код задания публикации; -1 — запрос отклонён до запуска задания."""
         deadline = time.monotonic() + 30
         line = bytearray()
         for _ in range(1024):
@@ -45,53 +54,53 @@ class PushRequest(socketserver.StreamRequestHandler):
             if char == b'\n':
                 break
             if not char:
-                return False
+                return -1
             line += char
         else:
-            return False
+            return -1
         header = json.loads(line)
         base = {'generation', 'old', 'new', 'size'}
         if not isinstance(header, dict) or set(header) not in (base, base | {'project'}):
-            return False
+            return -1
         generation, old, new, size = (header[key] for key in ('generation', 'old', 'new', 'size'))
         # Проект каталога шлюз называет нейтральным алиасом. Право записи в
         # него хост проверяет заново, здесь проверяется только форма.
         project = header.get('project')
         if 'project' in header and (not isinstance(project, str) or not self.ALIAS.fullmatch(project)):
-            return False
+            return -1
         if not isinstance(generation, str) or not re.fullmatch(r'view-[a-zA-Z0-9]{10}', generation):
-            return False
+            return -1
         if not all(isinstance(oid, str) and re.fullmatch(r'[a-f0-9]{40}', oid) for oid in (old, new)):
-            return False
+            return -1
         if type(size) is not int or not 0 < size <= self.MAX_BYTES:
-            return False
+            return -1
         with tempfile.NamedTemporaryFile(dir=self.server.scratch) as pack:
             remaining = size
             while remaining:
                 data = self.read_request(min(remaining, 65536), deadline)
                 if not data:
-                    return False
+                    return -1
                 pack.write(data)
                 remaining -= len(data)
             if self.read_request(1, deadline):
-                return False
+                return -1
             pack.flush()
             if not self.server.slots.acquire(timeout=60):
-                return False
+                return -1
             try:
                 return self.run_job([*self.server.command, generation, old, new, pack.name,
                                      *([project] if project else [])])
             finally:
                 self.server.slots.release()
 
-    def run_job(self, command: list[str]) -> bool:
+    def run_job(self, command: list[str]) -> int:
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
             preexec_fn=self.limit_job,
         ) as process:
             self.server.track(process.pid, True)
             try:
-                return process.wait(timeout=520) == 0
+                return process.wait(timeout=520)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 try:
                     os.killpg(process.pid, signal.SIGKILL)

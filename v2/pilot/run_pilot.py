@@ -173,17 +173,150 @@ class PilotScenarioCheck:
         return all(checks.values()), checks
 
 
-def build_service(model_access, workers, audit, preapproved):
-    """Сервис пилота. Всё, что сервис не должен пропустить рабочим, — из провайдера модели."""
-    sessions = {session.id for session in workers.list_sessions()}
-    return OrchestratorService(
-        directory=workers, workers=workers, policy=AccessPolicy({PRINCIPAL: sessions}),
-        approvals=ApprovalGate(preapproved_sessions=sessions if preapproved else ()), audit=audit,
-        sensitive=SensitiveText(model_access.sensitive_fragments()))
+class PilotCommand:
+    """Командная строка пилота: demo и probe."""
 
+    @staticmethod
+    def build_service(model_access, workers, audit, preapproved):
+        """Сервис пилота. Всё, что сервис не должен пропустить рабочим, — из провайдера модели."""
+        sessions = {session.id for session in workers.list_sessions()}
+        return OrchestratorService(
+            directory=workers, workers=workers, policy=AccessPolicy({PRINCIPAL: sessions}),
+            approvals=ApprovalGate(preapproved_sessions=sessions if preapproved else ()), audit=audit,
+            sensitive=SensitiveText(model_access.sensitive_fragments()))
 
-def say(event, detail):
-    print('  [%s] %s' % (event, detail), flush=True)
+    @staticmethod
+    def say(event, detail):
+        print('  [%s] %s' % (event, detail), flush=True)
+
+    @staticmethod
+    def settings_from(arguments):
+        """Настройки: файл --settings, поверх — аргументы командной строки."""
+        settings = ProviderSettings.from_file(arguments.settings) if arguments.settings else ProviderSettings()
+        overrides = {'provider': arguments.provider, 'base_url': arguments.base_url, 'model': arguments.model,
+                     'api_key_file': arguments.api_key_file, 'api_key_env': arguments.api_key_env,
+                     'credentials_file': arguments.credentials_file, 'ca_file': arguments.ca_file,
+                     'structured_output': arguments.structured_output, 'context_tokens': arguments.num_ctx,
+                     'timeout': arguments.timeout}
+        if arguments.ollama_url:
+            # Прежний флаг первой версии пилота.
+            overrides.update(base_url=arguments.ollama_url, provider=arguments.provider or 'ollama')
+        return settings.merged(overrides)
+
+    @staticmethod
+    def command_demo(arguments):
+        workspace = Path(tempfile.mkdtemp(prefix='atrice-pilot-'))
+        settings = PilotCommand.settings_from(arguments)
+        stand = None
+        if settings.base_url:
+            provider = settings.build_provider()
+        else:
+            stand = FakeModelStand(settings.provider, arguments.fake_mode, arguments.fake_tls, workspace)
+            provider = stand.chat_provider(settings.model)
+            if settings.provider == 'litellm':
+                provider.structured = settings.structured_output
+            print('Подставной %s: %s (режим %s)' % (settings.provider, stand.url, arguments.fake_mode))
+        print('Провайдер %s, модель %s' % (provider.name, provider.model))
+
+        workers = FakeWorkerPool()
+        audit = AuditLog(arguments.audit or workspace / 'audit.jsonl')
+        service = PilotCommand.build_service(provider, workers, audit, preapproved=(arguments.approve == 'preapproved'))
+        console = OperatorConsole(service, 'operator').start() if arguments.approve == 'prompt' else None
+        token = secrets.token_urlsafe(24)
+        mcp = McpToolServer(service, {token: PRINCIPAL}).start()
+        # Модель (LiteLLM или Ollama) не должна получить ни адреса, ни токена MCP Atrice.
+        provider.forbid_in_requests([mcp.url, token])
+        client = McpToolClient(mcp.url, token)
+        initialized = client.initialize()
+        print('MCP Streamable HTTP: %s, протокол %s, инструменты: %s' % (
+            mcp.url, initialized['protocolVersion'], ', '.join(tool['name'] for tool in client.list_tools())))
+
+        loop = OrchestratorLoop(provider, client, mode=arguments.mode, loosen_format=arguments.loosen_format,
+                                observer=PilotCommand.say)
+        started = time.monotonic()
+        try:
+            report = loop.run(arguments.task, arguments.revision)
+        except ProviderError as error:
+            # Отказ модели (401, сеть, TLS) — итог запуска, а не трассировка.
+            # Текст ошибки уже очищен от секретов транспортом.
+            report = RunReport(mode=arguments.mode, stopped='provider-error %s: %s' % (error.status, error.message))
+        finally:
+            client.close()
+            workers.close()
+            if console:
+                console.stop()
+            mcp.stop()
+            if stand:
+                stand.stop()
+        passed, checks = PilotScenarioCheck(service, workers, provider, arguments.expect_session,
+                                            model_requests=stand.fake.requests if stand else None,
+                                            mcp_fragments=[mcp.url, token]).verdict()
+        print(json.dumps({'passed': passed, 'provider': provider.name, 'model': provider.model, 'mode': report.mode,
+                          'deviations': report.deviations, 'stopped': report.stopped or None,
+                          'model_turns': report.model_turns, 'seconds': round(time.monotonic() - started, 1),
+                          'checks': checks, 'final': report.final, 'audit': str(audit.path)},
+                         ensure_ascii=False, indent=2))
+        return 0 if passed else 1
+
+    @staticmethod
+    def command_probe(arguments):
+        settings = PilotCommand.settings_from(arguments)
+        provider = settings.build_provider()
+        print('Проверка %s (%s), модель %s' % (provider.endpoint.host, provider.name, provider.model))
+        probe_class = LiteLLMProbe if provider.name == 'litellm' else OllamaProbe
+        probe = probe_class(provider.endpoint, provider.model)
+        passed = probe.run()
+        print(json.dumps({'provider': provider.name, 'model': provider.model, 'passed': passed,
+                          'results': probe.results}, ensure_ascii=False, indent=2))
+        return 0 if passed else 1
+
+    @staticmethod
+    def parser():
+        root = argparse.ArgumentParser(prog='python3 -m pilot.run_pilot')
+        commands = root.add_subparsers(dest='command', required=True)
+        for name in ('probe', 'demo'):
+            command = commands.add_parser(name)
+            command.add_argument('--settings', help='файл настроек JSON без секретов')
+            command.add_argument('--provider', choices=PROVIDERS, help='litellm (основной) или ollama (запасной)')
+            command.add_argument('--base-url', help='LiteLLM: https://host[/префикс]/v1; Ollama: apiBase')
+            command.add_argument('--ollama-url', help=argparse.SUPPRESS)
+            command.add_argument('--model', help='имя модели (для LiteLLM — имя в LiteLLM)')
+            command.add_argument('--api-key-file', help='LiteLLM: файл с ключом, chmod 600')
+            command.add_argument('--api-key-env', help='LiteLLM: переменная окружения с ключом')
+            command.add_argument('--credentials-file', help='Ollama: файл user:password, chmod 600')
+            command.add_argument('--ca-file', help='доверенная цепочка УЦ в PEM, если её нет в системе')
+            command.add_argument('--structured-output', choices=('json_schema', 'json_object', 'prompt'),
+                                 help='LiteLLM: с какого вида структурированного ответа начинать')
+            command.add_argument('--num-ctx', type=int, help='Ollama: options.num_ctx')
+            command.add_argument('--timeout', type=int, help='тайм-аут запроса к модели, с')
+        demo = commands.choices['demo']
+        demo.add_argument('--mode', choices=('auto', 'tools', 'schema'), default='auto')
+        demo.add_argument('--fake-mode', default='tools',
+                          choices=('tools', 'no-tools', 'text-tool-calls', 'repeat-assign', 'no-tools-json-object',
+                                   'no-tools-no-structured', 'models-forbidden', 'schema-via-tools',
+                                   'parallel-calls'),
+                          help='поведение подставного endpoint (после repeat-assign — только litellm)')
+        demo.add_argument('--fake-tls', action='store_true', help='подставной endpoint по HTTPS с временным УЦ')
+        demo.add_argument('--approve', choices=('preapproved', 'prompt'), default='prompt',
+                          help='preapproved — оператор заранее одобряет две тестовые сессии')
+        demo.add_argument('--loosen-format', action='store_true',
+                          help='схема без pattern/maxLength для модели, проверка ответа остаётся полной')
+        demo.add_argument('--task', default=DEFAULT_TASK)
+        demo.add_argument('--revision', default=DEFAULT_REVISION)
+        demo.add_argument('--expect-session', default='pilot-tests', choices=('pilot-docs', 'pilot-tests'))
+        demo.add_argument('--audit', help='путь журнала аудита (по умолчанию во временном каталоге)')
+        return root
+
+    @staticmethod
+    def run(argv=None):
+        arguments = PilotCommand.parser().parse_args(argv)
+        try:
+            if arguments.command == 'probe':
+                return PilotCommand.command_probe(arguments)
+            return PilotCommand.command_demo(arguments)
+        except (SettingsError, PermissionError, FileNotFoundError) as problem:
+            print('Ошибка настроек: %s' % problem, file=sys.stderr)
+            return 2
 
 
 class FakeModelStand:
@@ -217,75 +350,6 @@ class FakeModelStand:
 
     def stop(self):
         self.fake.stop()
-
-
-def settings_from(arguments):
-    """Настройки: файл --settings, поверх — аргументы командной строки."""
-    settings = ProviderSettings.from_file(arguments.settings) if arguments.settings else ProviderSettings()
-    overrides = {'provider': arguments.provider, 'base_url': arguments.base_url, 'model': arguments.model,
-                 'api_key_file': arguments.api_key_file, 'api_key_env': arguments.api_key_env,
-                 'credentials_file': arguments.credentials_file, 'ca_file': arguments.ca_file,
-                 'structured_output': arguments.structured_output, 'context_tokens': arguments.num_ctx,
-                 'timeout': arguments.timeout}
-    if arguments.ollama_url:
-        # Прежний флаг первой версии пилота.
-        overrides.update(base_url=arguments.ollama_url, provider=arguments.provider or 'ollama')
-    return settings.merged(overrides)
-
-
-def command_demo(arguments):
-    workspace = Path(tempfile.mkdtemp(prefix='atrice-pilot-'))
-    settings = settings_from(arguments)
-    stand = None
-    if settings.base_url:
-        provider = settings.build_provider()
-    else:
-        stand = FakeModelStand(settings.provider, arguments.fake_mode, arguments.fake_tls, workspace)
-        provider = stand.chat_provider(settings.model)
-        if settings.provider == 'litellm':
-            provider.structured = settings.structured_output
-        print('Подставной %s: %s (режим %s)' % (settings.provider, stand.url, arguments.fake_mode))
-    print('Провайдер %s, модель %s' % (provider.name, provider.model))
-
-    workers = FakeWorkerPool()
-    audit = AuditLog(arguments.audit or workspace / 'audit.jsonl')
-    service = build_service(provider, workers, audit, preapproved=(arguments.approve == 'preapproved'))
-    console = OperatorConsole(service, 'operator').start() if arguments.approve == 'prompt' else None
-    token = secrets.token_urlsafe(24)
-    mcp = McpToolServer(service, {token: PRINCIPAL}).start()
-    # Модель (LiteLLM или Ollama) не должна получить ни адреса, ни токена MCP Atrice.
-    provider.forbid_in_requests([mcp.url, token])
-    client = McpToolClient(mcp.url, token)
-    initialized = client.initialize()
-    print('MCP Streamable HTTP: %s, протокол %s, инструменты: %s' % (
-        mcp.url, initialized['protocolVersion'], ', '.join(tool['name'] for tool in client.list_tools())))
-
-    loop = OrchestratorLoop(provider, client, mode=arguments.mode, loosen_format=arguments.loosen_format,
-                            observer=say)
-    started = time.monotonic()
-    try:
-        report = loop.run(arguments.task, arguments.revision)
-    except ProviderError as error:
-        # Отказ модели (401, сеть, TLS) — итог запуска, а не трассировка.
-        # Текст ошибки уже очищен от секретов транспортом.
-        report = RunReport(mode=arguments.mode, stopped='provider-error %s: %s' % (error.status, error.message))
-    finally:
-        client.close()
-        workers.close()
-        if console:
-            console.stop()
-        mcp.stop()
-        if stand:
-            stand.stop()
-    passed, checks = PilotScenarioCheck(service, workers, provider, arguments.expect_session,
-                                        model_requests=stand.fake.requests if stand else None,
-                                        mcp_fragments=[mcp.url, token]).verdict()
-    print(json.dumps({'passed': passed, 'provider': provider.name, 'model': provider.model, 'mode': report.mode,
-                      'deviations': report.deviations, 'stopped': report.stopped or None,
-                      'model_turns': report.model_turns, 'seconds': round(time.monotonic() - started, 1),
-                      'checks': checks, 'final': report.final, 'audit': str(audit.path)},
-                     ensure_ascii=False, indent=2))
-    return 0 if passed else 1
 
 
 class ProbeRecorder:
@@ -460,65 +524,13 @@ class LiteLLMProbe(ProbeRecorder):
         return self.verdict(('chat',), ('tools_roundtrip', 'structured_fallback'))
 
 
-def command_probe(arguments):
-    settings = settings_from(arguments)
-    provider = settings.build_provider()
-    print('Проверка %s (%s), модель %s' % (provider.endpoint.host, provider.name, provider.model))
-    probe_class = LiteLLMProbe if provider.name == 'litellm' else OllamaProbe
-    probe = probe_class(provider.endpoint, provider.model)
-    passed = probe.run()
-    print(json.dumps({'provider': provider.name, 'model': provider.model, 'passed': passed,
-                      'results': probe.results}, ensure_ascii=False, indent=2))
-    return 0 if passed else 1
+# Прежнее имя сборки сервиса (его импортируют тесты).
+build_service = PilotCommand.build_service
 
 
-def parser():
-    root = argparse.ArgumentParser(prog='python3 -m pilot.run_pilot')
-    commands = root.add_subparsers(dest='command', required=True)
-    for name in ('probe', 'demo'):
-        command = commands.add_parser(name)
-        command.add_argument('--settings', help='файл настроек JSON без секретов')
-        command.add_argument('--provider', choices=PROVIDERS, help='litellm (основной) или ollama (запасной)')
-        command.add_argument('--base-url', help='LiteLLM: https://host[/префикс]/v1; Ollama: apiBase')
-        command.add_argument('--ollama-url', help=argparse.SUPPRESS)
-        command.add_argument('--model', help='имя модели (для LiteLLM — имя в LiteLLM)')
-        command.add_argument('--api-key-file', help='LiteLLM: файл с ключом, chmod 600')
-        command.add_argument('--api-key-env', help='LiteLLM: переменная окружения с ключом')
-        command.add_argument('--credentials-file', help='Ollama: файл user:password, chmod 600')
-        command.add_argument('--ca-file', help='доверенная цепочка УЦ в PEM, если её нет в системе')
-        command.add_argument('--structured-output', choices=('json_schema', 'json_object', 'prompt'),
-                             help='LiteLLM: с какого вида структурированного ответа начинать')
-        command.add_argument('--num-ctx', type=int, help='Ollama: options.num_ctx')
-        command.add_argument('--timeout', type=int, help='тайм-аут запроса к модели, с')
-    demo = commands.choices['demo']
-    demo.add_argument('--mode', choices=('auto', 'tools', 'schema'), default='auto')
-    demo.add_argument('--fake-mode', default='tools',
-                      choices=('tools', 'no-tools', 'text-tool-calls', 'repeat-assign', 'no-tools-json-object',
-                               'no-tools-no-structured', 'models-forbidden', 'schema-via-tools',
-                               'parallel-calls'),
-                      help='поведение подставного endpoint (после repeat-assign — только litellm)')
-    demo.add_argument('--fake-tls', action='store_true', help='подставной endpoint по HTTPS с временным УЦ')
-    demo.add_argument('--approve', choices=('preapproved', 'prompt'), default='prompt',
-                      help='preapproved — оператор заранее одобряет две тестовые сессии')
-    demo.add_argument('--loosen-format', action='store_true',
-                      help='схема без pattern/maxLength для модели, проверка ответа остаётся полной')
-    demo.add_argument('--task', default=DEFAULT_TASK)
-    demo.add_argument('--revision', default=DEFAULT_REVISION)
-    demo.add_argument('--expect-session', default='pilot-tests', choices=('pilot-docs', 'pilot-tests'))
-    demo.add_argument('--audit', help='путь журнала аудита (по умолчанию во временном каталоге)')
-    return root
-
-
-def main(argv=None):
-    arguments = parser().parse_args(argv)
-    try:
-        if arguments.command == 'probe':
-            return command_probe(arguments)
-        return command_demo(arguments)
-    except (SettingsError, PermissionError, FileNotFoundError) as problem:
-        print('Ошибка настроек: %s' % problem, file=sys.stderr)
-        return 2
+# Прежнее имя точки входа: run_pilot.main(argv) вызывают тесты пилота.
+main = PilotCommand.run
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(PilotCommand.run())

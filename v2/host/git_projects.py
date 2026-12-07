@@ -31,6 +31,7 @@ authorize-receive, has-writable.
 
 import argparse
 import fcntl
+import getpass
 import hashlib
 import importlib.util
 import json
@@ -50,6 +51,15 @@ from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlsplit
 
+# Соседний модуль аудита. Пакетный импорт (from v2.host import git_projects)
+# берёт его относительно пакета; запуск файлом (manage.sh) и импорт с
+# каталогом v2/host в sys.path — по имени модуля. Цикла импорта нет:
+# git_audit не импортирует каталог проектов.
+try:
+    from . import git_audit
+except ImportError:
+    import git_audit
+
 V2 = Path(__file__).resolve().parents[1]
 GUEST_BASE = 'http://git.agent-docker.test'
 
@@ -65,6 +75,8 @@ class MirrorEngine:
 
     @classmethod
     def module(cls) -> ModuleType:
+        """git-mirror.py загружается по пути файла (дефис в имени) и лениво:
+        при загрузке движок читает переменные окружения зеркала."""
         if cls._module is None:
             if str(V2) not in sys.path:
                 sys.path.insert(0, str(V2))
@@ -91,10 +103,8 @@ class MirrorEngine:
 
     @classmethod
     def validate_audit(cls, text: str, settings: dict[str, object]) -> None:
-        cls.module()
-        from host.git_audit import AuditRules
         try:
-            AuditRules.load(json.loads(text), settings)
+            git_audit.AuditRules.load(json.loads(text), settings)
         except ValueError as error:
             raise SettingsRefused(f'Правила аудита отклонены: {error}') from error
 
@@ -105,7 +115,10 @@ class Project:
 
     ALIAS = re.compile(r'[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?')
     STORE = re.compile(r'[0-9a-f]{16}')
-    BRANCH = re.compile(r'(?:[a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*')
+    # Тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
+    BRANCH = re.compile(r'(?!.*\.\.)(?!.*\.lock(?:/|$))'
+                        r'(?:[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?/)*'
+                        r'[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?')
     LEGACY_ALIAS = 'project'
     PROVIDER_WORDS = ('github', 'gitlab')
     GENERIC_HOST_LABELS = frozenset({'com', 'org', 'net', 'www', 'io', 'dev', 'app', 'ru', 'invalid', 'test',
@@ -129,7 +142,7 @@ class Project:
     @classmethod
     def settings_from_request(cls, request: dict[str, object], token: str) -> dict[str, object]:
         """Переводит запрос интерфейса в формат repository.json прежнего режима."""
-        allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches'}
+        allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches', 'baseBranch'}
         if set(request) - allowed:
             raise SettingsRefused('Разрешены поля: ' + ', '.join(sorted(allowed)) + '.')
         provider = request.get('provider', 'github')
@@ -138,6 +151,9 @@ class Project:
         write = request.get('write', False)
         branch = request.get('writeBranch', '') or ''
         reads = request.get('readBranches', {}) or {}
+        base = request.get('baseBranch') or None
+        if base is not None and (not isinstance(base, str) or len(base) > 120 or not cls.BRANCH.fullmatch(base)):
+            raise SettingsRefused('Базовая ветка пишется как в репозитории, например test или release/1.0.')
         if provider == 'github':
             if origin not in (None, '', 'https://github.com'):
                 raise SettingsRefused('Адрес сервера задаётся только для GitLab.')
@@ -153,6 +169,8 @@ class Project:
         if write and (not isinstance(branch, str) or len(branch) > 120 or branch in ('main', 'master') or
                       not cls.BRANCH.fullmatch(branch)):
             raise SettingsRefused('Для записи укажите отдельную ветку, например agent/task. main и master запрещены.')
+        if write and isinstance(reads, dict) and (branch == base or branch in reads.values()):
+            raise SettingsRefused('Ветка записи не может совпадать с базовой веткой или веткой чтения.')
         settings: dict[str, object] = {
             'provider': provider, 'origin': origin,
             ('project' if provider == 'gitlab' else 'repository'): repository,
@@ -160,6 +178,8 @@ class Project:
         }
         if reads:
             settings['readBranches'] = reads
+        if base is not None:
+            settings['baseBranch'] = base
         MirrorEngine.validate(settings)
         return settings
 
@@ -211,7 +231,8 @@ class Project:
         return {
             'alias': self.alias, 'provider': self.provider, 'origin': self.origin, 'repository': self.repository,
             'write': self.writable, 'writeBranch': self.settings.get('writeBranch') if self.writable else '',
-            'readBranches': reads, 'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
+            'readBranches': reads, 'baseBranch': self.settings.get('baseBranch', ''),
+            'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
         }
 
     def saved(self) -> dict[str, object]:
@@ -231,7 +252,7 @@ class StoreStatus:
     STATES = ('pending', 'ok', 'stale', 'failed', 'revoked')
     # Причина последней неудачи: сеть или ответ 5xx, тайм-аут, проверка
     # сертификата, подтверждённый отказ провайдера, шаг публикации на хосте.
-    REASONS = ('', 'network', 'timeout', 'tls', 'denied', 'publish')
+    REASONS = ('', 'network', 'timeout', 'tls', 'denied', 'publish', 'branch')
 
     state: str = 'pending'
     view_digest: str = ''
@@ -374,7 +395,7 @@ class ProjectCatalog:
     LIMIT = 16
     VERSION = 1
     VIEW = re.compile(r'view-[a-zA-Z0-9]{10}')
-    RULE_FILES = ('filter-rules.json', 'audit-rules.json', 'filter-required', 'ca.pem')
+    RULE_FILES = ('filter-rules.json', 'audit-rules.json', 'filter-required', 'ca.pem', 'visual-approvals.json')
 
     def __init__(self, vm_state: Path) -> None:
         self.vm_state = vm_state
@@ -458,7 +479,7 @@ class ProjectCatalog:
         visible.setdefault('origin', 'https://github.com')
         visible.setdefault('readBranches', {})
         rules = {}
-        for name in ('filter-rules.json', 'audit-rules.json', 'ca.pem'):
+        for name in ('filter-rules.json', 'audit-rules.json', 'ca.pem', 'visual-approvals.json'):
             path = self.store_private(store) / name
             rules[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ''
         visible['rules'] = rules
@@ -507,7 +528,7 @@ class ProjectCatalog:
             renamed = request.pop('alias', None)
             current = project.summary()
             merged = {key: current[key] for key in ('provider', 'origin', 'repository', 'write', 'writeBranch',
-                                                    'readBranches')}
+                                                    'readBranches', 'baseBranch')}
             if request.get('provider') == 'github' and 'origin' not in request:
                 merged['origin'] = None
             merged.update(request)
@@ -548,6 +569,145 @@ class ProjectCatalog:
                     name = 'audit-rules.json'
                 os.replace(draft, private / name)
             self.publish()
+
+    # Подтверждение визуальной проверки.
+
+    VISUAL_FILE = 'visual-approvals.json'
+    VISUAL_REQUEST = frozenset({'path', 'sha256', 'part', 'partSha256', 'note'})
+
+    def visual_state(self, store: str) -> dict[str, object]:
+        """Строгий разбор подтверждений проекта; повреждённый файл не изменяется."""
+        path = self.store_private(store) / self.VISUAL_FILE
+        approvals = git_audit.VisualApprovals
+        if not path.exists():
+            return approvals.empty()
+        try:
+            return approvals.parse(path.read_bytes(), store)
+        except ValueError as error:
+            raise SettingsRefused(f'Файл подтверждений проекта повреждён: {error} Исправьте или удалите его '
+                                  'вручную; до этого публикация отклоняется.') from None
+
+    def visual_pending(self, store: str) -> list[dict[str, object]]:
+        """Картинки, которые последний аудит кандидата остановил на visual-review.
+        Только идентификаторы, без содержимого."""
+        report_path = self.store_private(store) / 'audit-candidate.json'
+        try:
+            report = json.loads(report_path.read_text())
+        except (OSError, ValueError):
+            raise SettingsRefused('Отчёта аудита нет: сначала выполните синхронизацию проекта.') from None
+        if not isinstance(report, dict) or not isinstance(report.get('skipped'), list):
+            raise SettingsRefused('Отчёт аудита повреждён: повторите синхронизацию проекта.')
+        grouped: dict[tuple[str, str, str, str], dict[str, object]] = {}
+        for item in report['skipped']:
+            if not isinstance(item, dict) or item.get('reason') != 'visual-review' or 'sha256' not in item:
+                continue
+            key = (str(item['path']), str(item['sha256']), str(item['part']), str(item['partSha256']))
+            entry = grouped.setdefault(key, {
+                'path': key[0], 'sha256': key[1], 'part': key[2], 'partSha256': key[3],
+                'object': item.get('object'), 'kind': item.get('kind'), 'approvable': bool(item.get('approvable')),
+                'atTip': bool(item.get('atTip')), 'referencedBy': item.get('referencedBy', []), 'commits': []})
+            entry['approvable'] = bool(entry['approvable']) and bool(item.get('approvable'))
+            entry['commits'].append(item.get('commit'))  # type: ignore[union-attr]
+        return list(grouped.values())
+
+    @staticmethod
+    def operator() -> str:
+        name = os.environ.get('ATRICE_OPERATOR') or getpass.getuser()
+        if not name or len(name) > 100 or not name.isprintable():
+            raise SettingsRefused('Не удалось определить оператора: задайте ATRICE_OPERATOR.')
+        return name
+
+    def visual_request(self, request: dict[str, object]) -> tuple[tuple[str, str, str, str], str]:
+        if set(request) != self.VISUAL_REQUEST:
+            raise SettingsRefused('Ожидаются поля: ' + ', '.join(sorted(self.VISUAL_REQUEST)) + '.')
+        if not all(isinstance(request[name], str) and request[name] for name in self.VISUAL_REQUEST):
+            raise SettingsRefused('Все поля подтверждения — непустые строки.')
+        note = str(request['note'])
+        if len(note) > 500 or not note.isprintable():
+            raise SettingsRefused('Заметка: до 500 печатных символов.')
+        return (str(request['path']), str(request['sha256']), str(request['part']), str(request['partSha256'])), note
+
+    def visual_list(self, alias: str) -> dict[str, object]:
+        store = self.store_of(alias)
+        with AtomicFile.locked(self.store_private(store) / 'publish.lock'):
+            state = self.visual_state(store)
+            pending = self.visual_pending(store)
+        return {'pending': pending, 'approvals': state['approvals'], 'decisions': state['decisions']}
+
+    def visual_decide(self, alias: str, action: str, request: dict[str, object]) -> None:
+        """approve — только версия из последнего отчёта аудита, у которой машинная
+        проверка чиста (approvable); revoke — только существующее подтверждение.
+        Изменение подтверждений снимает проект с выдачи до повторного аудита."""
+        store = self.store_of(alias)
+        private = self.store_private(store)
+        key, note = self.visual_request(request)
+        operator = self.operator()
+        approvals = git_audit.VisualApprovals
+        with AtomicFile.locked(private / 'publish.lock'):
+            self.project_of_store(store)
+            state = self.visual_state(store)
+            current = {approvals.key(item): item for item in state['approvals']}  # type: ignore[union-attr]
+            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            record = {'store': store, 'path': key[0], 'sha256': key[1], 'part': key[2], 'partSha256': key[3],
+                      'reason': 'visual-review'}
+            if action == 'approve':
+                if key in current:
+                    raise SettingsRefused('Эта версия уже подтверждена.')
+                pending = {(item['path'], item['sha256'], item['part'], item['partSha256']): item
+                           for item in self.visual_pending(store)}
+                if key not in pending:
+                    raise SettingsRefused('Такой версии нет среди ожидающих визуальной проверки в последнем отчёте '
+                                          'аудита. Повторите синхронизацию и проверьте путь, SHA-256 и часть.')
+                if not pending[key]['approvable']:
+                    raise SettingsRefused('У этой версии есть блокирующие находки или другие пропуски проверки: '
+                                          'подтверждение невозможно.')
+                approval = {**record, 'approvedAt': now, 'operator': operator, 'note': note}
+                state['approvals'].append(approval)  # type: ignore[union-attr]
+            else:
+                if key not in current:
+                    raise SettingsRefused('Такого подтверждения нет.')
+                state['approvals'].remove(current[key])  # type: ignore[union-attr]
+            decision = {**record, 'action': action, 'at': now, 'operator': operator, 'note': note}
+            state['decisions'].append(decision)  # type: ignore[union-attr]
+            approvals.parse(json.dumps(state).encode(), store)
+            AtomicFile.write_json(private / self.VISUAL_FILE, state)
+            self.publish()
+
+    def visual_extract(self, alias: str, request: dict[str, object]) -> bytes:
+        """Байты картинки для просмотра оператором на хосте: только версия из
+        отчёта аудита, с проверкой SHA-256 файла и части."""
+        fields = {'path', 'sha256', 'part', 'partSha256'}
+        if set(request) != fields or not all(isinstance(request[name], str) for name in fields):
+            raise SettingsRefused('Ожидаются поля: ' + ', '.join(sorted(fields)) + '.')
+        store = self.store_of(alias)
+        private = self.store_private(store)
+        key = (str(request['path']), str(request['sha256']), str(request['part']), str(request['partSha256']))
+        with AtomicFile.locked(private / 'publish.lock'):
+            saved = self.visual_state(store)['approvals']
+            approved = {git_audit.VisualApprovals.key(item) for item in saved}  # type: ignore[union-attr]
+            pending = {(item['path'], item['sha256'], item['part'], item['partSha256']): item
+                       for item in self.visual_pending(store)}
+            if key not in pending and key not in approved:
+                raise SettingsRefused('Такой версии нет в последнем отчёте аудита и среди подтверждений.')
+            data = None
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GIT_CONFIG_NOSYSTEM': '1',
+                   'GIT_CONFIG_GLOBAL': os.devnull}
+            objects = [str(pending[key]['object'])] if key in pending else []
+            for clean in sorted((private / 'engine').glob('mirrors/*/clean.git')):
+                for oid in objects or []:
+                    result = subprocess.run(['git', '-C', str(clean), 'cat-file', 'blob', oid], env=env,
+                                            capture_output=True, timeout=60)
+                    if result.returncode == 0 and len(result.stdout) <= git_audit.MAX_BINARY_BYTES:
+                        data = result.stdout
+                        break
+                if data is not None:
+                    break
+            if data is None or hashlib.sha256(data).hexdigest() != key[1]:
+                raise SettingsRefused('Версия файла не найдена в зеркале проекта или изменилась.')
+            part = git_audit.INSPECT.BlobInspector.extract_part(data, key[2])  # type: ignore[attr-defined]
+            if part is None or hashlib.sha256(part).hexdigest() != key[3]:
+                raise SettingsRefused('Часть файла не найдена или её содержимое не совпадает с отчётом.')
+            return part
 
     def set_ca(self, alias: str, action: str, text: str) -> None:
         """Доверенный CA свой у каждого проекта и входит в отпечаток снимка."""
@@ -1010,6 +1170,9 @@ class ProjectCommand:
         authorize = commands.add_parser('authorize-receive')
         authorize.add_argument('store')
         authorize.add_argument('alias')
+        visual = commands.add_parser('visual')
+        visual.add_argument('alias')
+        visual.add_argument('action', choices=('list', 'approve', 'revoke', 'extract'))
         commands.add_parser('has-writable')
         commands.add_parser('enable')
         commands.add_parser('disable')
@@ -1078,6 +1241,13 @@ class ProjectCommand:
             print(catalog.store_of(arguments.alias))
         elif command == 'authorize-receive':
             catalog.authorize_receive(arguments.store, arguments.alias)
+        elif command == 'visual':
+            if arguments.action == 'list':
+                print(json.dumps(catalog.visual_list(arguments.alias), ensure_ascii=False, indent=2))
+            elif arguments.action == 'extract':
+                sys.stdout.buffer.write(catalog.visual_extract(arguments.alias, self.read_request()))
+            else:
+                catalog.visual_decide(arguments.alias, arguments.action, self.read_request())
         elif command == 'has-writable':
             if not any(project.writable for project in catalog.load()):
                 raise SettingsRefused('Ни в одном проекте не задана ветка записи.')

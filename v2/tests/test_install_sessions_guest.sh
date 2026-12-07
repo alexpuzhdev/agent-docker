@@ -276,5 +276,21 @@ run_direct --check --root "$direct" --with-direct
 named 'без службы проверка с флагом отказывает' test "$status" -eq 1
 named 'названа отсутствующая служба' has "$output" 'session-responder.py'
 
+# Поручения задач: три файла сверх прямого входа, настройки пользователя Claude не тронуты.
+tasks=$(fresh_guest)
+run_direct --install --root "$tasks" --with-tasks
+named 'установка с поручениями прошла' test "$status" -eq 0
+named 'хук состояния записан' test -x "$tasks/usr/local/lib/atrice/task-hook.py"
+named 'настройки управляемых сессий записаны' test -f "$tasks/usr/local/lib/atrice/task-settings.json"
+named 'каталоги поручений описаны tmpfiles' grep -qF '/var/lib/atrice/tasks' "$tasks/usr/lib/tmpfiles.d/atrice-tasks.conf"
+named 'поручения включают прямой вход' test -f "$tasks/usr/local/lib/atrice/session-responder.py"
+named 'служба может писать поручения' grep -qF 'ReadWritePaths=-/var/lib/atrice/tasks' "$tasks/etc/systemd/system/atrice-session.service"
+named 'файлов ровно двенадцать' test "$(find "$tasks" -type f | wc -l)" -eq 12
+named 'настройки пользователя Claude не созданы' test ! -e "$tasks/home/agent/.claude/settings.json"
+run_direct --check --root "$tasks" --with-tasks
+named 'проверка с поручениями довольна' test "$status" -eq 0
+run_direct --check --root "$with" --with-tasks
+named 'без поручений проверка с флагом отказывает' test "$status" -eq 1
+
 printf '=== Итог: неудачных проверок %s ===\n' "$failures"
 test "$failures" -eq 0

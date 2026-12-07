@@ -175,16 +175,22 @@ class ToolCatalog:
 
 
 class ActionParser:
-    """Разбор хода модели в режиме без tools: format = ACTION_SCHEMA."""
+    """Разбор хода модели в режиме без tools: format = ACTION_SCHEMA.
 
-    def __init__(self):
-        self.validator = RestrictedSchema(ACTION_SCHEMA)
+    Схема и поля действий по умолчанию — пилотные; другой контракт (taskd)
+    передаёт свои.
+    """
+
+    def __init__(self, schema=None, required=None, allowed=None):
+        self.validator = RestrictedSchema(schema or ACTION_SCHEMA)
+        self.required = required or ACTION_REQUIRED
+        self.allowed = allowed or ACTION_ALLOWED
 
     def parse(self, value):
         self.validator.validate(value)
         action = value['action']
-        missing = [name for name in ACTION_REQUIRED[action] if name not in value]
-        extra = [name for name in value if name != 'action' and name not in ACTION_ALLOWED[action]]
+        missing = [name for name in self.required[action] if name not in value]
+        extra = [name for name in value if name != 'action' and name not in self.allowed[action]]
         if missing or extra:
             raise SchemaViolation('action=%s: нет полей %s, лишние поля %s' % (action, missing, extra))
         return action, {name: item for name, item in value.items() if name != 'action'}

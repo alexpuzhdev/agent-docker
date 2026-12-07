@@ -232,8 +232,7 @@ git_settings() {
     esac
     [[ $mode = 0 || $mode = 1 ]] || fail 'Укажите GIT_WRITE=0 или GIT_WRITE=1.'
     if [[ $mode = 1 ]]; then
-        [[ ${#branch} -le 120 && $branch != main && $branch != master &&
-            $branch =~ ^([a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
+        [[ ${#branch} -le 120 && $branch != main && $branch != master ]] && git_branch_name "$branch" ||
             fail 'Для записи укажите отдельную ветку через GIT_WRITE_BRANCH, например test/gateway-write.'
     else
         branch=''
@@ -241,6 +240,14 @@ git_settings() {
     writable=false
     if [[ $mode = 1 ]]; then writable=true; fi
     git_read_mapping
+}
+
+# git_branch_name проверяет имя ветки upstream тем же правилом, что
+# UPSTREAM_BRANCH в git-mirror.py: части через /, каждая с буквы или цифры,
+# точка внутри части допустима, но не «..», не в конце части и не .lock.
+git_branch_name() {
+    [[ $1 =~ ^([a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?/)*[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?$ &&
+        $1 != *..* && ! $1 =~ \.lock(/|$) ]]
 }
 
 git_read_mapping() {
@@ -259,7 +266,7 @@ git_read_mapping() {
         alias=${entry%%=*}
         upstream=${entry#*=}
         [[ $entry = *=* && $alias =~ ^[a-z][a-z0-9-]{0,31}$ && $alias != main && $alias != work &&
-            ${#upstream} -le 120 && $upstream =~ ^([a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
+            ${#upstream} -le 120 ]] && git_branch_name "$upstream" ||
             fail 'Укажите ветки чтения в формате имя=ветка. Имена main и work зарезервированы.'
         [[ ! -v "aliases[$alias]" ]] || fail 'Имена веток чтения должны быть уникальны.'
         aliases[$alias]=1
@@ -556,7 +563,8 @@ git_projects_enabled() { test -f "$VM_STATE/git-host-private/projects.json"; }
 # гостю остаётся последняя проверенная копия только для чтения; прочие — сбой
 # публикации на хосте.
 host_git_sync_store() (
-    local config=$1 private=$2 public=$3 lock_mode=$4 store=$5
+    local config=$1 private=$2 public=$3 lock_mode=$4 store=$5 approvals_store=${6:-$5}
+    local -a approvals=()
     local location draft work old current pointer= view filter= audit= backup engine_status=0 ca= reason
     mkdir -p "$private" "$public"
     if [[ $lock_mode != locked ]]; then
@@ -601,6 +609,12 @@ host_git_sync_store() (
     else
         printf '{}\n' > "$audit"
     fi
+    # Подтверждения визуальной проверки проекта: только для проекта каталога,
+    # копия на время аудита, повторная сверка перед публикацией.
+    if [[ -n $approvals_store ]] && test -f "$private/visual-approvals.json"; then
+        cp -- "$private/visual-approvals.json" "$work/visual-approvals.json"
+        approvals=(--approvals "$work/visual-approvals.json" --store "$approvals_store")
+    fi
     location=$(env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM \
         GIT_HOST_DIRECT=1 GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_CA_FILE="$ca" \
         GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$work/repository.json" \
@@ -613,6 +627,7 @@ host_git_sync_store() (
     if (( engine_status != 0 )); then
         case $engine_status in
             4) reason=tls ;;
+            6) reason=branch ;;
             124|137) reason=timeout ;;
             *) reason=network ;;
         esac
@@ -633,8 +648,12 @@ host_git_sync_store() (
         fail 'Доверенный CA изменился во время синхронизации. Повторите команду.'
     fi
     if ! python3 "$root/v2/host/git_audit.py" "$public" "$work/repository.json" \
-        "$audit" "$private/audit-candidate.json" --candidate "$draft/clean.git"; then
+        "$audit" "$private/audit-candidate.json" --candidate "$draft/clean.git" "${approvals[@]}"; then
         fail "Новая копия не опубликована: аудит публикации не пройден. Отчёт: $private/audit-candidate.json"
+    fi
+    if (( ${#approvals[@]} )) || { [[ -n $approvals_store ]] && test -f "$private/visual-approvals.json"; }; then
+        cmp -s -- "$work/visual-approvals.json" "$private/visual-approvals.json" ||
+            fail 'Подтверждения визуальной проверки изменились. Повторите команду.'
     fi
     if test -f "$private/audit-rules.json"; then
         cmp -s -- "$audit" "$private/audit-rules.json" || fail 'Правила аудита изменились. Повторите команду.'
@@ -896,12 +915,12 @@ host_git_rebuild() (
         "$stage" || exit $?' EXIT
     mkdir -p "$stage/private" "$stage/public"
     cp -- "$config" "$stage/private/repository.json"
-    for name in filter-rules.json audit-rules.json filter-required ca.pem; do
+    for name in filter-rules.json audit-rules.json filter-required ca.pem visual-approvals.json; do
         if test -f "$private/$name"; then cp -p -- "$private/$name" "$stage/private/$name"; fi
     done
     # Фоновое задание вместо «команда || status=$?»: в условии bash отключил
     # бы errexit во всём теле host_git_sync_store.
-    host_git_sync_store "$stage/private/repository.json" "$stage/private" "$stage/public" locked '' >/dev/null &
+    host_git_sync_store "$stage/private/repository.json" "$stage/private" "$stage/public" locked '' "$store" >/dev/null &
     wait "$!" || status=$?
     if (( status != 0 )); then
         # Отчёт содержит только пути, строки и правила, без значений.
@@ -915,7 +934,7 @@ host_git_rebuild() (
     [[ $new =~ ^view-[a-zA-Z0-9]{10}$ ]] || fail 'Пересборка не дала снимка.'
     # Настройка и правила не должны были измениться за время пересборки.
     cmp -s -- "$config" "$stage/private/repository.json" || fail 'Настройка изменилась во время пересборки. Повторите.'
-    for name in filter-rules.json audit-rules.json ca.pem; do
+    for name in filter-rules.json audit-rules.json ca.pem visual-approvals.json; do
         if test -f "$private/$name" || test -f "$stage/private/$name"; then
             cmp -s -- "$private/$name" "$stage/private/$name" 2>/dev/null ||
                 fail 'Правила изменились во время пересборки. Повторите.'
@@ -1034,7 +1053,14 @@ host_git_receive() (
     flock 9
     host_git_receive_into "$VM_STATE/git/repository.json" "$private" "$VM_STATE/git-host-public" \
         "$generation" "$old" "$new" "$pack"
-    host_git_sync locked
+    # Как у проектов: запись в upstream подтверждена, сбой выдачи — код 5.
+    local status=0
+    host_git_sync locked &
+    wait "$!" || status=$?
+    if (( status != 0 )); then
+        printf 'Изменения записаны в upstream, но новая копия не опубликована (код %s).\n' "$status" >&2
+        exit 5
+    fi
 )
 
 # host_git_receive_project принимает публикацию в проект каталога. Алиас
@@ -1059,14 +1085,32 @@ host_git_receive_project() (
         exit 3
     fi
     (( status == 0 )) || exit "$status"
-    host_git_sync_store "$private/repository.json" "$private" "$public" locked "$store"
+    # Запись в upstream подтверждена. Сбой локальной выдачи после неё — код 5:
+    # гость узнаёт, что изменения уже в upstream, а проект остаётся на
+    # последней проверенной копии только для чтения (stale, publish) до
+    # успешной синхронизации. Аудит выдачи не ослабляется. Фоновое задание
+    # вместо «команда || status=$?»: в условии bash отключил бы errexit
+    # во всём теле host_git_sync_store.
+    host_git_sync_store "$private/repository.json" "$private" "$public" locked "$store" &
+    wait "$!" || status=$?
+    if (( status != 0 )); then
+        # 3 и 4 host_git_sync_store уже отметил (отзыв, сбой upstream).
+        if (( status != 3 && status != 4 )); then git_projects record "$store" failed --reason publish || true; fi
+        printf 'Изменения записаны в upstream, но новая копия не опубликована (код %s).\n' "$status" >&2
+        exit 5
+    fi
 )
 
 # host_git_receive_into выполняет публикацию в одно хранилище под уже
 # взятой блокировкой этого хранилища.
 host_git_receive_into() {
     local config=$1 private=$2 public=$3 generation=$4 old=$5 new=$6 pack=$7 current filter= audit= ca=
+    local store= approvals=
     git_switch_recover "$private" "$public" || exit 1
+    if [[ $private == "$VM_STATE/git-host-private/projects/"* ]]; then
+        store=${private##*/}
+        if test -f "$private/visual-approvals.json"; then approvals="$private/visual-approvals.json"; fi
+    fi
     read -r current < "$public/current" || fail 'Зеркало ожидает синхронизации.'
     test "$generation" = "$current" || fail 'Поколение зеркала изменилось.'
     if test -f "$private/filter-rules.json"; then
@@ -1078,6 +1122,7 @@ host_git_receive_into() {
     if test -f "$private/ca.pem"; then ca="$private/ca.pem"; fi
     env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM GIT_HOST_DIRECT=1 \
         GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_AUDIT_RULES="$audit" GIT_HOST_CA_FILE="$ca" \
+        GIT_HOST_VISUAL_APPROVALS="$approvals" GIT_HOST_STORE="$store" \
         GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$config" \
         python3 "$root/v2/git-mirror.py" host-receive "$old" "$new" "$pack"
 }
@@ -1109,7 +1154,11 @@ audit_git_publication() (
         trap 'rm -f -- "$rules"' EXIT
         printf '{}\n' > "$rules"
     fi
-    python3 "$root/v2/host/git_audit.py" "$public" "$config" "$rules" "$private/audit-report.json"
+    local -a approvals=()
+    if [[ -n ${store:-} ]] && test -f "$private/visual-approvals.json"; then
+        approvals=(--approvals "$private/visual-approvals.json" --store "$store")
+    fi
+    python3 "$root/v2/host/git_audit.py" "$public" "$config" "$rules" "$private/audit-report.json" "${approvals[@]}"
 )
 
 host_git_activate() (
@@ -1386,9 +1435,9 @@ if [[ $target = vm-git-projects ]]; then
     configured
     shift
     case ${1:-} in
-        list|add|update|remove|rules|ca|status|rollback) ;;
+        list|add|update|remove|rules|ca|status|rollback|visual) ;;
         migrate) git_projects_migration_ready ;;
-        *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit, ca ALIAS set|clear, status, migrate, rollback.' ;;
+        *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit, ca ALIAS set|clear, visual ALIAS list|approve|revoke|extract, status, migrate, rollback.' ;;
     esac
     if [[ $1 = add || ( $1 = update && -n ${GIT_TOKEN_FD:-} ) ]]; then
         git_projects "$@" --token-fd 3 3< <(printf '%s\n' "$git_token")
@@ -1515,6 +1564,39 @@ case "$target" in
         # Поэтому здесь нет ни start_guest, ни wait_ready.
         vm_running || fail "$VM_NAME остановлена: живых сессий в ней нет."
         open_console "$target"
+        ;;
+    vm-task-relay)
+        configured
+        # Канал сервиса задач (v2/taskd) к гостевой службе прямого входа: байты
+        # stdin -> /guest/session.sock -> stdout, без разбора. Кадры, проверки и
+        # операции строит хост; в контейнере только перекладка байтов, в госте —
+        # фиксированные операции task-* (см. session-responder.py). Образ
+        # контейнера и гостя не меняется, перезапуск ВМ не нужен. Порт один:
+        # пока к нему подключён интерактивный прямой вход, канал ждёт, и хост
+        # отказывается по своему сроку, ничего не отправив, кроме ping.
+        vm_running || fail "$VM_NAME остановлена: поручения доставляются только в работающую."
+        compose exec -T vm python3 -I -c '
+import os, select, socket, sys
+link = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+link.settimeout(5)
+link.connect("/guest/session.sock")
+link.settimeout(None)
+while True:
+    ready = select.select([link, 0], [], [], 120)[0]
+    if not ready:
+        break
+    if 0 in ready:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            # Хост закрывает stdin, только получив ответ: порт освобождается сразу.
+            break
+        link.sendall(chunk)
+    if link in ready:
+        chunk = link.recv(65536)
+        if not chunk:
+            break
+        os.write(1, chunk)
+'
         ;;
     vm-session-direct-check)
         configured

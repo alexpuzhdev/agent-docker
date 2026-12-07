@@ -45,6 +45,9 @@ type modelConnection struct {
 	// usageRefused — сервер явно отклонил stream_options: дальше в этом
 	// сеансе usage не запрашивается.
 	usageRefused *bool
+	// toolsRefused — сервер явно отклонил tools: дальше в этом сеансе
+	// инструменты не предлагаются, чат отвечает текстом.
+	toolsRefused *bool
 }
 
 // modelCheck — итог проверки: state и строки для экрана.
@@ -121,7 +124,7 @@ func newModelConnection(profile orchestratorProfile, key string) (modelConnectio
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
 	return modelConnection{base: orchestratorAPIBase(profile.BaseURL), model: profile.Model, key: key,
 		client: client, streamIdle: defaultStreamIdle, firstByte: defaultFirstByte, usageWait: defaultUsageWait,
-		limit: new(string), usageRefused: new(bool)}, nil
+		limit: new(string), usageRefused: new(bool), toolsRefused: new(bool)}, nil
 }
 
 var errRedirect = errors.New("перенаправление")
@@ -414,6 +417,66 @@ type completion struct {
 	usageWait      time.Duration
 	// notes — что произошло по дороге, например отказ от параметра лимита.
 	notes []string
+	// toolCalls — вызовы инструментов, которые запросила модель (finish_reason
+	// tool_calls); toolsRefused — сервер отклонил tools, ход ушёл без них.
+	toolCalls    []toolCall
+	toolsRefused bool
+}
+
+// toolCall — вызов инструмента из ответа модели: id, имя и аргументы как
+// прислала модель (строка JSON; разбирает и проверяет исполнитель).
+type toolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+// wireToolCall — вызов инструмента в истории диалога (формат OpenAI).
+type wireToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// toolRequestMessage — ход модели с вызовами инструментов; toolResultMessage —
+// результат одного вызова. Обе — реплики истории диалога.
+type toolRequestMessage struct {
+	Role      string         `json:"role"`
+	Content   string         `json:"content"`
+	ToolCalls []wireToolCall `json:"tool_calls"`
+}
+
+type toolResultMessage struct {
+	Role       string `json:"role"`
+	ToolCallID string `json:"tool_call_id"`
+	Content    string `json:"content"`
+}
+
+// toolCallsJSON — вызовы в ответе: arguments у одних серверов строка JSON, у
+// других — объект; объект приводится к строке.
+type toolCallsJSON []struct {
+	Index    *int   `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+// argumentsText — аргументы вызова строкой: строка JSON как есть, объект — его текст.
+func argumentsText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "null" {
+		return ""
+	}
+	return trimmed
 }
 
 // elapsed — измеренный момент от начала запроса; known=false — не измерен.
@@ -530,6 +593,23 @@ func refusesParameter(data []byte, parameter string) bool {
 	return false
 }
 
+// refusesTools — сервер явно отказался от инструментов (модель или прокси без
+// function calling). Решение — по сырому JSON ошибки, как у параметров.
+func refusesTools(data []byte) bool {
+	if refusesParameter(data, "tools") || refusesParameter(data, "tool_choice") {
+		return true
+	}
+	lower := strings.ToLower(string(data))
+	for _, marker := range []string{"does not support tools", "doesn't support tools", "tools are not supported",
+		"tool use is not supported", "function calling is not supported", "does not support function calling",
+		"tool calling is not supported", "auto tool choice requires", "\"auto\" tool choice requires"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // streamOptionsParameter — параметр запроса usage в потоке.
 const streamOptionsParameter = "stream_options"
 
@@ -537,7 +617,10 @@ const streamOptionsParameter = "stream_options"
 // stream_options.include_usage (только для потока); limit — срок до конца
 // ответа (0 — без общего срока, только сроки начала ответа и простоя потока).
 type generationRequest struct {
-	messages []chatMessage
+	// messages — реплики: chatMessage, toolRequestMessage, toolResultMessage.
+	messages []any
+	// tools — схемы инструментов (формат OpenAI); пусто — ход без инструментов.
+	tools    []any
 	tokens   int
 	stream   bool
 	usage    bool
@@ -548,7 +631,11 @@ type generationRequest struct {
 // complete — ход без запроса usage; onDelta получает видимый текст.
 func (connection modelConnection) complete(parent context.Context, messages []chatMessage, tokens int,
 	stream bool, limit time.Duration, onDelta func(string)) (completion, error) {
-	return connection.completeWith(parent, generationRequest{messages: messages, tokens: tokens, stream: stream,
+	wire := make([]any, len(messages))
+	for index, message := range messages {
+		wire[index] = message
+	}
+	return connection.completeWith(parent, generationRequest{messages: wire, tokens: tokens, stream: stream,
 		limit: limit, observer: streamObserver{content: onDelta}})
 }
 
@@ -569,11 +656,16 @@ func (connection modelConnection) completeWith(parent context.Context, request g
 		order = []string{outputLimitParameters[1], outputLimitParameters[0]}
 	}
 	var notes []string
-	usageRetried := false
+	usageRetried, toolsRetried := false, false
 	for attempt := 0; attempt < len(order); {
 		parameter := order[attempt]
 		body := map[string]any{"model": connection.model, "messages": request.messages, "stream": request.stream,
 			parameter: request.tokens}
+		withTools := len(request.tools) > 0 && !*connection.toolsRefused
+		if withTools {
+			body["tools"] = request.tools
+			body["tool_choice"] = "auto"
+		}
 		withUsage := request.stream && request.usage && !*connection.usageRefused
 		if withUsage {
 			body[streamOptionsParameter] = map[string]any{"include_usage": true}
@@ -581,6 +673,7 @@ func (connection modelConnection) completeWith(parent context.Context, request g
 		result, status, data, err := connection.generate(ctx, body, request.stream, withUsage, request.observer)
 		result.usageRequested = withUsage
 		result.usageRefused = request.stream && request.usage && *connection.usageRefused
+		result.toolsRefused = len(request.tools) > 0 && *connection.toolsRefused
 		if err != nil {
 			var failure *generationFailure
 			if errors.As(err, &failure) {
@@ -603,6 +696,13 @@ func (connection modelConnection) completeWith(parent context.Context, request g
 			result.parameter = parameter
 			result.notes = notes
 			return result, nil
+		}
+		if withTools && !toolsRetried && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+			refusesTools(data) {
+			notes = append(notes, "Сервер не принимает tools: "+connection.serverMessage(data)+
+				"; ход повторён без инструментов, управление сессиями в этом чате недоступно")
+			*connection.toolsRefused, toolsRetried = true, true
+			continue
 		}
 		if withUsage && !usageRetried && rejectsParameter(status, data, streamOptionsParameter) {
 			notes = append(notes, "Сервер отклонил stream_options: "+connection.serverMessage(data)+
@@ -752,6 +852,7 @@ func (connection modelConnection) readWhole(reader io.Reader, result *completion
 			Message struct {
 				Content          string          `json:"content"`
 				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				ToolCalls        toolCallsJSON   `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -762,6 +863,10 @@ func (connection modelConnection) readWhole(reader io.Reader, result *completion
 	}
 	result.text = reply.Choices[0].Message.Content
 	result.finish = reply.Choices[0].FinishReason
+	for _, call := range reply.Choices[0].Message.ToolCalls {
+		result.toolCalls = append(result.toolCalls, toolCall{ID: call.ID, Name: call.Function.Name,
+			Arguments: argumentsText(call.Function.Arguments)})
+	}
 	result.reasoning = nonEmptyText(reply.Choices[0].Message.ReasoningContent)
 	result.usage, _ = parseUsage(reply.Usage)
 	if observer.content != nil && result.text != "" {
@@ -786,7 +891,16 @@ func (connection modelConnection) readStream(reader io.Reader, result *completio
 	awaitUsage bool, observer streamObserver, answerFinished func()) error {
 	lines := bufio.NewReaderSize(reader, streamLineLimit)
 	var text strings.Builder
-	defer func() { result.text = text.String() }()
+	// Вызовы инструментов в потоке приходят кусками по index: id и имя —
+	// в первом куске, аргументы — продолжениями строки.
+	var calls []*toolCall
+	callIndex := map[int]*toolCall{}
+	defer func() {
+		result.text = text.String()
+		for _, call := range calls {
+			result.toolCalls = append(result.toolCalls, *call)
+		}
+	}()
 	var event []string
 	finished, answered := false, false
 	dispatch := func() error {
@@ -807,6 +921,7 @@ func (connection modelConnection) readStream(reader io.Reader, result *completio
 					// части OpenAI-совместимых серверов (vLLM).
 					ReasoningContent json.RawMessage `json:"reasoning_content"`
 					Reasoning        json.RawMessage `json:"reasoning"`
+					ToolCalls        toolCallsJSON   `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -830,6 +945,37 @@ func (connection modelConnection) readStream(reader io.Reader, result *completio
 				result.reasoning = true
 				if observer.reasoning != nil {
 					observer.reasoning()
+				}
+			}
+			for position, piece := range choice.Delta.ToolCalls {
+				index := position
+				if piece.Index != nil {
+					index = *piece.Index
+				}
+				call := callIndex[index]
+				// Часть серверов (LiteLLM поверх Ollama) шлёт параллельные
+				// вызовы с одним index: новый id — новый вызов.
+				if call != nil && piece.ID != "" && call.ID != "" && piece.ID != call.ID {
+					call = nil
+				}
+				if call == nil {
+					if len(calls) >= 16 {
+						return &generationFailure{message: "Модель запросила больше 16 вызовов инструментов за ход."}
+					}
+					call = &toolCall{}
+					callIndex[index] = call
+					calls = append(calls, call)
+				}
+				result.firstFragment.mark(started)
+				if piece.ID != "" {
+					call.ID = piece.ID
+				}
+				if piece.Function.Name != "" {
+					call.Name = piece.Function.Name
+				}
+				call.Arguments += argumentsText(piece.Function.Arguments)
+				if len(call.Arguments) > 64*1024 {
+					return &generationFailure{message: "Аргументы вызова инструмента больше 64 КБ: поток прерван."}
 				}
 			}
 			if choice.Delta.Content != "" {

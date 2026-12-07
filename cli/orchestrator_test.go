@@ -397,9 +397,9 @@ func TestOrchestratorScreenCancelKeepsSettings(t *testing.T) {
 	if readFile(t, store.profilePath()) != profileBefore || readFile(t, store.keyPath()) != keyBefore {
 		t.Fatal("отмена изменила настройки")
 	}
-	// Кнопка «Отмена» — то же самое.
+	// Кнопка «Отмена» — то же самое (последняя, после «Проекты в ВМ»).
 	typeInput(t, "\x1b[A", "\x1b[A", "\x1b[A", "\x15", "https://other.example.com", "\t", "\t", "\t", "\t",
-		"\t", "\t", "\t", "\t", "\t", "\r")
+		"\t", "\t", "\t", "\t", "\t", "\t", "\r")
 	if err := orchestratorScreen(root, streams{output: io.Discard, errors: io.Discard}); err != nil {
 		t.Fatal(err)
 	}

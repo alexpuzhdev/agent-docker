@@ -46,6 +46,10 @@ class PushHook:
                 client.shutdown(socket.SHUT_WR)
                 with client.makefile('rb') as acknowledgement:
                     reply = acknowledgement.readline(8)
+            if reply == b'partial\n':
+                raise ValueError('Изменения записаны в upstream, но новая копия на хосте не опубликована. '
+                                 'Проект открыт только для чтения до синхронизации хоста; затем выполните '
+                                 'git fetch. Повторять push не нужно.')
             if reply != b'ok\n':
                 raise ValueError('Хост не подтвердил публикацию. Проверьте состояние ветки и повторите push.')
 

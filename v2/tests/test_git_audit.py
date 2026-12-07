@@ -85,7 +85,8 @@ class GitAuditTest(unittest.TestCase):
                           report_data['findings'])
             self.assertNotIn(fixture_token, report + result.stdout + result.stderr)
             self.assertNotIn(assigned_token, report + result.stdout + result.stderr)
-            self.assertIn({'path': 'blob', 'commit': old}, report_data['skipped'])
+            self.assertIn({'path': 'blob', 'commit': old, 'reason': 'binary'},
+                          [{key: item[key] for key in ('path', 'commit', 'reason')} for item in report_data['skipped']])
             self.assertEqual(json.loads(rules.read_text())['ignored_paths'], ['ignore.txt'])
             fresh_only = GitAuditRepository(clean, env, old + '..refs/heads/main')
             incoming = MirrorAudit(fresh_only, AuditRules.load({}, {})).run()

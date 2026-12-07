@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -40,7 +41,8 @@ func assertNoSecrets(t *testing.T, session *chatSession, extra ...string) {
 		texts = append(texts, entry.text, entry.note)
 	}
 	for _, message := range session.context {
-		texts = append(texts, message.Content)
+		encoded, _ := json.Marshal(message)
+		texts = append(texts, string(encoded))
 	}
 	for _, text := range texts {
 		if strings.Contains(text, reasoningSecret) || strings.Contains(text, fixtureKey) {
@@ -79,7 +81,7 @@ func TestChatReasoningThenTextThenUsage(t *testing.T) {
 		!strings.Contains(entry.note, "до первого текста") {
 		t.Fatalf("ответ и метрики: %+v", entry)
 	}
-	if len(session.context) != 2 || session.context[1].Content != "Ответ" {
+	if len(session.context) != 2 || session.context[1].(chatMessage).Content != "Ответ" {
 		t.Fatalf("контекст: %+v", session.context)
 	}
 	assertNoSecrets(t, session, renderChatScreen(chatView{model: fixtureModel, session: session}, 100, 30))
@@ -99,7 +101,7 @@ func TestStreamTimingsSeparateReasoningFromText(t *testing.T) {
 	fake.rawPauses = map[int]time.Duration{2: 200 * time.Millisecond, 4: 300 * time.Millisecond}
 	connection := fake.connection(t)
 	result, err := connection.completeWith(context.Background(), generationRequest{
-		messages: []chatMessage{{"user", "Ау"}}, tokens: 16, stream: true, usage: true})
+		messages: []any{chatMessage{"user", "Ау"}}, tokens: 16, stream: true, usage: true})
 	if err != nil || !result.reasoning || !result.firstFragment.known || !result.firstContent.known {
 		t.Fatalf("итог: %+v %v", result, err)
 	}
@@ -276,7 +278,7 @@ func TestReasoningFieldVariants(t *testing.T) {
 	fake.content = "Целиком"
 	connection := fake.connection(t)
 	result, err := connection.completeWith(context.Background(), generationRequest{
-		messages: []chatMessage{{"user", "Ау"}}, tokens: 16, stream: false})
+		messages: []any{chatMessage{"user", "Ау"}}, tokens: 16, stream: false})
 	if err != nil || result.reasoning || result.firstContent.known || result.firstFragment.known {
 		t.Fatalf("без потока: %+v %v", result, err)
 	}

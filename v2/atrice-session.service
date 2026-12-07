@@ -21,6 +21,10 @@ NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=read-only
+# Каталоги поручений задач Atrice: туда служба пишет поручение и маркеры
+# доставки. «-» — каталога может не быть (поручения не установлены), и тогда
+# служба запускается как раньше.
+ReadWritePaths=-/var/lib/atrice/tasks -/run/atrice/tasks
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX

@@ -15,9 +15,11 @@ ForgeProjectsTest работает с подставными GitLab и GitHub п
 """
 
 import http.server
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -253,7 +255,7 @@ class ProjectsStand(unittest.TestCase):
     def start_writer(self) -> Path:
         self.writer = subprocess.Popen(['bash', str(self.project / 'v2/manage.sh'), 'vm-git-host-writer'],
                                        env={**self.env, 'VM': self.VM}, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, text=True)
+                                       stderr=subprocess.STDOUT, text=True, start_new_session=True)
         socket_path = self.state / 'git-host-ipc/publish.sock'
         deadline = time.monotonic() + 30
         while not socket_path.is_socket():
@@ -266,8 +268,13 @@ class ProjectsStand(unittest.TestCase):
         return socket_path
 
     def stop_writer(self) -> None:
-        if self.writer and self.writer.poll() is None:
-            self.writer.terminate()
+        if self.writer:
+            # vm-git-host-writer запускает обработчик в подоболочке через exec:
+            # завершать нужно всю группу, иначе обработчик переживёт тест.
+            try:
+                os.killpg(self.writer.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             self.writer.wait(timeout=30)
         if self.writer and self.writer.stdout:
             self.writer.stdout.close()
@@ -977,6 +984,353 @@ exec "$REAL" "$@"
         rolled = self.manage('vm-git-host-rebuild-rollback')
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
         self.assertEqual((self.current(), self.secret()), (old_view, old_secret))
+
+
+class PushPublicationTest(ProjectsStand):
+    """Граница между записью в upstream и последующим аудитом/выдачей.
+
+    Блокер пилота 0.1.2 поверх 0013: задание публикации (git-push-worker)
+    ограничивает память и процессорное время жёсткими лимитами, а пул разбора
+    поднимал жёсткий лимит процессора — setrlimit отказывал, полный аудит
+    кандидата падал общим отказом уже после записи в upstream. Гость видел
+    «pre-receive hook declined», статус оставался ok.
+    """
+
+    MARKER = 'https://git.corp-synth.test/x'
+
+    def binary_history(self) -> None:
+        """Историческое зеркало (ветка чтения) с чистыми TTF и DOCX: их разбор
+        запускает пул процессов разбора."""
+        import synthetic_binaries as synth
+        seed = self.work / 'binary-seed'
+        self.git('clone', '-q', str(self.alpha), str(seed))
+        (seed / 'fonts').mkdir()
+        (seed / 'fonts/App.ttf').write_bytes(synth.sfnt({1: 'App Sans', 4: 'App Sans Regular'}))
+        (seed / 'manual.docx').write_bytes(synth.docx([['Руководство']]))
+        self.git('-C', str(seed), 'add', '-A')
+        self.git('-C', str(seed), 'commit', '-qm', 'Ресурсы', env=OWNER)
+        self.git('-C', str(seed), 'push', '-q', 'origin', 'main', 'main:agent/task')
+        self.settings('add', request={'alias': 'hist', 'provider': 'github', 'repository': 'owner/alpha',
+                                      'write': True, 'writeBranch': 'agent/task', 'readBranches': {'base': 'main'}},
+                      token=GITHUB_TOKEN)
+        rules = self.manage('vm-git-projects', 'rules', 'hist', 'audit', stdin=json.dumps({'domains': ['corp-synth.test']}))
+        self.assertEqual(rules.returncode, 0, rules.stderr)
+        self.sync('hist')
+
+    def agent_commits(self) -> list[str]:
+        log = self.git('-C', str(self.alpha), 'log', '--format=%s', 'agent/task')
+        return [line for line in log.splitlines() if line == 'Правка агента']
+
+    def row(self) -> dict[str, object]:
+        return self.listing()['hist']
+
+    def store_public(self) -> Path:
+        return self.public / 'projects' / str(self.manifest()['hist']['store'])
+
+    def test_push_into_history_with_binaries_under_writer_limits(self) -> None:
+        self.binary_history()
+        socket_path = self.start_writer()
+        guest = self.guest_clone('hist')
+        for number in (1, 2):
+            with self.subTest(push=number):
+                self.commit(guest, f'test{number}.txt', f'тест {number}\n')
+                pushed = self.guest_push('hist', guest, socket_path)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(len(self.agent_commits()), number)
+                self.assertTrue((self.guest_clone('hist') / f'test{number}.txt').is_file(), 'выдача обновлена')
+                row = self.row()
+                self.assertEqual((row['state'], row['writeOpen'], row['reason']), ('ok', True, None))
+
+    def test_confirmed_upstream_write_with_failed_local_publication(self) -> None:
+        self.binary_history()
+        socket_path = self.start_writer()
+        guest = self.guest_clone('hist')
+        self.commit(guest, 'test.txt', 'тест\n')
+        before = (self.store_public() / 'current').read_text()
+        last_success = self.row()['lastSuccess']
+        # Сбой локальной выдачи уже после записи в upstream: каталог копии
+        # проекта недоступен для записи.
+        self.store_public().chmod(0o555)
+        try:
+            pushed = self.guest_push('hist', guest, socket_path)
+            self.assertNotEqual(pushed.returncode, 0)
+            self.assertIn('Изменения записаны в upstream', pushed.stderr)
+            self.assertIn('Повторять push не нужно', pushed.stderr)
+            self.assertEqual(len(self.agent_commits()), 1, 'запись в upstream подтверждена')
+            row = self.row()
+            self.assertEqual((row['state'], row['reason'], row['served'], row['writeOpen'], row['lastSuccess']),
+                             ('stale', 'publish', True, False, last_success), 'точный статус')
+            self.assertFalse(self.manifest()['hist']['write'], 'запись закрыта до синхронизации')
+            self.assertEqual((self.store_public() / 'current').read_text(), before, 'выдаётся прежняя копия')
+            retry = self.guest_push('hist', guest, socket_path)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertEqual(len(self.agent_commits()), 1, 'повтор не пишет в upstream второй раз')
+        finally:
+            self.store_public().chmod(0o700)
+        self.sync('hist')
+        row = self.row()
+        self.assertEqual((row['state'], row['writeOpen'], row['reason']), ('ok', True, None))
+        fresh = self.guest_clone('hist')
+        self.assertEqual((fresh / 'test.txt').read_text(), 'тест\n')
+        self.assertEqual(self.git('-C', str(fresh), 'rev-parse', 'HEAD'), self.git('-C', str(guest), 'rev-parse', 'HEAD'),
+                         'гость продолжает со своего коммита: история не разошлась')
+        self.commit(guest, 'test2.txt', 'второй\n')
+        pushed = self.guest_push('hist', guest, socket_path)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertEqual(len(self.agent_commits()), 2)
+
+    def test_audit_after_upstream_write_keeps_publication_closed(self) -> None:
+        self.binary_history()
+        socket_path = self.start_writer()
+        guest = self.guest_clone('hist')
+        self.commit(guest, 'test.txt', 'тест\n')
+        # Владелец тем временем добавил в ветку чтения запрещённое содержимое.
+        self.upstream_commit(self.alpha, {'leak.txt': f'{self.MARKER}\n'})
+        pushed = self.guest_push('hist', guest, socket_path)
+        self.assertNotEqual(pushed.returncode, 0)
+        self.assertIn('Изменения записаны в upstream', pushed.stderr)
+        self.assertNotIn('corp-synth', pushed.stderr)
+        self.assertEqual(len(self.agent_commits()), 1)
+        row = self.row()
+        self.assertEqual((row['state'], row['reason'], row['writeOpen']), ('stale', 'publish', False))
+        self.assertIsNone(self.upstream_file(self.served('hist'), 'main', 'leak.txt'), 'кандидат с находкой не выдан')
+        again = self.sync('hist', check=False)
+        self.assertNotEqual(again.returncode, 0, 'обязательный аудит по-прежнему останавливает выдачу')
+        self.assertEqual(self.row()['state'], 'stale')
+
+
+class BaseBranchTest(ProjectsStand):
+    """Базовая ветка проекта (baseBranch): гость видит её как main, от неё
+    строится новая ветка записи. Upstream: ветка по умолчанию master, база
+    test, ветки записи ещё нет. Режимы зеркала: снимки и историческая проекция."""
+
+    PILOT_BRANCH = 'agent/atrice-pilot-test'
+    MODES = {'снимки': {}, 'история': {'release': 'release/1.0'}}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pilot = self.github / 'owner/pilot.git'
+        self.git('init', '-q', '--bare', '--initial-branch=master', str(self.pilot))
+        seed = self.work / 'pilot-seed'
+        self.git('init', '-q', '--initial-branch=master', str(seed))
+        (seed / 'app.txt').write_text('master\n')
+        self.git('-C', str(seed), 'add', '-A')
+        self.git('-C', str(seed), 'commit', '-qm', 'Основная ветка', env=OWNER)
+        self.git('-C', str(seed), 'switch', '-qc', 'release/1.0')
+        (seed / 'app.txt').write_text('release\n')
+        self.git('-C', str(seed), 'commit', '-qam', 'Релиз', env=OWNER)
+        self.git('-C', str(seed), 'switch', '-qc', 'test', 'master')
+        (seed / 'app.txt').write_text('test\n')
+        (seed / 'test-only.txt').write_text('только в test\n')
+        self.git('-C', str(seed), 'add', '-A')
+        self.git('-C', str(seed), 'commit', '-qm', 'Тестовая ветка', env=OWNER)
+        self.git('-C', str(seed), 'push', '-q', str(self.pilot), 'master', 'test', 'release/1.0')
+
+    # Стенд.
+
+    def add_pilot(self, alias: str = 'proj', reads: dict[str, str] | None = None, base: str | None = 'test',
+                  branch: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        request: dict[str, object] = {'alias': alias, 'provider': 'github', 'repository': 'owner/pilot',
+                                      'write': True, 'writeBranch': branch or self.PILOT_BRANCH,
+                                      'readBranches': reads or {}}
+        if base is not None:
+            request['baseBranch'] = base
+        return self.settings('add', request=request, token=GITHUB_TOKEN, check=check)
+
+    def tip(self, branch: str) -> str | None:
+        result = subprocess.run(['git', '-C', str(self.pilot), 'rev-parse', '-q', '--verify', f'refs/heads/{branch}'],
+                                env=self.env, capture_output=True, text=True)
+        return result.stdout.strip() or None
+
+    def default_branch(self) -> str:
+        return self.git('-C', str(self.pilot), 'symbolic-ref', 'HEAD').strip()
+
+    def served_heads(self, alias: str) -> dict[str, str]:
+        return self.heads(self.served(alias))
+
+    def owner_commit(self, branch: str, files: dict[str, str]) -> None:
+        seed = self.work / f'owner-{time.monotonic_ns()}'
+        self.git('clone', '-q', '--branch', branch, str(self.pilot), str(seed))
+        for name, content in files.items():
+            (seed / name).write_text(content)
+        self.git('-C', str(seed), 'add', '-A')
+        self.git('-C', str(seed), 'commit', '-qm', f'Обновление {branch}', env=OWNER)
+        self.git('-C', str(seed), 'push', '-q', 'origin', branch)
+
+    def push_to(self, alias: str, guest: Path, socket_path: Path, target: str) -> subprocess.CompletedProcess[str]:
+        """Как guest_push, но в произвольную ссылку гостя (путь шлюза: hook на хосте)."""
+        source = self.served(alias)
+        receive = self.work / f'receive-{time.monotonic_ns()}'
+        receive.mkdir()
+        bare = receive / 'clean.git'
+        self.git('clone', '-q', '--bare', '--no-tags', '--template=', str(source), str(bare))
+        (bare / 'hooks').mkdir()
+        hook = bare / 'hooks/pre-receive'
+        hook.write_text(f'#!/bin/sh\nexec {sys.executable} {self.project / "v2/host-push-hook.py"}\n')
+        hook.chmod(0o700)
+        env = {'AT_PUBLISH_SOCKET': str(socket_path), 'AT_PUBLISHED_VIEW': source.parent.name,
+               'AT_PUBLISH_PROJECT': alias, 'TMPDIR': str(receive)}
+        return subprocess.run(['git', '-C', str(guest), 'push', str(bare), f'+HEAD:{target}'],
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=300)
+
+    # Проверки.
+
+    def test_base_is_guest_main_and_root_of_new_write_branch(self) -> None:
+        socket_path: Path | None = None
+        for mode, reads in self.MODES.items():
+            with self.subTest(mode=mode):
+                alias = 'snap' if not reads else 'hist'
+                branch = self.PILOT_BRANCH + ('-hist' if reads else '')
+                self.add_pilot(alias, reads, branch=branch)
+                self.sync(alias)
+                self.assertEqual(self.listing()[alias]['baseBranch'], 'test')
+                heads = self.served_heads(alias)
+                self.assertEqual(set(heads), {'refs/heads/main', 'refs/heads/work'} |
+                                 {f'refs/heads/{name}' for name in reads}, 'master и test под своими именами не выдаются')
+                self.assertEqual(heads['refs/heads/main'], heads['refs/heads/work'], 'новая work — от базы')
+                guest = self.guest_clone(alias, branch='main')
+                self.assertEqual((guest / 'app.txt').read_text(), 'test\n')
+                self.assertTrue((guest / 'test-only.txt').is_file())
+                socket_path = socket_path or self.start_writer()
+                work = self.guest_clone(alias)
+                self.commit(work, f'{alias}.txt', 'правка агента\n')
+                base_before, master_before = self.tip('test'), self.tip('master')
+                pushed = self.guest_push(alias, work, socket_path)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                created = self.tip(branch)
+                self.assertIsNotNone(created)
+                self.assertEqual(self.git('-C', str(self.pilot), 'rev-parse', f'{created}^').strip(), base_before,
+                                 'новая ветка записи создана от вершины test')
+                self.assertEqual((self.tip('test'), self.tip('master')), (base_before, master_before))
+                self.assertEqual(self.default_branch(), 'refs/heads/master', 'ветка по умолчанию не меняется')
+
+    def test_switching_base_keeps_work_and_upstream_write_branch(self) -> None:
+        socket_path: Path | None = None
+        for mode, reads in self.MODES.items():
+            with self.subTest(mode=mode):
+                alias = 'snap' if not reads else 'hist'
+                branch = self.PILOT_BRANCH + ('-hist' if reads else '')
+                self.add_pilot(alias, reads, branch=branch)
+                self.sync(alias)
+                socket_path = socket_path or self.start_writer()
+                guest = self.guest_clone(alias)
+                self.commit(guest, f'{alias}.txt', 'правка агента\n')
+                self.assertEqual(self.guest_push(alias, guest, socket_path).returncode, 0)
+                self.sync(alias)
+                work_before, upstream_before = self.served_heads(alias)['refs/heads/work'], self.tip(branch)
+                self.settings('update', alias, request={'baseBranch': 'master'})
+                self.assertTrue(self.listing()[alias]['syncRequired'])
+                self.sync(alias)
+                heads = self.served_heads(alias)
+                self.assertEqual(heads['refs/heads/work'], work_before, 'work гостя сохраняет SHA')
+                self.assertEqual(self.tip(branch), upstream_before, 'upstream ветки записи не переписан')
+                self.assertEqual(self.upstream_file(self.served(alias), 'main', 'app.txt'), 'master\n')
+                # Адрес шлюза стабилен; на стенде — путь текущей выдаваемой копии.
+                self.git('-C', str(guest), 'fetch', '-q', str(self.served(alias)),
+                         '+refs/heads/*:refs/remotes/origin/*')
+                self.assertEqual(self.git('-C', str(guest), 'rev-parse', 'origin/work').strip(), work_before)
+                self.assertEqual(self.git('-C', str(guest), 'show', 'origin/main:app.txt'), 'master\n')
+                self.commit(guest, f'{alias}-2.txt', 'вторая правка\n')
+                pushed = self.guest_push(alias, guest, socket_path)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(self.git('-C', str(self.pilot), 'rev-parse', f'{self.tip(branch)}^').strip(),
+                                 upstream_before, 'запись продолжает прежнюю ветку, без перебазирования')
+
+    def test_explicit_base_is_pinned_and_absent_base_follows_default(self) -> None:
+        self.add_pilot('pinned', base='master')
+        self.add_pilot('plain', base=None, branch='agent/plain')
+        self.sync()
+        self.assertEqual(self.listing()['plain']['baseBranch'], '')
+        for alias in ('pinned', 'plain'):
+            self.assertEqual(self.upstream_file(self.served(alias), 'main', 'app.txt'), 'master\n')
+        # Владелец меняет ветку по умолчанию upstream.
+        self.git('-C', str(self.pilot), 'symbolic-ref', 'HEAD', 'refs/heads/test')
+        self.sync()
+        self.assertEqual(self.upstream_file(self.served('pinned'), 'main', 'app.txt'), 'master\n', 'явная база закреплена')
+        self.assertEqual(self.upstream_file(self.served('plain'), 'main', 'app.txt'), 'test\n', 'без поля — как раньше')
+
+    def test_write_targets_refused(self) -> None:
+        for branch in ('test', 'main', 'master'):
+            with self.subTest(config=branch):
+                refused = self.add_pilot(f'bad-{branch}', branch=branch, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+        refused = self.add_pilot('bad-read', reads={'release': 'release/1.0'}, branch='release/1.0', check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.add_pilot()
+        clash = self.settings('update', 'proj', request={'baseBranch': self.PILOT_BRANCH}, check=False)
+        self.assertNotEqual(clash.returncode, 0)
+        self.assertIn('не может совпадать с базовой', clash.stderr)
+        self.sync('proj')
+        socket_path = self.start_writer()
+        guest = self.guest_clone('proj')
+        self.commit(guest, 'attempt.txt', 'попытка\n')
+        tips = {name: self.tip(name) for name in ('master', 'test', 'release/1.0', 'main')}
+        for target in ('main', 'master', 'test', 'refs/heads/master', 'refs/heads/test', self.PILOT_BRANCH):
+            with self.subTest(push=target):
+                refused = self.push_to('proj', guest, socket_path, target)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('только в ветку work', refused.stderr)
+        self.assertEqual({name: self.tip(name) for name in tips}, tips)
+        self.assertIsNone(self.tip(self.PILOT_BRANCH))
+        # Движок тоже не открывает запись в базу, даже если настройку обошли.
+        spec = importlib.util.spec_from_file_location('mirror_engine', self.project / 'v2/git-mirror.py')
+        assert spec and spec.loader
+        engine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engine)
+        for settings in ({'baseBranch': 'test', 'writeBranch': 'test'},
+                         {'readBranches': {'release': 'release/1.0'}, 'writeBranch': 'release/1.0'}):
+            config = engine.parse_config({'repository': 'owner/pilot', 'token': GITHUB_TOKEN, 'write': True, **settings})
+            self.assertIsNone(config['branch'])
+
+    def test_missing_base_blocks_sync_without_head_fallback(self) -> None:
+        self.add_pilot('absent', base='no-such-branch', branch='agent/absent')
+        failed = self.sync('absent', check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        row = self.listing()['absent']
+        self.assertEqual((row['state'], row['reason'], row['served']), ('failed', 'branch', False))
+        self.add_pilot()
+        self.sync('proj')
+        main = self.served_heads('proj')['refs/heads/main']
+        self.git('-C', str(self.pilot), 'branch', '-D', 'test')
+        self.assertNotEqual(self.sync('proj', check=False).returncode, 0)
+        row = self.listing()['proj']
+        self.assertEqual((row['state'], row['reason'], row['served'], row['writeOpen']), ('stale', 'branch', True, False))
+        self.assertEqual(self.served_heads('proj')['refs/heads/main'], main, 'выдаётся прежняя копия test, не master')
+
+    def test_projects_are_independent(self) -> None:
+        self.add_pilot('front')
+        self.add_pilot('back', base=None, branch='agent/back')
+        self.sync()
+        socket_path = self.start_writer()
+        for alias, branch, parent in (('front', self.PILOT_BRANCH, 'test'), ('back', 'agent/back', 'master')):
+            with self.subTest(alias=alias):
+                parent_tip = self.tip(parent)
+                guest = self.guest_clone(alias)
+                self.commit(guest, f'{alias}.txt', f'{alias}\n')
+                pushed = self.guest_push(alias, guest, socket_path)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(self.git('-C', str(self.pilot), 'rev-parse', f'{self.tip(branch)}^').strip(), parent_tip)
+        self.sync()
+        self.assertIsNone(self.upstream_file(self.served('back'), 'work', 'front.txt'))
+        self.assertIsNone(self.upstream_file(self.served('front'), 'work', 'back.txt'))
+        self.assertEqual(self.upstream_file(self.served('back'), 'main', 'app.txt'), 'master\n')
+        self.assertEqual(self.upstream_file(self.served('front'), 'main', 'app.txt'), 'test\n')
+
+    def test_history_audit_covers_base(self) -> None:
+        marker = 'https://git.corp-synth.test/x'
+        rules = {'domains': ['corp-synth.test']}
+        self.owner_commit('master', {'leak.txt': f'{marker}\n'})
+        self.add_pilot('hist', {'release': 'release/1.0'})
+        self.assertEqual(self.manage('vm-git-projects', 'rules', 'hist', 'audit', stdin=json.dumps(rules)).returncode, 0)
+        self.sync('hist')
+        self.assertIsNone(self.upstream_file(self.served('hist'), 'main', 'leak.txt'),
+                          'маркер только в невыдаваемой master не мешает')
+        self.owner_commit('test', {'leak.txt': f'{marker}\n'})
+        self.owner_commit('test', {'leak.txt': 'убрано\n'})
+        blocked = self.sync('hist', check=False)
+        self.assertNotEqual(blocked.returncode, 0, 'старая версия файла в истории test блокирует выдачу')
+        self.assertIn('аудит публикации не пройден', blocked.stderr)
+        self.assertEqual(self.listing()['hist']['reason'], 'publish')
 
 
 class WriteClaimTest(ProjectsStand):

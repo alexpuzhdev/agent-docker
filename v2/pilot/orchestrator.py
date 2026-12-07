@@ -30,7 +30,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .contract import ACTION_SCHEMA, FALLBACK_PREFIX, ActionParser, SchemaViolation, ToolCatalog
+from .contract import (ACTION_ALLOWED, ACTION_REQUIRED, ACTION_SCHEMA, FALLBACK_PREFIX, ActionParser,
+                       SchemaViolation, ToolCatalog)
 from .transport import ToolsUnsupported
 
 FORMAT_RETRIES = 2
@@ -54,9 +55,33 @@ SCHEMA_ADDENDUM = """Инструменты вызываются через JSON
 Результат инструмента придёт сообщением, начинающимся с TOOL_RESULT."""
 
 
-def pilot_prompt(task_text, revision_text):
-    return 'ЗАДАЧА: %s\nДОРАБОТКА: %s\n' % (task_text, revision_text) + \
-        'Сначала выполни задачу, затем по её итогу запроси ровно одну указанную доработку.'
+class PilotContract:
+    """Контракт пилота по умолчанию: стартовая реплика и схемы."""
+
+    @staticmethod
+    def opening_prompt(task_text, revision_text):
+        return 'ЗАДАЧА: %s\nДОРАБОТКА: %s\n' % (task_text, revision_text) + \
+            'Сначала выполни задачу, затем по её итогу запроси ровно одну указанную доработку.'
+
+    @staticmethod
+    def build():
+        return ToolContract(ToolCatalog(), ACTION_SCHEMA, ACTION_REQUIRED, ACTION_ALLOWED, SYSTEM_PROMPT,
+                            SCHEMA_ADDENDUM, PilotContract.opening_prompt)
+
+
+@dataclass(frozen=True)
+class ToolContract:
+    """Что цикл берёт из контракта инструментов: описания, схему режима без
+    tools, системный промпт и первое сообщение. Пилот и сервис задач (taskd)
+    отличаются только контрактом; сам цикл общий."""
+
+    catalog: object
+    action_schema: dict
+    action_required: dict
+    action_allowed: dict
+    system_prompt: str
+    schema_addendum: str
+    opening: object
 
 
 class OutboundGuard:
@@ -98,7 +123,7 @@ class RunReport:
 
 class OrchestratorLoop:
     def __init__(self, provider, gateway, guard=None, mode='auto', max_turns=16,
-                 loosen_format=False, observer=None):
+                 loosen_format=False, observer=None, contract=None):
         if mode not in ('auto', 'tools', 'schema'):
             raise ValueError('mode: auto | tools | schema')
         self.provider = provider
@@ -106,9 +131,12 @@ class OrchestratorLoop:
         self.guard = guard or OutboundGuard(provider.sensitive_fragments())
         self.requested_mode = mode
         self.max_turns = max_turns
-        self.catalog = ToolCatalog()
-        self.parser = ActionParser()
-        self.response_format = self.loosened(ACTION_SCHEMA) if loosen_format else ACTION_SCHEMA
+        self.contract = contract or PilotContract.build()
+        self.catalog = self.contract.catalog
+        self.parser = ActionParser(self.contract.action_schema, self.contract.action_required,
+                                   self.contract.action_allowed)
+        schema = self.contract.action_schema
+        self.response_format = self.loosened(schema) if loosen_format else schema
         self.observer = observer or (lambda event, detail: None)
 
     @staticmethod
@@ -127,10 +155,10 @@ class OrchestratorLoop:
     def run(self, task_text, revision_text):
         mode = 'schema' if self.requested_mode == 'schema' else 'tools'
         report = RunReport(mode=mode)
-        messages = [{'role': 'system', 'content': SYSTEM_PROMPT},
-                    {'role': 'user', 'content': pilot_prompt(task_text, revision_text)}]
+        messages = [{'role': 'system', 'content': self.contract.system_prompt},
+                    {'role': 'user', 'content': self.contract.opening(task_text, revision_text)}]
         if mode == 'schema':
-            messages[0]['content'] += '\n\n' + SCHEMA_ADDENDUM
+            messages[0]['content'] += '\n\n' + self.contract.schema_addendum
         format_failures = 0
         while report.model_turns < self.max_turns:
             report.model_turns += 1
@@ -142,7 +170,7 @@ class OrchestratorLoop:
                         raise
                     report.deviations.append('tools-unsupported: %s' % refusal.message)
                     mode = report.mode = 'schema'
-                    messages = self.to_schema_history(messages)
+                    messages = self.to_schema_history(messages, self.contract.schema_addendum)
                     self.observer('switch', 'schema (tools не поддерживаются)')
                     continue
                 if finished == 'text-tool-call':
@@ -151,7 +179,7 @@ class OrchestratorLoop:
                         return self.finish(report)
                     report.deviations.append('text-tool-call')
                     mode = report.mode = 'schema'
-                    messages = self.to_schema_history(messages)
+                    messages = self.to_schema_history(messages, self.contract.schema_addendum)
                     self.observer('switch', 'schema (вызов инструмента пришёл текстом)')
                     continue
             else:
@@ -239,12 +267,12 @@ class OrchestratorLoop:
         return found.group(1) if found and not (content or '').strip().startswith('{') else (content or '')
 
     @staticmethod
-    def to_schema_history(messages):
+    def to_schema_history(messages, addendum=SCHEMA_ADDENDUM):
         """Перевод истории из формы tools в форму schema при смене режима."""
         converted = []
         for message in messages:
             if message['role'] == 'system':
-                converted.append({'role': 'system', 'content': message['content'] + '\n\n' + SCHEMA_ADDENDUM})
+                converted.append({'role': 'system', 'content': message['content'] + '\n\n' + addendum})
             elif message['role'] == 'assistant' and message.get('tool_calls'):
                 for call in message['tool_calls']:
                     converted.append({'role': 'assistant', 'content': json.dumps(
@@ -282,9 +310,9 @@ class OrchestratorLoop:
             return 'отказ %s' % result.get('error')
         if 'sessions' in result:
             return '%d сессий' % len(result['sessions'])
-        task = result.get('task', {})
-        return 'task %s %s%s' % (task.get('task_id', '')[:8], task.get('state'),
-                                 ' (повтор)' if result.get('deduplicated') else '')
+        task = result.get('task', result)
+        return 'task %s %s%s' % (task.get('task_id', '')[:12], task.get('state'),
+                                 ' (повтор)' if result.get('deduplicated') or result.get('duplicate') else '')
 
 
 class InProcessGateway:
