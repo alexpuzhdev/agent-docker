@@ -2,7 +2,7 @@
 # Узкая идемпотентная установка канала сессий на уже созданного гостя.
 #
 #   bash v2/install-sessions-guest.sh --check [--root DIR] [--with-direct]
-#   bash v2/install-sessions-guest.sh --install [--root DIR] [--with-tmux] [--with-direct]
+#   bash v2/install-sessions-guest.sh --install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks]
 #
 # Ставит ровно пять файлов и больше ничего:
 #   /usr/local/lib/atrice/sessions-responder.py
@@ -16,6 +16,16 @@
 #   /etc/systemd/system/atrice-session.service
 #   /etc/systemd/system/atrice-tmux-server.service
 #   /etc/udev/rules.d/60-atrice-session.rules
+# С --with-tasks (включает и --with-direct) — ещё три файла поручений задач
+# Atrice для управляемых сессий (v2/taskd): хук состояния, файл настроек
+# управляемых сессий и каталоги поручений:
+#   /usr/local/lib/atrice/task-hook.py
+#   /usr/local/lib/atrice/task-settings.json
+#   /usr/lib/tmpfiles.d/atrice-tasks.conf
+# Настройки пользователя Claude и обычные сессии не меняются: хуки получают
+# только сессии, которые служба запускает с --settings этого файла. Изменённую
+# службу прямого входа установка внутри гостя перезапускает: подключённые
+# прямые входы отсоединяются, сами сессии и сервер tmux живут дальше.
 # Без флага она не ставится и не включается: канал списка остаётся читающим, а
 # прямой вход — явно включаемым механизмом. Порт atrice.session появляется при
 # следующем запуске гостя, поэтому до перезапуска служба просто ждёт устройства.
@@ -58,8 +68,9 @@ prefix=''
 root_given=''
 with_tmux=''
 with_direct=''
+with_tasks=''
 usage() {
-    printf 'Использование: %s --check|--install [--root DIR] [--with-tmux] [--with-direct]\n' \
+    printf 'Использование: %s --check|--install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks]\n' \
         "${0##*/}" >&2
     exit 2
 }
@@ -70,6 +81,7 @@ while test $# -gt 0; do
         --root=*) prefix=${1#--root=}; root_given=1 ;;
         --with-tmux) with_tmux=1 ;;
         --with-direct) with_direct=1 ;;
+        --with-tasks) with_tasks=1; with_direct=1 ;;
         *) usage ;;
     esac
     shift
@@ -121,7 +133,15 @@ if test -n "$with_direct"; then
         "$source_root/v2/atrice-session.rules|/etc/udev/rules.d/60-atrice-session.rules|0644"
     )
 fi
+if test -n "$with_tasks"; then
+    payload+=(
+        "$source_root/v2/task-hook.py|/usr/local/lib/atrice/task-hook.py|0755"
+        "$source_root/v2/task-settings.json|/usr/local/lib/atrice/task-settings.json|0644"
+        "$source_root/v2/atrice-tasks.tmpfiles.conf|/usr/lib/tmpfiles.d/atrice-tasks.conf|0644"
+    )
+fi
 tmpfiles_config=/usr/lib/tmpfiles.d/atrice-sessions.conf
+tasks_tmpfiles=/usr/lib/tmpfiles.d/atrice-tasks.conf
 
 refuse() {
     printf 'Отказ: %s — %s\n' "$1" "$2" >&2
@@ -326,7 +346,18 @@ fi
 # существующий каталог только приводится к заданным правам, содержимое не
 # трогается, живой сокет агента остаётся на месте.
 systemd-tmpfiles --create "$tmpfiles_config"
+test -z "$with_tasks" || systemd-tmpfiles --create "$tasks_tmpfiles"
 for unit in "${units[@]}"; do
+    if test -n "$with_tasks" && test "$unit" = atrice-session.service && test "$changed" -ne 0 &&
+        systemctl is-active --quiet "$unit" && systemctl is-active --quiet atrice-tmux-server.service; then
+        # Поручениям нужна обновлённая служба сейчас, без перезапуска гостя.
+        # Перезапускается только служба прямого входа: сервер tmux и сессии в
+        # нём не трогаются, подключённые прямые входы отсоединяются.
+        systemctl enable "$unit"
+        systemctl restart "$unit"
+        printf '%s перезапущена: поручения задач доступны.\n' "$unit"
+        continue
+    fi
     if test "$unit" = atrice-session.service && systemctl is-active --quiet "$unit" &&
         { test "$changed" -ne 0 || ! systemctl is-active --quiet atrice-tmux-server.service; }; then
         systemctl enable "$unit"

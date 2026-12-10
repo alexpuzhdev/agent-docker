@@ -21,11 +21,14 @@ unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GI
 real_git=$(command -v git)
 work=$(mktemp -d)
 cleanup() {
-    for pid in ${server_pid:-} ${proxy_pid:-} ${writer_pid:-} ${gateway_pid:-}; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+    # Обработчик публикации запускается в своей группе: vm-git-host-writer
+    # выполняет его в подоболочке через exec, завершать нужно всю группу.
+    if [[ -n ${writer_pid:-} ]]; then kill -- -"$writer_pid" 2>/dev/null; wait "$writer_pid" 2>/dev/null; fi
+    for pid in ${server_pid:-} ${proxy_pid:-} ${gateway_pid:-}; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-token=glpat-fixture-token-00000001
+token=fixture-gitlab-token-00000001
 project=group/sub/project
 real_branch=agent/work-2026
 failures=0
@@ -376,7 +379,11 @@ direct_state=$work/host-state
 mkdir -p "$direct_root/v2/host" "$direct_state/vm-05/git"
 cp "$source_root/.env.example" "$direct_root/"
 cp "$source_root/v2/manage.sh" "$mirror_script" "$direct_root/v2/"
-cp "$source_root/v2/host/git_audit.py" "$source_root/v2/host/git-push-worker.py" "$direct_root/v2/host/"
+# Хостовая часть аудита: git_audit.py загружает соседний audit_inspect.py
+# (разбор нетекстовых файлов в отдельном процессе).
+cp "$source_root/v2/host/git_audit.py" "$source_root/v2/host/audit_inspect.py" \
+    "$source_root/v2/host/git-push-worker.py" "$direct_root/v2/host/"
+named 'хостовый аудит загружается из копии стенда' python3 -B "$direct_root/v2/host/git_audit.py" --help
 if [[ $mirror_script != */git-mirror.py ]]; then cp "$mirror_script" "$direct_root/v2/git-mirror.py"; fi
 printf '2 1024 8\n' > "$direct_state/vm-05/resources"
 printf 'http://127.0.0.1:1\n' > "$direct_state/vm-05/upstream"
@@ -436,7 +443,7 @@ named 'журнал недоступен в истории' test -z "$(git -C "$
 echo '=== Публикация из гостя через хост ==='
 wire="$work/gateway-tmp"
 mkdir "$wire"
-env AGD_DROP_ACK_FILE="$work/drop-ack" VM=vm-05 V2_STATE_DIR="$direct_state" bash "$direct_root/v2/manage.sh" vm-git-host-writer >"$work/writer.log" 2>&1 &
+setsid env AGD_DROP_ACK_FILE="$work/drop-ack" VM=vm-05 V2_STATE_DIR="$direct_state" bash "$direct_root/v2/manage.sh" vm-git-host-writer >"$work/writer.log" 2>&1 &
 writer_pid=$!
 socket="$direct_state/vm-05/git-host-ipc/publish.sock"
 for _ in $(seq 1 30); do
@@ -515,13 +522,13 @@ named 'в успешном пути не было 401' lacks "$requests" '401 '
 echo '=== Отказы ==='
 bad=$work/bad
 mkdir -p "$bad"
-sed 's/"token":"[^"]*"/"token":"glpat-wrong-token-99999999"/' \
+sed 's/"token":"[^"]*"/"token":"fixture-wrong-token-99999999"/' \
     "$work/repository.json" > "$bad/repository.json"
 bad_output=$(env GIT_MIRROR_ROOT="$bad/mirror" GIT_MIRROR_CONFIG="$bad/repository.json" \
     GIT_MIRROR_UPSTREAM="$work/upstream" AGD_TEST_CA="$work/tls/ca.crt" PATH="$PATH" \
     timeout 60 python3 "$mirror_script" sync 2>&1); bad_status=$?
 named 'неверный токен отклонён' test "$bad_status" -ne 0
-named 'токен не попал в сообщение об ошибке' lacks "$bad_output" 'glpat-wrong-token-99999999'
+named 'токен не попал в сообщение об ошибке' lacks "$bad_output" 'fixture-wrong-token-99999999'
 named 'адрес сервера не раскрыт при отказе' lacks "$bad_output" 'gitlab.localtest'
 named 'имя проекта не раскрыто при отказе' lacks "$bad_output" "$project"
 named 'сервер ответил 401 на чужой токен' has "$(cat "$journal")" '401 GET'

@@ -49,13 +49,14 @@ const sessionAttachNote = "подсвеченная сессия уже подк
 type menuAction string
 
 const (
-	actionNone    menuAction = ""
-	actionQuit    menuAction = "quit"
-	actionUp      menuAction = "up"
-	actionDown    menuAction = "down"
-	actionRefresh menuAction = "refresh"
-	actionCreate  menuAction = "create"
-	actionHelp    menuAction = "help"
+	actionNone         menuAction = ""
+	actionQuit         menuAction = "quit"
+	actionUp           menuAction = "up"
+	actionDown         menuAction = "down"
+	actionRefresh      menuAction = "refresh"
+	actionCreate       menuAction = "create"
+	actionHelp         menuAction = "help"
+	actionOrchestrator menuAction = "orchestrator"
 )
 
 // navigation переводит нажатую клавишу в действие навигации. Букв здесь нет

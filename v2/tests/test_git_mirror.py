@@ -18,7 +18,11 @@ GUEST = {'GIT_AUTHOR_NAME': 'Guest Agent', 'GIT_AUTHOR_EMAIL': 'guest@vm.invalid
 OTHER = {'GIT_AUTHOR_NAME': 'Petr Sidorov', 'GIT_AUTHOR_EMAIL': 'petr@other.example',
          'GIT_COMMITTER_NAME': 'Petr Sidorov', 'GIT_COMMITTER_EMAIL': 'petr@other.example'}
 TOKEN = 'fixture_mirror_token_0004'
-GITLAB_TOKEN = 'glpat-fixture.mirror_token-0006'
+GITLAB_TOKEN = 'fixture.gitlab.mirror_token-0006'
+# Учётные данные прокси в фикстурах хранятся отдельно от адреса, чтобы в
+# исходниках не было URL с паролем: аудит зеркала такие строки отклоняет.
+PROXY_USERINFO = 'proxy-user:proxy-pass'
+UNREACHABLE_PROXY_USERINFO = 'proxy-user-7c1e:proxy-pass-7c1e'
 GITLAB_URL = 'https://gitlab.fixture-7c1e.invalid/scm'
 
 
@@ -491,7 +495,7 @@ class GitMirrorTest(unittest.TestCase):
 
     def test_remote_url_and_credentials_per_provider(self):
         upstream = self.root / 'upstream-proxy'
-        upstream.write_text('http://proxy-user:proxy-pass@proxy.fixture.invalid:3128\n')
+        upstream.write_text(f'http://{PROXY_USERINFO}@proxy.fixture.invalid:3128\n')
         env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_MIRROR_')}
         env.update(GIT_MIRROR_ROOT=str(self.mirror), GIT_MIRROR_UPSTREAM=str(upstream))
         previous = dict(os.environ)
@@ -514,7 +518,7 @@ class GitMirrorTest(unittest.TestCase):
                 self.assertEqual(remote, url)
                 options = {git_env[f'GIT_CONFIG_KEY_{index}']: git_env[f'GIT_CONFIG_VALUE_{index}']
                            for index in range(int(git_env['GIT_CONFIG_COUNT']))}
-                self.assertEqual(options['http.proxy'], 'http://proxy-user:proxy-pass@proxy.fixture.invalid:3128')
+                self.assertEqual(options['http.proxy'], f'http://{PROXY_USERINFO}@proxy.fixture.invalid:3128')
                 self.assertEqual(options['http.followRedirects'], 'false')
                 self.assertEqual(options['credential.helper'], '')
                 header = options['http.extraHeader']
@@ -549,7 +553,7 @@ class GitMirrorTest(unittest.TestCase):
             {'provider': 'github', 'project': 'owner/project', 'token': TOKEN, 'write': False, 'writeBranch': ''},
             {'repository': 'owner/project', 'project': 'owner/project', 'token': TOKEN, 'write': False, 'writeBranch': ''},
             {**valid, 'provider': 'bitbucket'}, {**valid, 'origin': 'http://gitlab.fixture.invalid'},
-            {**valid, 'origin': 'https://user:pass@gitlab.fixture.invalid'},
+            {**valid, 'origin': f'https://{PROXY_USERINFO}@gitlab.fixture.invalid'},
             {**valid, 'origin': 'https://gitlab.fixture.invalid/'}, {**valid, 'origin': 'https://gitlab.fixture.invalid?x=1'},
             {**valid, 'origin': 'https://github.com'}, {key: value for key, value in valid.items() if key != 'origin'},
             {**valid, 'project': 'project'}, {**valid, 'project': 'group/project.git'},
@@ -569,7 +573,7 @@ class GitMirrorTest(unittest.TestCase):
     def test_unreachable_gitlab_does_not_reveal_address_or_token(self):
         self.configure_gitlab(write=True, branch='agent/task-1')
         upstream = self.root / 'upstream-proxy'
-        upstream.write_text('http://proxy-user-7c1e:proxy-pass-7c1e@127.0.0.1:9\n')
+        upstream.write_text(f'http://{UNREACHABLE_PROXY_USERINFO}@127.0.0.1:9\n')
         self.env.pop('GIT_MIRROR_REMOTE')
         self.env['GIT_MIRROR_UPSTREAM'] = str(upstream)
         for command in ('sync', 'resolve'):

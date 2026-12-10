@@ -29,22 +29,78 @@ function githubHost(origin) {
     const host = origin.slice('https://'.length).split('/', 1)[0].split(':', 1)[0];
     return host === 'github.com' || host.endsWith('.github.com');
 }
-const routes = new Map();
+// Гость обращается к проекту по нейтральному алиасу: /<алиас>.git. Прежний
+// адрес /project.git — это алиас project. Настоящие адреса, провайдеры и
+// токены шлюзу в режиме зеркал хоста не передаются вовсе.
+const legacyAlias = 'project';
+const aliasPattern = /^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const storePattern = /^[0-9a-f]{16}$/;
+const maxProjects = 16;
+const routePattern = /^\/([a-z0-9-]{1,32})\.git\/(?:info\/refs\?service=(git-upload-pack|git-receive-pack)|(git-upload-pack|git-receive-pack))$/;
 
-for (const operation of ['git-upload-pack', 'git-receive-pack']) {
-    const type = 'application/x-' + operation;
-    routes.set('GET /project.git/info/refs?service=' + operation, {
-        pathInfo: '/clean.git/info/refs', query: 'service=' + operation, operation,
-    });
-    routes.set('POST /project.git/' + operation, {
-        pathInfo: '/clean.git/' + operation, query: '', requestType: type + '-request', operation,
-    });
+function routeOf(method, url) {
+    const match = routePattern.exec(url);
+    if (!match || !aliasPattern.test(match[1])) return null;
+    const alias = match[1];
+    if (method === 'GET' && match[2]) {
+        return { alias, pathInfo: '/clean.git/info/refs', query: 'service=' + match[2], operation: match[2] };
+    }
+    if (method === 'POST' && match[3]) {
+        return {
+            alias, pathInfo: '/clean.git/' + match[3], query: '',
+            requestType: 'application/x-' + match[3] + '-request', operation: match[3],
+        };
+    }
+    return null;
 }
+
+// readManifest читает публичный манифест проектов хоста. null — манифеста
+// нет и действует прежний режим с одним зеркалом; исключение — манифест
+// повреждён, и шлюз не выдаёт ничего.
+function readManifest(publishedRoot) {
+    let text;
+    try {
+        text = fs.readFileSync(path.join(publishedRoot, 'projects.json'), 'utf8');
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    }
+    const manifest = JSON.parse(text);
+    if (manifest === null || typeof manifest !== 'object' || manifest.version !== 1 ||
+        manifest.projects === null || typeof manifest.projects !== 'object' || Array.isArray(manifest.projects) ||
+        Object.keys(manifest.projects).length > maxProjects) {
+        throw new Error('Некорректный манифест проектов.');
+    }
+    const projects = new Map();
+    for (const [alias, entry] of Object.entries(manifest.projects)) {
+        if (!aliasPattern.test(alias) || entry === null || typeof entry !== 'object' ||
+            typeof entry.store !== 'string' || !storePattern.test(entry.store) || typeof entry.write !== 'boolean') {
+            throw new Error('Некорректный манифест проектов.');
+        }
+        projects.set(alias, { store: entry.store, write: entry.write });
+    }
+    return projects;
+}
+
+// publishedTarget находит опубликованное хранилище алиаса. undefined —
+// алиас не выдаётся; гость не отличает неизвестный алиас от снятого.
+function publishedTarget(publishedRoot, alias) {
+    const projects = readManifest(publishedRoot);
+    if (projects === null) {
+        return alias === legacyAlias ? { root: publishedRoot, write: true, project: '' } : undefined;
+    }
+    const entry = projects.get(alias);
+    if (!entry) return undefined;
+    return { root: path.join(publishedRoot, 'projects', entry.store), write: entry.write, project: alias };
+}
+
+// Имя ветки upstream: тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
+const branchPattern = /^(?!.*\.\.)(?!.*\.lock(?:\/|$))(?:[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?\/)*[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?$/;
 
 function isWritableBranch(branch) {
     return typeof branch === 'string' && branch.length <= 120 &&
         branch !== 'main' && branch !== 'master' &&
-        /^(?:[a-zA-Z0-9][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(branch);
+        branchPattern.test(branch);
 }
 
 function readBranches(config) {
@@ -55,7 +111,7 @@ function readBranches(config) {
     for (const [alias, branch] of Object.entries(branches)) {
         if (!/^[a-z][a-z0-9-]{0,31}$/.test(alias) || ['main', 'work'].includes(alias) ||
             typeof branch !== 'string' || branch.length > 120 ||
-            !/^(?:[a-zA-Z0-9][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(branch)) {
+            !branchPattern.test(branch)) {
             throw new Error('Некорректная конфигурация веток чтения.');
         }
     }
@@ -175,13 +231,23 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     root = process.env.GIT_MIRROR_ROOT ?? mirrorRoot, locator = locate,
     publishedRoot = process.env.GIT_HOST_PUBLISHED_ROOT, publishSocket = process.env.GIT_HOST_PUBLISH_SOCKET) {
     return async (incoming, outgoing) => {
-        const route = routes.get(incoming.method + ' ' + incoming.url);
+        const route = routeOf(incoming.method, incoming.url);
         if (!route) return outgoing.writeHead(404).end();
 
         const writing = route.operation === 'git-receive-pack';
+        let target;
         if (publishedRoot) {
-            if (writing && !publishAvailable(publishSocket)) return outgoing.writeHead(403).end();
+            try {
+                target = publishedTarget(publishedRoot, route.alias);
+            } catch {
+                return outgoing.writeHead(503).end();
+            }
+            if (!target) return outgoing.writeHead(404).end();
+            if (writing && (!target.write || !publishAvailable(publishSocket))) return outgoing.writeHead(403).end();
         } else {
+            // Прежний режим с токеном в контейнере шлюза обслуживает только
+            // одно назначение: несколько проектов доступны лишь через хост.
+            if (route.alias !== legacyAlias) return outgoing.writeHead(404).end();
             let config;
             try {
                 config = readRepository(repositoryConfig);
@@ -199,18 +265,19 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
         if (route.operation === 'git-receive-pack' && encoding && encoding !== 'identity') {
             return outgoing.writeHead(415).end();
         }
-        let servingRoot = publishedRoot || root;
-        let location = publishedRoot
-            ? publishedGeneration(publishedRoot)
+        const storeRoot = target ? target.root : undefined;
+        let servingRoot = storeRoot || root;
+        let location = storeRoot
+            ? publishedGeneration(storeRoot)
             : await locator(root, incoming.method === 'GET' ? 'sync' : 'resolve');
         if (outgoing.destroyed || incoming.socket?.destroyed) return;
         if (!location) return outgoing.writeHead(incoming.method === 'GET' ? 502 : 409).end();
 
         const view = location;
         let pushHome;
-        if (publishedRoot && writing && incoming.method === 'POST') {
+        if (storeRoot && writing && incoming.method === 'POST') {
             try {
-                pushHome = await preparePush(root, publishedRoot, location);
+                pushHome = await preparePush(root, storeRoot, location);
             } catch {
                 return outgoing.writeHead(503).end();
             }
@@ -242,6 +309,7 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
                     AT_PUBLISH_HOOK: path.join(__dirname, 'host-push-hook.py'),
                     AT_PUBLISH_SOCKET: publishSocket,
                     AT_PUBLISHED_VIEW: view,
+                    AT_PUBLISH_PROJECT: target.project,
                     TMPDIR: pushHome,
                 } : {}),
             },
@@ -287,7 +355,7 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     };
 }
 
-if (require.main === module && !['--host-publication', '--host-write'].includes(process.argv[2])) {
+if (require.main === module && !['--host-publication', '--host-write', '--host-projects'].includes(process.argv[2])) {
     try {
         const settings = process.argv[2] === '--settings';
         const branchMap = process.argv[2] === '--read-branches';

@@ -35,6 +35,8 @@ class PushHook:
                 raise ValueError('Публикация содержит слишком большой или некорректный пакет Git.')
             pack.seek(0)
             request = {'generation': os.environ['AT_PUBLISHED_VIEW'], 'old': old, 'new': new, 'size': size}
+            if os.environ.get('AT_PUBLISH_PROJECT'):
+                request['project'] = os.environ['AT_PUBLISH_PROJECT']
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(550)
                 client.connect(os.environ['AT_PUBLISH_SOCKET'])
@@ -44,6 +46,10 @@ class PushHook:
                 client.shutdown(socket.SHUT_WR)
                 with client.makefile('rb') as acknowledgement:
                     reply = acknowledgement.readline(8)
+            if reply == b'partial\n':
+                raise ValueError('Изменения записаны в upstream, но новая копия на хосте не опубликована. '
+                                 'Проект открыт только для чтения до синхронизации хоста; затем выполните '
+                                 'git fetch. Повторять push не нужно.')
             if reply != b'ok\n':
                 raise ValueError('Хост не подтвердил публикацию. Проверьте состояние ветки и повторите push.')
 

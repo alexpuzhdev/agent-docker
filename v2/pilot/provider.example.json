@@ -1,0 +1,9 @@
+{
+  "provider": "litellm",
+  "base_url": "https://litellm.corp.example/v1",
+  "model": "<имя модели в LiteLLM>",
+  "api_key_file": "~/.config/atrice-pilot/litellm.key",
+  "ca_file": "",
+  "structured_output": "json_schema",
+  "timeout": 300
+}

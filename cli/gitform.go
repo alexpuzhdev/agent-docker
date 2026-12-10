@@ -32,11 +32,21 @@ var (
 	gitlabOrigin  = regexp.MustCompile(`^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?` +
 		`(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?` +
 		`(/[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]*)*$`)
-	branchName  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9_-]*/)*[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+	// Имя ветки upstream: тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
+	// В RE2 нет просмотра вперёд, поэтому «..» и суффикс .lock проверяет
+	// validBranchName.
+	branchName  = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?/)*[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?$`)
+	branchLock  = regexp.MustCompile(`\.lock(/|$)`)
 	branchAlias = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	githubToken = regexp.MustCompile(`^[a-zA-Z0-9_-]{10,512}$`)
 	gitlabToken = regexp.MustCompile(`^[a-zA-Z0-9_.-]{10,512}$`)
 )
+
+// validBranchName проверяет имя ветки upstream: части через /, каждая с буквы
+// или цифры, точка внутри части допустима, но не «..», не в конце части и не .lock.
+func validBranchName(branch string) bool {
+	return branchName.MatchString(branch) && !strings.Contains(branch, "..") && !branchLock.MatchString(branch)
+}
 
 // gitlabProjectValid повторяет проверку проекта GitLab из git_settings.
 func gitlabProjectValid(project string) bool {
@@ -74,6 +84,10 @@ const (
 	formNone formEvent = iota
 	formSave
 	formCancel
+	// formCheck и formClear — кнопки формы профиля оркестратора: проверка
+	// подключения и удаление сохранённого ключа.
+	formCheck
+	formClear
 )
 
 // newGitForm заполняет форму сохранённой настройкой, кроме токена: его
@@ -287,8 +301,8 @@ func (form gitForm) check(field gitField) string {
 			return "укажите отдельную ветку для записи, например agent/task-1"
 		case branch == "main" || branch == "master":
 			return "в main и master агент не пишет: возьмите отдельную ветку, например agent/task-1"
-		case len(branch) > 120 || !branchName.MatchString(branch):
-			return "латиница, цифры, - и _, части через /, например agent/task-1"
+		case len(branch) > 120 || !validBranchName(branch):
+			return "латиница, цифры, -, _ и точка, части через /, например agent/task-1"
 		}
 	case fieldReadBranches:
 		_, problem := form.readBranches()
@@ -332,7 +346,7 @@ func (form gitForm) readBranches() ([]string, string) {
 			return nil, "имена main и work заняты шлюзом: назовите ветку иначе, например reference"
 		case !branchAlias.MatchString(alias):
 			return nil, "«" + alias + "»: имя — строчная латиница, цифры и -, с буквы, например reference"
-		case len(branch) > 120 || !branchName.MatchString(branch):
+		case len(branch) > 120 || !validBranchName(branch):
 			return nil, "«" + branch + "»: ветка пишется как в репозитории, например release/test"
 		case seen[alias]:
 			return nil, "имя «" + alias + "» повторяется"

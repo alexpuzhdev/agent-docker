@@ -57,6 +57,7 @@ attach-session без создания, и только к сессии, кот�
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -875,6 +876,796 @@ def relay(port, child, descriptor):
             raise Gone
 
 
+# Поручения задач Atrice ------------------------------------------------------
+#
+# Хостовый сервис задач (v2/taskd) доставляет поручение рабочему Claude без
+# открытого терминала и забирает отчёт. Отдельные операции на этом же порту,
+# по одной на запрос, как create и resume:
+#
+#   task-create   новая управляемая сессия atr-<16 hex>: new-session -d без
+#                 подключения клиента, claude --session-id --name --settings
+#                 и короткая ссылка на поручение позиционным промптом;
+#   task-deliver  поручение в существующую управляемую сессию, только если её
+#                 хуки говорят idle: вставка ссылки (paste-buffer -p) и Enter;
+#   task-status   маркеры задачи, отчёт (кадрами данных), жива ли сессия и
+#                 что сообщили её хуки;
+#   task-cancel   намерение отмены, Escape, если сессия занята этой задачей,
+#                 и исход отмены; повтор после потерянного ответа Escape не
+#                 шлёт, а отдаёт записанный исход или «неизвестно»;
+#   task-sessions живость и состояние хуков нескольких управляемых сессий.
+#
+# Чего здесь нет намеренно. Текста от хоста в терминал: ссылка на поручение
+# строится здесь из task_id по фиксированному шаблону, а само поручение
+# приходит кадром данных и ложится файлом. Обычных сессий: доставка — только
+# в сессии с именем atr-…, запущенные этой же операцией с хуками. Повторной
+# доставки: каталог задачи создаётся один раз (mkdir), и вторая доставка того
+# же task_id получает отказ task-exists с перечнем маркеров.
+#
+# Ввод в терминал (ссылка, Enter, Escape) адресуется одной зафиксированной
+# панелью (её %id в tmux), а не именем сессии. Перед фиксацией и заново перед
+# каждым вводом гость подтверждает владельца, как owner_problem для resume:
+# живой процесс Claude с точным идентификатором разговора по реестру Claude
+# Code — потомок процесса этой панели и стоит на переднем плане её терминала.
+# Панель заменили, процесс сменился, Claude ушёл в фон или реестр молчит —
+# ввода нет, отказ.
+#
+# Маркеры в каталоге задачи (TASK_ROOT/<task_id>/):
+#   dispatch.json    намерение — пишется до запуска или вставки;
+#   delivered.json   доставлено — после подтверждения tmux;
+#   undelivered.json доставка не состоялась, в терминал ничего не ушло;
+#   pasted.json      ссылка вставлена, но Enter не отправлен: владелец панели
+#                    сменился между вставкой и Enter (решает оператор);
+#   cancel-intent.json намерение отмены — пишется до Escape, один раз;
+#   cancelled.json   исход отмены (escape: sent, not-needed, refused, failed);
+#   report.json      отчёт рабочего (его пишет сам Claude).
+# Только dispatch.json без двух других значит «неизвестно»: хост тогда не
+# повторяет доставку сам, а отдаёт задачу оператору.
+#
+# not_after — срок годности запроса по часам хоста: запрос, застрявший в
+# канале (порт занят интерактивным входом), после срока не исполняется.
+TASK_ROOT = os.environ.get('AGENT_DOCKER_TASK_ROOT', '/var/lib/atrice/tasks')
+TASK_STATE = os.environ.get('AGENT_DOCKER_TASK_STATE', '/run/atrice/tasks')
+TASK_SETTINGS = os.environ.get('AGENT_DOCKER_TASK_SETTINGS', '/usr/local/lib/atrice/task-settings.json')
+TASK_HOME = os.environ.get('AGENT_DOCKER_TASK_HOME', '/home/agent')
+TASK_ID = re.compile(r'^tsk_[0-9A-HJKMNP-TV-Z]{26}$')
+MANAGED_NAME = re.compile(r'^atr-[0-9a-f]{16}$')
+NONCE = re.compile(r'^[0-9a-f]{32}$')
+TASK_OPERATIONS = ('task-create', 'task-deliver', 'task-status', 'task-cancel', 'task-sessions')
+TASK_FLAGS = ('--session-id', '--name', '--settings')
+ASSIGNMENT_LIMIT = 32 * 1024
+TASK_REPORT_LIMIT = 256 * 1024
+MARKER_LIMIT = 4096
+DATA_WAIT = 5
+TASK_ROWS, TASK_COLS = 50, 160
+TASK_PANE_FIELDS = ('session_id', 'session_name', 'pane_id', 'pane_pid', 'pane_tty', 'pane_in_mode',
+                    'pane_dead', 'window_panes')
+TASK_PANE_FORMAT = '\t'.join('#{%s}' % name for name in TASK_PANE_FIELDS)
+TMUX_PANE_ID = re.compile(r'%[0-9]+')
+TMUX_SESSION_ID = re.compile(r'\$[0-9]+')
+# Сколько предков процесса Claude проверять, поднимаясь к процессу панели.
+TASK_ANCESTRY_LIMIT = 32
+
+
+class TaskRefused(Exception):
+    """Отказ операции задачи с машинным кодом; definite — в терминал ничего не ушло."""
+
+    def __init__(self, code, message, definite=True, **extra):
+        super().__init__(message)
+        self.code, self.message, self.definite, self.extra = code, message, definite, extra
+
+
+class TaskSpool:
+    """Каталог поручений в госте: ссылка на поручение, файлы и маркеры задачи.
+
+    Все открытия — без прохода по ссылкам; маркеры пишутся атомарно.
+    """
+
+    @staticmethod
+    def available():
+        return os.path.isdir(TASK_ROOT) and os.path.isfile(TASK_SETTINGS)
+
+    @staticmethod
+    def pointer(task_id):
+        folder = '%s/%s' % (TASK_ROOT, task_id)
+        return ('Поручение %s. Прочитай %s/assignment.md и выполни его. Отчёт сдай файлом '
+                '%s/report.json строго по описанию из поручения.' % (task_id, folder, folder))
+
+    @staticmethod
+    def open_directory(path, name=None):
+        """Каталог без прохода по ссылкам: корень как есть, подкаталог — O_NOFOLLOW."""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        root = os.open(path, flags)
+        if name is None:
+            return root
+        try:
+            return os.open(name, flags | os.O_NOFOLLOW, dir_fd=root)
+        finally:
+            os.close(root)
+
+    @staticmethod
+    def write_file(directory, name, data, exclusive=True):
+        """Новый файл в каталоге: временный, fsync и переименование (O_NOFOLLOW)."""
+        temporary = '.%s.%d.tmp' % (name, os.getpid())
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o640, dir_fd=directory)
+        try:
+            os.write(descriptor, data)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if exclusive:
+            try:
+                os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                os.unlink(temporary, dir_fd=directory)
+        else:
+            os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+
+    @staticmethod
+    def write_marker(directory, name, **fields):
+        try:
+            TaskSpool.write_file(directory, name, json.dumps(dict(fields, at=round(time.time(), 3))).encode())
+            return True
+        except FileExistsError:
+            return False
+
+    @staticmethod
+    def read_marker(directory, name):
+        data = read_regular(directory, name, MARKER_LIMIT)
+        if data is None:
+            return None
+        try:
+            value = json.loads(data.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            return {'unreadable': True}
+        return value if isinstance(value, dict) else {'unreadable': True}
+
+    @staticmethod
+    def markers(directory):
+        return {name: TaskSpool.read_marker(directory, name + '.json')
+                for name in ('dispatch', 'delivered', 'undelivered', 'pasted', 'cancel-intent', 'cancelled')}
+
+    @staticmethod
+    def working_directory(cwd):
+        """Рабочий каталог новой сессии: существующий каталог внутри TASK_HOME."""
+        problem = path_problem(cwd) if isinstance(cwd, str) and TaskRequest.encodable(cwd) else \
+            'рабочий каталог не подходит'
+        if problem:
+            raise TaskRefused('bad-request', problem)
+        real = os.path.realpath(cwd)
+        home = os.path.realpath(TASK_HOME)
+        if not (real == home or real.startswith(home + os.sep)) or not os.path.isdir(real):
+            raise TaskRefused('bad-cwd', 'рабочий каталог вне %s или его нет' % TASK_HOME)
+        return real
+
+    @staticmethod
+    def create_folder(task_id):
+        """Создаёт каталог задачи; существующий — отказ с его маркерами."""
+        try:
+            root = TaskSpool.open_directory(TASK_ROOT)
+        except OSError:
+            raise TaskRefused('no-spool', 'нет каталога поручений %s' % TASK_ROOT) from None
+        try:
+            try:
+                os.mkdir(task_id, 0o750, dir_fd=root)
+            except FileExistsError:
+                folder = os.open(task_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+                try:
+                    markers = TaskSpool.markers(folder)
+                finally:
+                    os.close(folder)
+                raise TaskRefused('task-exists', 'поручение %s уже было: повторно не доставляется' % task_id,
+                                  markers=markers) from None
+            return os.open(task_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+        finally:
+            os.close(root)
+
+
+class TaskRequest:
+    """Запрос операции задачи от хоста: поля по контракту, срок годности, кадр поручения."""
+
+    @staticmethod
+    def encodable(value):
+        """Строка, которую можно записать в UTF-8 (без непарных суррогатов)."""
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    @staticmethod
+    def fields(message, *names):
+        """Поля запроса задачи по контракту; любое негодное — отказ до действий."""
+        checks = {'task_id': TASK_ID, 'nonce': NONCE, 'session': MANAGED_NAME, 'conversation': CONVERSATION_ID}
+        values = []
+        for name in names:
+            value = message.get(name)
+            # fullmatch: «$» в match пропустил бы завершающий перевод строки.
+            if not isinstance(value, str) or not checks[name].fullmatch(value):
+                raise TaskRefused('bad-request', 'поле %s не подходит' % name)
+            values.append(value)
+        return values
+
+    @staticmethod
+    def check_fresh(message):
+        not_after = message.get('not_after')
+        if not isinstance(not_after, (int, float)) or isinstance(not_after, bool):
+            raise TaskRefused('bad-request', 'нет not_after')
+        if time.time() > not_after:
+            raise TaskRefused('expired', 'срок запроса истёк: он пролежал в канале и не исполняется')
+
+    @staticmethod
+    def read_data(port, expected, digest):
+        """Кадр данных с поручением: длина и sha256 из управления должны совпасть."""
+        if not isinstance(expected, int) or not 0 < expected <= ASSIGNMENT_LIMIT or \
+                not isinstance(digest, str) or len(digest) != 64:
+            raise TaskRefused('bad-request', 'размер или sha256 поручения не подходят')
+        deadline = time.monotonic() + DATA_WAIT
+        while True:
+            taken = port.take()
+            if taken is not None:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([port.descriptor], [], [], left)[0]:
+                raise TaskRefused('bad-request', 'поручение не пришло')
+            port.fill()
+        kind, payload = taken
+        port.data_taken = True
+        if kind != FRAME_DATA or len(payload) != expected or hashlib.sha256(payload).hexdigest() != digest:
+            raise TaskRefused('bad-request', 'поручение пришло не целиком или искажено')
+        try:
+            payload.decode('utf-8')
+        except UnicodeDecodeError:
+            raise TaskRefused('bad-request', 'поручение не в UTF-8') from None
+        return payload
+
+    @staticmethod
+    def drain_data(port, message):
+        """Отказ до чтения поручения: его кадр данных вычитывается, чтобы не остаться в потоке."""
+        if not isinstance(message.get('assignment_bytes'), int):
+            return
+        deadline = time.monotonic() + 1
+        while port.take() is None:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([port.descriptor], [], [], left)[0]:
+                return
+            try:
+                port.fill()
+            except Gone:
+                return
+
+
+class HookStates:
+    """Состояние управляемых сессий по их хукам (/run/atrice/tasks/<разговор>.json)."""
+
+    @staticmethod
+    def read(conversation):
+        """Что последним сообщили хуки сессии; None — сообщений не было."""
+        if not CONVERSATION_ID.fullmatch(conversation or ''):
+            return None
+        try:
+            directory = TaskSpool.open_directory(TASK_STATE)
+        except OSError:
+            return None
+        try:
+            value = TaskSpool.read_marker(directory, conversation + '.json')
+        finally:
+            os.close(directory)
+        if not value or value.get('unreadable'):
+            return value
+        return {key: value[key] for key in ('state', 'event', 'at', 'task', 'notification', 'pending', 'foreign')
+                if key in value}
+
+    @staticmethod
+    def mark_busy(conversation, task_id, pending=True):
+        """Сессия занята этим поручением, пока её хук не сообщит иное.
+
+        pending=True (доставка в существующую сессию): ссылка уходит, хода по ней
+        ещё не было, и запоздавшие Stop и idle_prompt прежнего хода состояние не
+        перекрывают. У новой сессии прежнего хода нет, pending не ставится.
+        Если хук уже сообщил о ходе по этой задаче, его запись не затирается.
+        """
+        try:
+            with HookStateLock() as state:
+                current = state.read(conversation)
+                if current.get('task') == task_id and current.get('event') not in (None, 'delivered'):
+                    return
+                entry = {'state': 'busy', 'event': 'delivered', 'at': round(time.time(), 3), 'task': task_id}
+                if pending:
+                    entry['pending'] = True
+                state.write(conversation, entry)
+        except OSError:
+            pass
+
+    @staticmethod
+    def restore(conversation, task_id, previous):
+        """Вернуть прежнее состояние, если доставка определённо не состоялась.
+
+        Только если в файле всё ещё запись этой доставки: событие хука, пришедшее
+        тем временем, важнее.
+        """
+        try:
+            with HookStateLock() as state:
+                current = state.read(conversation)
+                if current.get('event') == 'delivered' and current.get('task') == task_id:
+                    state.write(conversation, previous)
+        except OSError:
+            pass
+
+
+class TaskTmux:
+    """Обращения службы задач к общему серверу tmux."""
+
+    @staticmethod
+    def run(*arguments):
+        try:
+            result = subprocess.run([TMUX, '-N', '-S', SOCKET_PATH, *arguments], capture_output=True,
+                                    timeout=5, env=tmux_environment(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
+
+    @staticmethod
+    def alive(name):
+        return tmux_check('has-session', '-t', '=' + name)
+
+    @staticmethod
+    def panes(target):
+        """Панели сессии или одна панель: target — «=имя» (list-panes -s) или %id.
+
+        Список словарей TASK_PANE_FIELDS; [] — сессии или панели нет; None —
+        опросить tmux не удалось.
+        """
+        if TMUX_PANE_ID.fullmatch(target):
+            arguments = ['display-message', '-p', '-t', target, TASK_PANE_FORMAT]
+        else:
+            arguments = ['list-panes', '-s', '-t', target, '-F', TASK_PANE_FORMAT]
+        try:
+            result = subprocess.run([TMUX, '-N', '-S', SOCKET_PATH, *arguments], capture_output=True, text=True,
+                                    timeout=5, env=tmux_environment(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            problem = result.stderr.lower()
+            gone = any(mark in problem for mark in TMUX_ABSENT + ("can't find", 'not found'))
+            return [] if gone else None
+        lines = result.stdout.splitlines()
+        if TMUX_PANE_ID.fullmatch(target) and (not lines or lines[0].split('\t')[2:3] != [target]):
+            # display-message по исчезнувшему %id отвечает кодом 0 и пустыми полями.
+            return []
+        panes = []
+        for line in lines:
+            values = line.split('\t')
+            if len(values) != len(TASK_PANE_FIELDS):
+                return None
+            pane = dict(zip(TASK_PANE_FIELDS, values))
+            if not (TMUX_SESSION_ID.fullmatch(pane['session_id']) and TMUX_PANE_ID.fullmatch(pane['pane_id'])
+                    and pane['pane_pid'].isdigit()):
+                return None
+            panes.append(pane)
+        return panes
+
+
+class PaneOwner:
+    """Владелец панели управляемой сессии: живой Claude разговора на переднем плане её терминала."""
+
+    @staticmethod
+    def process_fields(pid):
+        """Поля /proc/<pid>/stat после имени: [1] ppid, [2] pgrp, [4] tty_nr, [5] tpgid,
+        [19] время запуска; None — процесса нет."""
+        try:
+            descriptor = os.open(os.path.join(PROC_DIR, str(pid), 'stat'),
+                                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            fields = os.read(descriptor, 4096).rsplit(b')', 1)[1].decode('ascii', 'replace').split()
+        except (OSError, IndexError):
+            return None
+        finally:
+            os.close(descriptor)
+        return fields if len(fields) > 19 else None
+
+    @staticmethod
+    def conversation_process(conversation):
+        """Живой процесс разговора по реестру Claude Code: (доступен ли реестр, pid, место tmux).
+
+        pid — None, если живого процесса нет или живых записей с этим разговором
+        больше одной: тогда владелец неоднозначен. Место — поле tmux записи (до
+        двоеточия) или None: Claude Code 2.1.326 вне окружения tmux его не пишет,
+        поэтому решает не оно, а связь процесса с панелью.
+        """
+        directory = storage('sessions')
+        if directory is None:
+            return False, None, None
+        try:
+            names = [entry.name for entry in os.scandir(directory)
+                     if entry.name.endswith('.json') and entry.is_file(follow_symlinks=False)]
+        except OSError:
+            os.close(directory)
+            return False, None, None
+        found = []
+        try:
+            for entry in names:
+                content = read_regular(directory, entry, RECORD_LIMIT)
+                try:
+                    record = json.loads(content) if content else None
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get('sessionId') != conversation:
+                    continue
+                pid = record.get('pid')
+                if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+                    continue
+                if process_alive(pid, record.get('procStart')):
+                    place = record.get('tmux')
+                    found.append((pid, place.split(':', 1)[0] if isinstance(place, str) else None))
+        finally:
+            os.close(directory)
+        if len({pid for pid, _ in found}) != 1:
+            return True, None, None
+        return True, found[0][0], found[0][1]
+
+    @staticmethod
+    def problem(conversation, name, pane):
+        """(код, причина) не вводить в панель pane от имени conversation, или None.
+
+        Коды: pane-busy — временное состояние панели (режим прокрутки или
+        копирования: Escape и вставка ушли бы tmux, а не Claude); pane-state — не
+        одна панель или её процесс завершён; owner-unconfirmed — владелец не
+        подтверждён.
+
+        Владелец доказывается процессом, а не именем: живой Claude этого
+        разговора по реестру — потомок процесса панели и на переднем плане её
+        терминала (его группа — группа переднего плана, терминал — терминал
+        панели). Любая непроверяемая часть — отказ.
+        """
+        if pane['session_name'] != name or pane['window_panes'] != '1':
+            return 'pane-state', 'в сессии %s не одна панель' % name
+        if pane['pane_dead'] != '0':
+            return 'pane-state', 'процесс панели сессии %s завершён' % name
+        if pane['pane_in_mode'] != '0':
+            return 'pane-busy', 'панель сессии %s в режиме прокрутки или копирования' % name
+        available, pid, place = PaneOwner.conversation_process(conversation)
+        if not available:
+            return 'owner-unconfirmed', 'нельзя подтвердить владельца сессии %s: реестр Claude Code недоступен' % name
+        if pid is None:
+            return 'owner-unconfirmed', ('реестр Claude Code не называет единственный живой процесс разговора '
+                                         'сессии %s' % name)
+        if place is not None and place != name:
+            return 'owner-unconfirmed', 'по реестру разговор идёт не в сессии %s' % name
+        pane_pid = int(pane['pane_pid'])
+        current, chain = pid, False
+        for _ in range(TASK_ANCESTRY_LIMIT):
+            if current == pane_pid:
+                chain = True
+                break
+            fields = PaneOwner.process_fields(current)
+            if fields is None or not fields[1].isdigit() or int(fields[1]) <= 1:
+                break
+            current = int(fields[1])
+        if not chain:
+            return 'owner-unconfirmed', 'процесс разговора не принадлежит панели сессии %s' % name
+        fields = PaneOwner.process_fields(pid)
+        try:
+            terminal = os.stat(pane['pane_tty']).st_rdev if pane['pane_tty'].startswith('/dev/') else None
+        except OSError:
+            terminal = None
+        if fields is None or terminal is None or not fields[4].lstrip('-').isdigit() \
+                or int(fields[4]) != terminal or fields[2] != fields[5]:
+            return 'owner-unconfirmed', 'Claude сессии %s не на переднем плане её панели' % name
+        return None
+
+    @staticmethod
+    def bind(name, conversation):
+        """Фиксирует единственную панель управляемой сессии с подтверждённым владельцем.
+
+        Дальше весь ввод идёт по её %id; перед каждым вводом — pane_unchanged.
+        """
+        panes = TaskTmux.panes('=' + name)
+        if panes is None:
+            raise TaskRefused('tmux', 'не удалось опросить панели сессии %s' % name)
+        if not panes:
+            raise TaskRefused('session-gone', 'сессии %s нет' % name)
+        if len(panes) != 1:
+            raise TaskRefused('pane-state', 'в сессии %s не одна панель' % name)
+        problem = PaneOwner.problem(conversation, name, panes[0])
+        if problem:
+            raise TaskRefused(*problem)
+        return panes[0]
+
+    @staticmethod
+    def unchanged(pane, name, conversation):
+        """(код, причина) не вводить в зафиксированную панель сейчас, или None.
+
+        Та же панель (%id), той же сессии ($id), с тем же процессом и терминалом,
+        и владелец подтверждается заново.
+        """
+        current = TaskTmux.panes(pane['pane_id'])
+        if current is None:
+            # Сбой опроса — не смена владельца: ввода нет, сессия не помечается.
+            return 'tmux', 'tmux не ответил при перепроверке панели сессии %s' % name
+        if not current:
+            return 'owner-unconfirmed', 'панели %s сессии %s больше нет' % (pane['pane_id'], name)
+        current = current[0]
+        for key in ('session_id', 'session_name', 'pane_pid', 'pane_tty'):
+            if current[key] != pane[key]:
+                return 'owner-unconfirmed', 'панель сессии %s заменена после проверки' % name
+        return PaneOwner.problem(conversation, name, current)
+
+
+class TaskOperations:
+    """Операции task-* гостевой службы: одна операция — один ответ управлением."""
+
+    @staticmethod
+    def create(port, message):
+        task_id, nonce, name, conversation = TaskRequest.fields(message, 'task_id', 'nonce', 'session', 'conversation')
+        title = message.get('title')
+        if not isinstance(title, str) or not TaskRequest.encodable(title) or title_problem(title):
+            raise TaskRefused('bad-request', 'имя сессии не подходит')
+        cwd = TaskSpool.working_directory(message.get('cwd'))
+        TaskRequest.check_fresh(message)
+        assignment = TaskRequest.read_data(port, message.get('assignment_bytes'), message.get('assignment_sha256'))
+        missing = [flag for flag in TASK_FLAGS if flag not in claude_flags()]
+        if missing:
+            raise TaskRefused('flags-missing', 'установленный Claude не знает %s' % ', '.join(missing))
+        names = tmux_names()
+        if names is None:
+            raise TaskRefused('tmux', 'не удалось опросить сессии tmux')
+        if name in names:
+            raise TaskRefused('session-exists', 'сессия %s уже есть' % name)
+        folder = TaskSpool.create_folder(task_id)
+        try:
+            TaskSpool.write_file(folder, 'assignment.md', assignment)
+            TaskSpool.write_marker(folder, 'dispatch.json', task_id=task_id, nonce=nonce, session=name, op='create')
+            agent = ['claude', '--session-id=' + conversation, '--name=' + title, '--settings=' + TASK_SETTINGS,
+                     TaskSpool.pointer(task_id)]
+            try:
+                create_detached(name, TASK_ROWS, TASK_COLS, agent, cwd)
+            except Refused as problem:
+                TaskSpool.write_marker(folder, 'undelivered.json', task_id=task_id, nonce=nonce, reason=str(problem))
+                raise TaskRefused('tmux', str(problem)) from None
+            HookStates.mark_busy(conversation, task_id, pending=False)
+            if not TaskTmux.alive(name):
+                # Сессия закрылась сразу: агент не запустился, но и поручения не получил.
+                TaskSpool.write_marker(folder, 'undelivered.json', task_id=task_id, nonce=nonce,
+                                       reason='сессия сразу закрылась')
+                raise TaskRefused('agent-exited', 'агент новой сессии сразу завершился')
+            TaskSpool.write_marker(folder, 'delivered.json', task_id=task_id, nonce=nonce, session=name)
+        finally:
+            os.close(folder)
+        return {'delivered': True, 'session': name}
+
+    @staticmethod
+    def deliver(port, message):
+        task_id, nonce, name, conversation = TaskRequest.fields(message, 'task_id', 'nonce', 'session', 'conversation')
+        TaskRequest.check_fresh(message)
+        assignment = TaskRequest.read_data(port, message.get('assignment_bytes'), message.get('assignment_sha256'))
+        # Панель и владелец — до каталога задачи: при отказе в госте ничего не остаётся.
+        pane = PaneOwner.bind(name, conversation)
+        state = HookStates.read(conversation)
+        if not state or state.get('state') != 'idle':
+            raise TaskRefused('session-busy', 'сессия %s не свободна по её хукам' % name,
+                              hook=state or {'state': 'unknown'})
+        folder = TaskSpool.create_folder(task_id)
+        try:
+            TaskSpool.write_file(folder, 'assignment.md', assignment)
+            TaskSpool.write_marker(folder, 'dispatch.json', task_id=task_id, nonce=nonce, session=name, op='deliver',
+                         pane=pane['pane_id'])
+            buffer = 'atrice-' + task_id
+            HookStates.mark_busy(conversation, task_id)
+
+            def undelivered(reason, code, message):
+                TaskTmux.run('delete-buffer', '-b', buffer)
+                TaskSpool.write_marker(folder, 'undelivered.json', task_id=task_id, nonce=nonce, reason=reason)
+                HookStates.restore(conversation, task_id, state)
+                return TaskRefused(code, message, folder_created=True)
+
+            # Текст ссылки — аргументом set-buffer, строится здесь из task_id: файл
+            # по пути рабочий (тот же пользователь) мог бы подменить своим текстом.
+            if not TaskTmux.run('set-buffer', '-b', buffer, '--', TaskSpool.pointer(task_id)):
+                raise undelivered('set-buffer', 'tmux', 'tmux не принял ссылку на поручение')
+            problem = PaneOwner.unchanged(pane, name, conversation)
+            if problem:
+                code = problem[0] if problem[0] != 'owner-unconfirmed' else 'owner-changed'
+                raise undelivered(code, code, problem[1] + ': ссылка не вставлена')
+            if not TaskTmux.run('paste-buffer', '-p', '-d', '-b', buffer, '-t', pane['pane_id']):
+                raise undelivered('paste-buffer', 'tmux', 'tmux не вставил ссылку в сессию')
+            time.sleep(0.3)
+            problem = PaneOwner.unchanged(pane, name, conversation)
+            if problem:
+                # Ссылка вставлена в строку ввода проверенного владельца, но не
+                # отправлена: хода нет, Enter в сменившуюся панель не уходит. Это
+                # не undelivered — ссылка в терминале есть, и любой Enter человека
+                # её отправит; хук остаётся busy, сессия ждёт оператора.
+                TaskSpool.write_marker(folder, 'pasted.json', task_id=task_id, nonce=nonce, reason=problem[0])
+                raise TaskRefused('owner-changed', problem[1] + ': ссылка вставлена, Enter не отправлен', pasted=True,
+                                  folder_created=True)
+            if not TaskTmux.run('send-keys', '-t', pane['pane_id'], 'Enter'):
+                # Ссылка уже в строке ввода, но не отправлена: исход неизвестен.
+                raise TaskRefused('partial', 'ссылка вставлена, Enter не отправлен', definite=False)
+            TaskSpool.write_marker(folder, 'delivered.json', task_id=task_id, nonce=nonce, session=name,
+                                   pane=pane['pane_id'])
+        finally:
+            os.close(folder)
+        return {'delivered': True, 'session': name}
+
+    @staticmethod
+    def status(port, message):
+        task_id, name, conversation = TaskRequest.fields(message, 'task_id', 'session', 'conversation')
+        reply = {'alive': TaskTmux.alive(name), 'hook': HookStates.read(conversation), 'exists': False,
+                 'markers': {}, 'report_bytes': 0}
+        report = b''
+        try:
+            folder = TaskSpool.open_directory(TASK_ROOT, task_id)
+        except OSError:
+            folder = None
+        if folder is not None:
+            try:
+                reply['exists'] = True
+                reply['markers'] = TaskSpool.markers(folder)
+                report = read_regular(folder, 'report.json', TASK_REPORT_LIMIT + 1) or b''
+            finally:
+                os.close(folder)
+        reply['report_bytes'] = len(report)
+        return reply, report
+
+    @staticmethod
+    def cancel(port, message):
+        """Отмена: намерение, Escape не больше одного раза и записанный исход.
+
+        Надгробие — каталог задачи с отметками отмены: запоздавшая доставка того
+        же task_id после этого получит task-exists. Escape уходит, только если
+        хуки говорят, что сессия занята именно этой задачей, и владелец панели
+        подтверждён.
+
+        cancel-intent.json пишется эксклюзивно при первом запросе. Перед каждой
+        попыткой Escape cancelled.json получает escape=pending, после — исход.
+        Повтор после потерянного ответа Escape не шлёт: отдаёт записанный исход,
+        а если исхода нет или он pending (служба упала посреди попытки) —
+        outcome=unknown, сверяет оператор. Новая попытка — только после исхода
+        refused: Escape тогда точно не уходил (панель в режиме прокрутки, Claude
+        ещё не записался в реестр); сколько ждать, решает хост.
+        """
+        task_id, name, conversation = TaskRequest.fields(message, 'task_id', 'session', 'conversation')
+        TaskRequest.check_fresh(message)
+        try:
+            root = TaskSpool.open_directory(TASK_ROOT)
+        except OSError:
+            raise TaskRefused('no-spool', 'нет каталога поручений %s' % TASK_ROOT) from None
+        try:
+            try:
+                os.mkdir(task_id, 0o750, dir_fd=root)
+                created = True
+            except FileExistsError:
+                created = False
+            folder = os.open(task_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+        finally:
+            os.close(root)
+        try:
+            state = HookStates.read(conversation) or {}
+            alive = TaskTmux.alive(name)
+            common = {'alive': alive, 'hook': state or None}
+            first = TaskSpool.write_marker(folder, 'cancel-intent.json', task_id=task_id, tombstone=created)
+            intent = TaskSpool.read_marker(folder, 'cancel-intent.json') or {}
+            tombstone = bool(intent.get('tombstone')) if not first else created
+            if not first:
+                outcome = TaskSpool.read_marker(folder, 'cancelled.json')
+                if not outcome or outcome.get('unreadable') or outcome.get('task_id') != task_id \
+                        or outcome.get('escape') not in ('sent', 'not-needed', 'refused', 'failed'):
+                    return dict(common, repeat=True, outcome='unknown', marked=False, interrupted=False,
+                                escape='unknown', tombstone=tombstone)
+                if outcome.get('escape') != 'refused':
+                    return dict(common, repeat=True, outcome='recorded', marked=False,
+                                interrupted=outcome.get('escape') == 'sent', escape=outcome.get('escape'),
+                                tombstone=tombstone, escape_problem=outcome.get('escape_problem'),
+                                retryable=False)
+            escape, escape_problem, retryable = 'not-needed', None, False
+            if alive and not tombstone and state.get('task') == task_id \
+                    and state.get('state') in ('busy', 'needs_input'):
+                # Escape прерывает ход Claude (и отклоняет запрос разрешения); хук
+                # Stop после прерывания не приходит, хост считает сессию прерванной.
+                TaskSpool.write_file(folder, 'cancelled.json', json.dumps(
+                    {'task_id': task_id, 'escape': 'pending', 'at': round(time.time(), 3)}).encode(), exclusive=False)
+                problem = None
+                try:
+                    pane = PaneOwner.bind(name, conversation)
+                    problem = PaneOwner.unchanged(pane, name, conversation)
+                except TaskRefused as refusal:
+                    problem = (refusal.code, refusal.message)
+                if problem:
+                    escape, escape_problem, retryable = 'refused', problem[1], True
+                else:
+                    escape = 'sent' if TaskTmux.run('send-keys', '-t', pane['pane_id'], 'Escape') else 'failed'
+            TaskSpool.write_file(folder, 'cancelled.json', json.dumps(
+                {'task_id': task_id, 'escape': escape, 'tombstone': tombstone, 'escape_problem': escape_problem,
+                 'retryable': retryable, 'at': round(time.time(), 3)}).encode(), exclusive=False)
+        finally:
+            os.close(folder)
+        return dict(common, repeat=not first, outcome='recorded', marked=True, interrupted=escape == 'sent',
+                    escape=escape, escape_problem=escape_problem, retryable=retryable, tombstone=tombstone)
+
+    @staticmethod
+    def sessions(port, message):
+        sessions = message.get('sessions')
+        if not isinstance(sessions, list) or len(sessions) > 16:
+            raise TaskRefused('bad-request', 'sessions — список до 16')
+        result = []
+        for item in sessions:
+            name, conversation = TaskRequest.fields(item if isinstance(item, dict) else {}, 'session', 'conversation')
+            result.append({'session': name, 'alive': TaskTmux.alive(name), 'hook': HookStates.read(conversation)})
+        return {'sessions': result}
+
+    @staticmethod
+    def serve(port, operation, message, label):
+        """Одна операция задачи: ответ управлением, отчёт — кадрами данных."""
+        data = b''
+        port.data_taken = False
+        try:
+            if not TaskSpool.available():
+                raise TaskRefused('tasks-off', 'поручения в этом госте не установлены')
+            if operation == 'task-create':
+                reply = TaskOperations.create(port, message)
+            elif operation == 'task-deliver':
+                reply = TaskOperations.deliver(port, message)
+            elif operation == 'task-status':
+                reply, data = TaskOperations.status(port, message)
+            elif operation == 'task-cancel':
+                reply = TaskOperations.cancel(port, message)
+            else:
+                reply = TaskOperations.sessions(port, message)
+            reply = dict(reply, ok=True)
+        except TaskRefused as refusal:
+            reply = dict(refusal.extra, ok=False, error=refusal.code, message=refusal.message,
+                         definite=refusal.definite)
+            if not port.data_taken:
+                TaskRequest.drain_data(port, message)
+        except (ValueError, TypeError) as error:
+            # Неожиданный ввод не роняет службу: исход неизвестен, решает хост.
+            reply = {'ok': False, 'error': 'internal', 'message': type(error).__name__, 'definite': False}
+        except OSError as error:
+            # Сбой файловой системы посреди операции: исход неизвестен, хост отдаст
+            # задачу оператору, а не повторит доставку.
+            reply = {'ok': False, 'error': 'io', 'message': 'ошибка ввода-вывода: %s' % error.strerror,
+                     'definite': False}
+        port.send(control_frame(dict(reply, api=API, id=label)))
+        for start in range(0, len(data), DATA_LIMIT):
+            port.send(frame(FRAME_DATA, data[start:start + DATA_LIMIT]))
+
+
+class HookStateLock:
+    """Блокировка .lock каталога состояний: та же, что у task-hook.py.
+
+    Под ней читается прежнее состояние сессии и пишется новое, поэтому хук и
+    служба не затирают друг друга.
+    """
+
+    def __init__(self):
+        self.directory = None
+        self.lock = None
+
+    def __enter__(self):
+        self.directory = TaskSpool.open_directory(TASK_STATE)
+        try:
+            self.lock = os.open('.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660,
+                                dir_fd=self.directory)
+            fcntl.flock(self.lock, fcntl.LOCK_EX)
+        except OSError:
+            os.close(self.directory)
+            raise
+        return self
+
+    def __exit__(self, *problem):
+        os.close(self.lock)
+        os.close(self.directory)
+
+    def read(self, conversation):
+        return TaskSpool.read_marker(self.directory, conversation + '.json') or {}
+
+    def write(self, conversation, entry):
+        TaskSpool.write_file(self.directory, conversation + '.json', json.dumps(entry).encode(), exclusive=False)
+
+
 def serve(port):
     """Один запрос: ping или открытие сессии с последующим релеем."""
     while True:
@@ -898,7 +1689,11 @@ def serve(port):
         # features — что служба умеет сверх open; у прежней сборки поля нет.
         port.send(control_frame({'api': API, 'ok': tmux_check('show-options', '-s', 'exit-empty'),
                                  'service': 'session', 'id': label,
-                                 'features': ['create', 'resume']}))
+                                 'features': ['create', 'resume'] +
+                                 (['tasks', 'task-owner'] if TaskSpool.available() else [])}))
+        return
+    if operation in TASK_OPERATIONS:
+        TaskOperations.serve(port, operation, message, label)
         return
     if operation not in ('open', 'create', 'resume'):
         port.send(control_frame({'api': API, 'ok': False, 'id': label,

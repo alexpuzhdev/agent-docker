@@ -702,9 +702,15 @@ func menuHelp() []string {
 		"В русской раскладке слеш — та же клавиша (точка).",
 		"",
 	}
+	nameWidth := 0
+	for _, command := range menuCommands {
+		if !command.hidden && len(command.name) > nameWidth {
+			nameWidth = len(command.name)
+		}
+	}
 	for _, command := range menuCommands {
 		if !command.hidden {
-			lines = append(lines, "  "+command.name+strings.Repeat(" ", 11-len(command.name))+command.summary)
+			lines = append(lines, "  "+command.name+strings.Repeat(" ", nameWidth+2-len(command.name))+command.summary)
 		}
 	}
 	lines = append(lines, "",

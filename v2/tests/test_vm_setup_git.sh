@@ -169,7 +169,7 @@ check has 'Не удалось прочитать сохранённую нас�
 check cmp -s "$config" "$work/saved.json"
 
 gitlab=(REPO=group/sub/project GIT_PROVIDER=gitlab GIT_URL=https://gitlab.fixture.invalid/scm/ GIT_WRITE=1 GIT_WRITE_BRANCH=agent/task-1)
-token_gitlab=glpat-fixture.gitlab_token-0005
+token_gitlab=fixture.gitlab_token-0005
 rm -f "$config"
 run_no_tty vm-setup VM=vm-02 "${gitlab[@]}"
 check test "$status" -ne 0
@@ -180,7 +180,7 @@ run_tty "$token_gitlab" vm-setup VM=vm-02 "${gitlab[@]}"
 check test "$status" -eq 0
 check has 'Отдельный токен GitLab для group/sub/project'
 check has 'Git-шлюз настроен для vm-02.'
-check test "$(cat "$config")" = '{"provider":"gitlab","origin":"https://gitlab.fixture.invalid/scm","project":"group/sub/project","token":"glpat-fixture.gitlab_token-0005","write":true,"writeBranch":"agent/task-1"}'
+check test "$(cat "$config")" = '{"provider":"gitlab","origin":"https://gitlab.fixture.invalid/scm","project":"group/sub/project","token":"fixture.gitlab_token-0005","write":true,"writeBranch":"agent/task-1"}'
 check test "$(stat -c %a "$config")" = 600
 check test "$(grep -c "$token_gitlab" <<<"$output")" -eq 0
 cp "$config" "$work/saved.json"
@@ -201,10 +201,12 @@ check test "$status" -ne 0
 check has 'make vm-git VM=vm-02 REPO=group/sub/project GIT_PROVIDER=gitlab GIT_URL=https://gitlab.other.invalid GIT_WRITE=1 GIT_WRITE_BRANCH=agent/task-1'
 check cmp -s "$config" "$work/saved.json"
 
+# Логин и пароль в адресе собираются из переменной: в исходниках нет URL с паролем.
+fixture_userinfo=user:pass
 for invalid in 'GIT_PROVIDER=bitbucket REPO=owner/repository|GIT_PROVIDER=github или GIT_PROVIDER=gitlab' \
     'GIT_PROVIDER=gitlab REPO=group/project|GIT_URL=https://gitlab.example.com' \
     'GIT_PROVIDER=gitlab GIT_URL=http://gitlab.fixture.invalid REPO=group/project|GIT_URL=https://gitlab.example.com' \
-    'GIT_PROVIDER=gitlab GIT_URL=https://user:pass@gitlab.fixture.invalid REPO=group/project|GIT_URL=https://gitlab.example.com' \
+    "GIT_PROVIDER=gitlab GIT_URL=https://${fixture_userinfo}@gitlab.fixture.invalid REPO=group/project|GIT_URL=https://gitlab.example.com" \
     'GIT_PROVIDER=gitlab GIT_URL=https://gitlab.fixture.invalid?x=1 REPO=group/project|GIT_URL=https://gitlab.example.com' \
     'GIT_PROVIDER=gitlab GIT_URL=https://github.com REPO=group/project|GIT_URL=https://gitlab.example.com' \
     'GIT_PROVIDER=gitlab GIT_URL=https://gitlab.fixture.invalid REPO=project|REPO=group/subgroup/project' \

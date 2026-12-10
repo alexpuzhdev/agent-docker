@@ -328,6 +328,8 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 				action = actionCreate
 			case "/help":
 				action = actionHelp
+			case "/orchestrator":
+				action = actionOrchestrator
 			case "/sessions":
 				enter = true
 			}
@@ -362,6 +364,11 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 			if err := screen.outside(console, "", func() bool { createVM(root, console); return true }); err != nil {
 				fmt.Fprintln(console.errors, err)
 				return 1
+			}
+			continue
+		case actionOrchestrator:
+			if err := orchestratorScreen(root, console); err != nil {
+				return 0
 			}
 			continue
 		case actionHelp:

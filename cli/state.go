@@ -240,7 +240,7 @@ func readGit(path string) (*Git, error) {
 	if len(stored.ReadBranches) > 0 && json.Unmarshal(stored.ReadBranches, &branches) == nil {
 		for alias, branch := range branches {
 			entry := clean(alias) + "=" + clean(branch)
-			if branchAlias.MatchString(alias) && branchName.MatchString(branch) {
+			if branchAlias.MatchString(alias) && validBranchName(branch) {
 				assignment.ReadBranches = append(assignment.ReadBranches, entry)
 			}
 		}
