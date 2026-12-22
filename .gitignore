@@ -1,5 +1,6 @@
 .env
 
 .v2-state/
+/v2/compose.vm-*.local.yaml
 /agd
 __pycache__/

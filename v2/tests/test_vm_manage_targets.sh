@@ -4,7 +4,7 @@ set -euo pipefail
 source_root=$(cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-unset VM LOG_TAIL LOG_SERVICE LOG_FOLLOW DISK_KEEP
+unset VM LOG_TAIL LOG_SERVICE LOG_FOLLOW DISK_KEEP V2_PROJECT_PREFIX V2_BASE_VOLUME
 
 mkdir -p "$work/project" "$work/bin" "$work/state/vm-02"
 cp -R "$source_root/Makefile" "$source_root/.env.example" "$source_root/v2" "$work/project/"
@@ -23,9 +23,24 @@ case "$1 ${2:-}" in
 esac
 all=$*
 rest=${all#*compose.yaml }
+if [[ $rest = "-f "* ]]; then
+    override=${rest#-f }
+    rest=${override#* }
+    override=${override%% *}
+fi
 # shellcheck disable=SC2086
 set -- $rest
 case ${1:-} in
+    config)
+        [[ $* = 'config --format json' ]] || exit 1
+        guest=${V2_PROJECT_PREFIX:-agent-docker-v2}-${VM_NAME}_guest
+        if [[ -n ${override:-} ]]; then
+            guest=$(awk '/name:/ {print $2}' "$override")
+        fi
+        printf '{"services":{"vm":{"volumes":[{"type":"%s","source":"guest","target":"/guest"},{"type":"volume","source":"base","target":"/images"}]}},"volumes":{"guest":{"name":"%s"},"base":{"name":"%s"}}}\n' \
+            "${FAKE_MOUNT_TYPE:-volume}" "$guest" "$V2_BASE_VOLUME"
+        test -z "${FAKE_CONFIG_FAIL:-}" || exit 1
+        ;;
     ps)
         if [[ -n ${FAKE_PS_FAIL:-} ]]; then exit 1; fi
         if [[ $* = *vm* ]]; then printf '%s' "${FAKE_RUNNING:-}"; fi
@@ -71,8 +86,28 @@ check lacks_call 'volume inspect'
     check test "$status" -ne 0
     check lacks_call 'volume inspect'
 ) 8>"$work/state/vm-02/services.lock"
+cat > "$work/project/v2/compose.vm-02.local.yaml" <<'EOF'
+volumes:
+  guest:
+    external: true
+    name: restored-disk
+EOF
+target vm-update-services VM=vm-02
+check test "$status" -eq 0
+check called 'source=restored-disk,target=/guest'
+check called 'compose.vm-02.local.yaml ps -q vm'
+check lacks_call 'agent-docker-v2-vm-02_guest'
+
+target vm-update-services VM=vm-02 FAKE_CONFIG_FAIL=1
+check test "$status" -ne 0
+check lacks_call 'volume inspect'
+target vm-update-services VM=vm-02 FAKE_MOUNT_TYPE=bind
+check test "$status" -ne 0
+check lacks_call 'volume inspect'
+
 target vm-update-services VM=vm-02 V2_PROJECT_PREFIX=lab V2_BASE_VOLUME=lab-base
 check test "$status" -eq 0
+check lacks_call 'compose.vm-02.local.yaml'
 check called 'volume inspect lab-vm-02_guest lab-base'
 check called '--network none --cap-drop ALL'
 check called 'source=lab-vm-02_guest,target=/guest'

@@ -52,7 +52,35 @@ compose() {
         mkdir -p "$GIT_CONTAINER_CONFIG" "$GIT_CONTAINER_MIRROR"
     fi
     export GIT_CONTAINER_CONFIG GIT_CONTAINER_MIRROR GIT_HOST_PUBLISHED_ROOT GIT_HOST_PUBLISH_SOCKET
-    docker compose --project-name "$project_prefix-$VM_NAME" -f "$root/v2/compose.yaml" "$@"
+    local override="$root/v2/compose.$VM_NAME.local.yaml"
+    local -a files=(-f "$root/v2/compose.yaml")
+    if [[ $project_prefix = agent-docker-v2 && -f $override ]]; then
+        files+=(-f "$override")
+    fi
+    docker compose --project-name "$project_prefix-$VM_NAME" "${files[@]}" "$@"
+}
+service_volumes() {
+    compose config --format json | python3 -c '
+import json
+import re
+import sys
+
+try:
+    config = json.load(sys.stdin)
+    mounts = config["services"]["vm"]["volumes"]
+    names = []
+    for path in ("/guest", "/images"):
+        mount, = (item for item in mounts if item["target"] == path)
+        name = config["volumes"][mount["source"]]["name"]
+        if mount["type"] != "volume" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            sys.exit(1)
+        names.append(name)
+    if names[0] == names[1]:
+        sys.exit(1)
+    print(*names)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+'
 }
 set_name() {
     VM_NAME=$1
@@ -1527,7 +1555,9 @@ case "$target" in
         flock -n 9 || fail "Идёт запуск или обслуживание $VM_NAME."
         running=$(compose ps -q vm) || fail "Не удалось проверить состояние $VM_NAME."
         test -z "$running" || fail "Сначала штатно остановите $VM_NAME. Остановка завершит все сессии tmux."
-        bash v2/update-services.sh "$image" "$project_prefix-${VM_NAME}_guest" "$V2_BASE_VOLUME"
+        volumes=$(service_volumes) || fail "Не удалось определить тома /guest и /images для $VM_NAME в Compose."
+        read -r guest_volume base_volume <<< "$volumes"
+        bash v2/update-services.sh "$image" "$guest_volume" "$base_volume"
         ;;
     vm-stop)
         configured
