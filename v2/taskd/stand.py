@@ -183,13 +183,12 @@ class Stand:
 
     PRINCIPAL = 'qwen-host'
 
-    def __init__(self, root=None, max_sessions=2, max_revisions=1, keep=False):
+    def __init__(self, root: str | Path | None = None, max_revisions: int = 1, keep: bool = False) -> None:
         self.keep = keep
         self.root = Path(root or tempfile.mkdtemp(prefix='atrice-taskd-stand-'))
         self.guest = StandGuest(self.root / 'guest')
         self.principals = Principals({'principals': {
-            self.PRINCIPAL: {'vms': {'vm-07': {'projects': {'atrice': str(self.guest.project)},
-                                               'max_sessions': max_sessions}},
+            self.PRINCIPAL: {'vms': {'vm-07': {'projects': {'atrice': str(self.guest.project)}}},
                              'max_revisions': max_revisions},
             'other-host': {'vms': {'vm-08': {'projects': {'atrice': '/home/agent/atrice'}}}}}})
         self.store_path = self.root / 'host' / 'tasks.db'

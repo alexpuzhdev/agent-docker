@@ -23,7 +23,8 @@ import re
 import secrets
 import time
 import unicodedata
-from pilot.contract import SchemaViolation, ToolCatalog
+
+from pilot.contract import SchemaViolation, ToolCatalog  # noqa: F401
 from pilot.orchestrator import ToolContract
 
 # Идентификаторы ------------------------------------------------------------
@@ -124,7 +125,7 @@ TOOL_SCHEMAS = {
     'list_sessions': {
         'description': ('Управляемые сессии рабочих Claude, в которые разрешено назначать задачи: '
                         'session_id, label, project, state (idle — свободна) и active_task. '
-                        'Также vms — где можно создать новую сессию и сколько ещё можно.'),
+                        'Поле vms содержит разрешённые ВМ и проекты.'),
         'parameters': {'type': 'object', 'properties': {'vm': _VM}, 'additionalProperties': False},
     },
     'start_task': {
@@ -164,6 +165,22 @@ TOOL_SCHEMAS = {
             'properties': {'task_id': _TASK,
                            'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': WAIT_MAX}},
             'required': ['task_id'],
+            'additionalProperties': False,
+        },
+    },
+}
+
+SUBMIT_FIELDS = ('request_id', 'vm', 'project', 'label', 'instructions')
+SUBMIT_SCHEMAS = {
+    'submit_task': {
+        'description': 'Выбрать сессию проекта и запросить подтверждение оператора.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                key: TOOL_SCHEMAS['start_task']['parameters']['properties'][key]
+                for key in (*SUBMIT_FIELDS, 'deadline_minutes')
+            },
+            'required': list(SUBMIT_FIELDS),
             'additionalProperties': False,
         },
     },

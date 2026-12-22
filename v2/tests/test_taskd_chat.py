@@ -75,10 +75,10 @@ class BridgeCase(unittest.TestCase):
 
 
 class DefaultsAndGrantsTest(BridgeCase):
-    def test_hello_offers_three_tools_and_nothing_is_allowed_by_default(self):
+    def test_hello_offers_four_tools_and_nothing_is_allowed_by_default(self) -> None:
         hello = self.bridge.handle({'op': 'hello'})
         self.assertEqual([tool['function']['name'] for tool in hello['tools']],
-                         ['list_sessions', 'start_task', 'get_task'])
+                         ['submit_task', 'list_sessions', 'start_task', 'get_task'])
         self.assertEqual((hello['grants'], hello['config_problem'], hello['principal']), ([], None, CHAT_PRINCIPAL))
         result, _ = self.call('list_sessions')
         self.assertEqual(result['error'], 'forbidden')  # без прав модель не видит ни ВМ, ни сессий
@@ -86,6 +86,24 @@ class DefaultsAndGrantsTest(BridgeCase):
         self.assertEqual(result['error'], 'forbidden')
         self.assertEqual(ui, {'missing_grant': {'vm': 'vm-05', 'project': None}})
         self.assertFalse(self.principals_path.exists())
+
+    def test_submit_selects_session_only_after_grant_and_waits_for_approval(self) -> None:
+        arguments = {'request_id': 'chat-submit-1', 'vm': 'vm-05', 'project': 'atrice', 'label': 'проверка',
+                     'instructions': 'Проверь проект'}
+        result, ui = self.call('submit_task', **arguments)
+        self.assertEqual(result['error'], 'forbidden')
+        self.assertEqual(ui['missing_grant'], {'vm': 'vm-05', 'project': 'atrice'})
+        self.allow(project='atrice')
+        result, ui = self.call('submit_task', **arguments)
+        self.assertEqual(result['state'], 'awaiting_approval')
+        self.assertEqual(ui['folder'], str(self.guest.project))
+        self.assertNotIn(ui['folder'], json.dumps(result))
+        self.assertEqual(self.call('submit_task', **arguments), ({**result, 'duplicate': True}, ui))
+        invalid, card = self.call('submit_task', session_id=ui['session_id'], **arguments)
+        self.assertEqual((invalid['error'], card), ('bad-arguments', {}))
+        self.assertEqual(self.bridge.handle({'op': 'reject', 'task_id': result['task_id']})['state'], 'rejected')
+        repeated, _ = self.call('submit_task', **arguments)
+        self.assertEqual((repeated['task_id'], repeated['state']), (result['task_id'], 'rejected'))
 
     def test_grant_validates_writes_private_file_and_keeps_other_principals(self):
         self.principals_path.parent.mkdir(parents=True, exist_ok=True)

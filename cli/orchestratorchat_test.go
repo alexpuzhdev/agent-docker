@@ -225,17 +225,17 @@ func TestChatWithoutStreamSupport(t *testing.T) {
 // Без профиля или ключа чат ведёт в /orchestrator и не отправляет запросов.
 func TestChatScreenRequiresSavedProfile(t *testing.T) {
 	root, store := orchestratorRoot(t)
-	typeInput(t, "x")
+	typeInput(t, "\x1b[B", "\x03")
 	output := &strings.Builder{}
-	chatScreen(root, store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
-	if !strings.Contains(output.String(), "откройте /orchestrator") {
+	menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{})
+	if !strings.Contains(output.String(), "Откройте /orchestrator") {
 		t.Fatalf("нет подсказки про /orchestrator:\n%s", output.String())
 	}
 	fake := newScriptedLiteLLM(t)
 	store.save(fake.profile(), "")
-	typeInput(t, "x")
+	typeInput(t, "\x1b[B", "\x03")
 	output.Reset()
-	chatScreen(root, store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard})
+	menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{})
 	if !strings.Contains(output.String(), "нет ключа") {
 		t.Fatal("нет подсказки о ключе")
 	}
@@ -244,23 +244,22 @@ func TestChatScreenRequiresSavedProfile(t *testing.T) {
 	}
 }
 
-// Вход из /orchestrator: два хода с контекстом, Esc — назад, профиль не
-// меняется, ключ на экране не появляется.
-func TestChatScreenFromOrchestrator(t *testing.T) {
+func TestMenuChatKeepsContextAcrossFocusChanges(t *testing.T) {
 	root, store := orchestratorRoot(t)
 	fake := newScriptedLiteLLM(t)
 	fake.streamChunks = []string{"Ответ модели"}
 	store.save(fake.profile(), fixtureKey)
 	profileBefore := readFile(t, store.profilePath())
-	// Фокус на поле ключа; Tab ×3 — «Чат с моделью».
-	typeInput(t, "\t", "\t", "\t", "\r", "Первый вопрос", "\r", "Второй вопрос", "\r", "\x1b", "\x1b")
-	output := &strings.Builder{}
-	if err := orchestratorScreen(root, streams{output: output, errors: io.Discard}); err != nil {
-		t.Fatal(err)
-	}
+	output := &syncBuffer{}
+	scriptInput(t, output, []scriptStep{
+		{"Чат · " + fixtureModel, "\x1b[B", 0}, {"", "Первый вопрос", 0}, {"", "\r", 0},
+		{"Ответ получен.", "Второй", 0}, {"", "\x1b[A", 0}, {"", "\x1b[B", 0}, {"", " вопрос", 0}, {"", "\r", 0},
+		{"› Второй вопрос", "\x1b[A", 200 * time.Millisecond}, {"", "\x03", 0},
+	})
+	menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{})
 	screen := output.String()
-	for _, expected := range []string{"чат с моделью " + fixtureModel, "Вы:     Второй вопрос", "Модель: Ответ модели",
-		"POST /v1/chat/completions, поток ответа"} {
+	for _, expected := range []string{"Чат с моделью " + fixtureModel, "› Второй вопрос", "● Ответ модели",
+		"Ожидаю ответ"} {
 		if !strings.Contains(screen, expected) {
 			t.Fatalf("на экране нет %q", expected)
 		}
@@ -276,37 +275,18 @@ func TestChatScreenFromOrchestrator(t *testing.T) {
 
 // --- Замечания независимого ревью 0005. ---
 
-// Во время ответа q и Ctrl+D — ввод, а не отмена; Esc и Ctrl+C отменяют.
-func TestChatKeysOnlyEscapeCancels(t *testing.T) {
-	typed := []string{"q", "\x04", "\x1b", "\x03", "й"}
-	position := 0
-	source := newKeyFeed(func() menuKey {
-		data := []byte(typed[position])
-		position++
-		return menuKey{key: decodeKey(data), data: data}
-	})
-	keys := chatKeys(source)
-	var cancels []bool
-	var data []string
-	for range typed {
-		pressed := keys.next()
-		cancels = append(cancels, cancelKey(pressed.key))
-		data = append(data, string(pressed.data))
-	}
-	if !reflect.DeepEqual(cancels, []bool{false, false, true, true, false}) || !reflect.DeepEqual(data, typed) {
-		t.Fatalf("отмена %v, ввод %q", cancels, data)
-	}
-}
-
-// Ctrl+L очищает историю: следующая реплика уходит без прежнего контекста.
 func TestChatCtrlLClearsHistory(t *testing.T) {
 	root, store := orchestratorRoot(t)
 	fake := newScriptedLiteLLM(t)
 	fake.streamChunks = []string{"Ответ"}
 	store.save(fake.profile(), fixtureKey)
-	typeInput(t, "\t", "\t", "\t", "\r", "Первый", "\r", "\x0c", "Второй", "\r", "\x1b", "\x1b")
-	output := &strings.Builder{}
-	orchestratorScreen(root, streams{output: output, errors: io.Discard})
+	output := &syncBuffer{}
+	scriptInput(t, output, []scriptStep{
+		{"", "\x1b[B", 0}, {"", "Первый", 0}, {"", "\r", 0},
+		{"Ответ получен.", "\x0c", 0}, {"", "Второй", 0}, {"", "\r", 0},
+		{"› Второй", "\x1b[A", 200 * time.Millisecond}, {"", "\x03", 0},
+	})
+	menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{})
 	_, posts := fake.recorded()
 	if len(posts) != 2 || len(posts[1]["messages"].([]any)) != 1 || !strings.Contains(output.String(), "История очищена") {
 		t.Fatalf("после Ctrl+L: %d запросов", len(posts))

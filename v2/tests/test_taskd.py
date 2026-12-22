@@ -15,9 +15,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 V2 = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(V2))
@@ -25,6 +28,7 @@ sys.path.insert(0, str(V2))
 from taskd import contract  # noqa: E402
 from taskd.claude_probe import FlagReport  # noqa: E402
 from taskd.dispatcher import Dispatcher, DispatcherBusy  # noqa: E402
+from taskd.guest import Delivery  # noqa: E402
 from taskd.policy import Principals  # noqa: E402
 from taskd.service import TaskService  # noqa: E402
 from taskd.store import TaskStore  # noqa: E402
@@ -177,11 +181,11 @@ class IdempotencyTest(ServiceCase):
         self.assertEqual(self.new_session(request_id='qwen-step-001', instructions='другое')['error'],
                          'request-conflict')
 
-    def test_session_limit_and_label(self):
+    def test_unique_label_without_session_limit(self) -> None:
         self.new_session('audit-a')
         self.assertEqual(self.new_session('audit-a')['error'], 'label-taken')
         self.new_session('audit-b')
-        self.assertEqual(self.new_session('audit-c')['error'], 'session-limit')
+        self.assertTrue(self.new_session('audit-c')['ok'])
 
     def test_reject_releases_reserved_session(self):
         task = self.new_session('audit-a')
@@ -964,7 +968,7 @@ class ReviewFindingsTest(ServiceCase):
         self.assertEqual(self.service.call('beta', 'list_sessions', {})['sessions'], [])
         self.assertEqual(self.start(principal='beta', session_id=first['session_id'])['error'], 'unknown-session')
         second = self.start(principal='beta', vm='vm-07', project='atrice', label='audit-a')
-        self.assertTrue(second['ok'], second)  # чужие label и лимит не мешают
+        self.assertTrue(second['ok'], second)
 
     def test_dispatcher_survives_executor_errors(self):
         class Exploding(RecordingExecutor):
@@ -1298,6 +1302,283 @@ class LayeringTest(unittest.TestCase):
                     inner = [child.lineno for child in ast.walk(node)
                              if isinstance(child, (ast.Import, ast.ImportFrom))]
                     self.assertEqual(inner, [], '%s: импорт внутри %s' % (name, node.name))
+
+
+class SubmitCase(ServiceCase):
+    """submit_task: API без модели, сессию выбирает сервис."""
+
+    def submit(self, principal: str = PRINCIPAL, service: TaskService | None = None,
+               **arguments: Any) -> dict[str, Any]:
+        arguments.setdefault('request_id', f'submit-{time.monotonic_ns()}')
+        arguments.setdefault('vm', 'vm-07')
+        arguments.setdefault('project', 'atrice')
+        arguments.setdefault('label', 'audit-a')
+        arguments.setdefault('instructions', 'Проверь модуль')
+        return (service or self.service).submit(principal, arguments)
+
+    def count(self, table: str) -> int:
+        queries = {
+            'requests': 'SELECT COUNT(*) AS n FROM requests',
+            'tasks': 'SELECT COUNT(*) AS n FROM tasks',
+            'sessions': 'SELECT COUNT(*) AS n FROM sessions',
+        }
+        return self.store.one(queries[table], ())['n']
+
+    def set_session(self, session_id: str, **fields: str | None) -> None:
+        with self.store.transaction() as connection:
+            self.store.update_session(connection, session_id, **fields)
+
+
+class SubmitIdempotencyTest(SubmitCase):
+    def test_repeat_returns_same_task_and_other_body_conflicts(self) -> None:
+        first = self.submit(request_id='api-submit-001')
+        self.assertTrue(first['ok'], first)
+        self.assertTrue(first['creates_session'])
+        again = self.submit(request_id='api-submit-001')
+        self.assertEqual((again['task_id'], again['duplicate']), (first['task_id'], True))
+        self.assertEqual((self.count('tasks'), self.count('sessions')), (1, 1))
+        self.assertEqual(self.submit(request_id='api-submit-001', instructions='другое')['error'], 'request-conflict')
+        self.assertEqual(self.submit(request_id='api-submit-001', label='audit-b')['error'], 'request-conflict')
+
+        self.assertEqual(self.start(request_id='api-submit-001', vm='vm-07', project='atrice', label='audit-a')
+                         ['error'], 'request-conflict')
+        self.assertEqual(self.count('tasks'), 1)
+        outcomes = [record['outcome'] for record in self.store.audit_records() if record['operation'] == 'submit_task']
+        self.assertEqual(outcomes[1], {'duplicate': first['task_id']})
+        self.assertTrue(self.store.verify_audit())
+        self.assertNotIn('Проверь модуль', json.dumps(self.store.audit_records(), ensure_ascii=False))
+
+    def test_repeat_after_completion_does_not_open_new_task(self) -> None:
+        first = self.submit(request_id='api-submit-002')
+        self.complete(first['task_id'])
+        again = self.submit(request_id='api-submit-002')
+        self.assertEqual((again['task_id'], again['state'], again['duplicate']), (first['task_id'], 'completed', True))
+        self.assertEqual(self.count('tasks'), 1)
+
+
+class SubmitSelectionTest(SubmitCase):
+    def test_reuses_own_idle_session_without_active_task(self) -> None:
+        first = self.submit(label='audit-a')
+        second = self.submit(label='audit-b', instructions='вторая')
+        self.assertTrue(second['creates_session'])
+        self.assertNotEqual(second['session_id'], first['session_id'])
+        self.complete(first['task_id'])
+        third = self.submit(label='любое имя', instructions='третья')
+        self.assertTrue(third['ok'], third)
+        self.assertEqual((third['session_id'], third['creates_session']), (first['session_id'], False))
+        self.assertEqual(third['state'], 'awaiting_approval')
+        self.assertEqual(self.count('sessions'), 2)
+
+    def test_idle_selection_has_constant_query_count(self) -> None:
+        queries: list[str] = []
+        connect = self.store.connect
+
+        def traced() -> sqlite3.Connection:
+            connection = connect()
+            connection.set_trace_callback(queries.append)
+            return connection
+
+        counts = []
+        for label in ('audit-a', 'audit-b'):
+            initial = self.new_session(label)
+            self.complete(initial['task_id'])
+            queries.clear()
+            with patch.object(self.store, 'connect', traced):
+                chosen = self.submit(label=label)
+            self.assertEqual(chosen['session_id'], initial['session_id'])
+            counts.append(sum(query.startswith('SELECT') for query in queries))
+            self.complete(chosen['task_id'])
+        self.assertGreater(counts[0], 0)
+        self.assertEqual(counts[0], counts[1], counts)
+
+    def test_idle_hook_does_not_override_active_task(self) -> None:
+        first = self.submit()
+        self.complete(first['task_id'])
+        pending = self.submit(instructions='повторная проверка')
+        self.assertEqual(pending['session_id'], first['session_id'])
+        next_task = self.submit(label='audit-b', instructions='независимая проверка')
+        self.assertTrue(next_task['creates_session'])
+        self.assertNotEqual(next_task['session_id'], pending['session_id'])
+
+    def test_same_label_is_preferred_among_free_sessions(self) -> None:
+        first = self.submit(label='audit-a')
+        second = self.submit(label='audit-b', instructions='вторая')
+        self.complete(first['task_id'])
+        self.complete(second['task_id'])
+        chosen = self.submit(label='audit-b', instructions='третья')
+        self.assertEqual(chosen['session_id'], second['session_id'])
+
+    def test_sessions_not_ready_are_not_chosen(self) -> None:
+        first = self.submit(label='audit-a')
+        self.complete(first['task_id'])
+        for fields in ({'hook_state': 'busy'}, {'hook_state': 'needs_input'}, {'hook_state': None},
+                       {'status': 'interrupted', 'hook_state': 'idle'}, {'status': 'reserved', 'hook_state': 'idle'}):
+            self.set_session(first['session_id'], status=fields.get('status', 'live'), hook_state=fields['hook_state'])
+            task = self.submit(label='audit-b', instructions=f'проверка {fields}')
+            self.assertTrue(task['ok'], task)
+            self.assertTrue(task['creates_session'])
+            self.assertNotEqual(task['session_id'], first['session_id'], fields)
+            self.service.reject('operator', task['task_id'], 'тест')
+
+    def test_sessions_exceed_legacy_limit_and_reuse_idle(self) -> None:
+        tasks = [self.submit(label=f'audit-{index}', instructions=f'задача {index}') for index in range(18)]
+        self.assertEqual(len({task['session_id'] for task in tasks}), 18)
+        view = self.service.call(PRINCIPAL, 'list_sessions', {})
+        self.assertEqual(len(view['sessions']), 18)
+        self.assertNotIn('can_create', view['vms'][0])
+        self.complete(tasks[0]['task_id'])
+        self.assertEqual(self.submit(label='next')['session_id'], tasks[0]['session_id'])
+
+    def test_label_of_busy_session_is_refused_when_creating(self) -> None:
+        self.submit(label='audit-a')
+        self.assertEqual(self.submit(label='audit-a', instructions='вторая')['error'], 'label-taken')
+
+    def test_concurrent_submits_ignore_legacy_limit(self) -> None:
+        service = TaskService(self.store, principals(max_sessions=1))
+        results, barrier = [], threading.Barrier(4)
+
+        def submit(index: int) -> None:
+            barrier.wait()
+            results.append(self.submit(service=service, request_id=f'race-{index:04d}', label=f'race-{index}',
+                                       instructions=f'гонка {index}'))
+        threads = [threading.Thread(target=submit, args=(index,)) for index in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(len({result['session_id'] for result in results}), 4)
+        self.assertEqual((self.count('tasks'), self.count('sessions')), (4, 4))
+        self.assertTrue(self.store.verify_audit())
+
+
+class SubmitIsolationTest(SubmitCase):
+    def setUp(self) -> None:
+        super().setUp()
+        shared = {'vms': {'vm-07': {'projects': {'atrice': '/home/agent/atrice', 'docs': '/home/agent/docs'},
+                                    'max_sessions': 2}}}
+        self.service = TaskService(self.store, Principals({'principals': {'alpha': shared, 'beta': shared}}),
+                                   SensitiveText(['sk-corp-secret-key']))
+
+    def test_other_principal_idle_session_is_never_taken(self) -> None:
+        mine = self.submit(principal='alpha')
+        self.complete(mine['task_id'])
+        theirs = self.submit(principal='beta')
+        self.assertTrue(theirs['ok'], theirs)
+        self.assertTrue(theirs['creates_session'])
+        self.assertNotEqual(theirs['session_id'], mine['session_id'])
+        self.assertEqual(self.service.call('beta', 'get_task', {'task_id': mine['task_id']})['error'], 'unknown-task')
+
+    def test_idle_session_of_other_project_is_not_taken(self) -> None:
+        docs = self.submit(principal='alpha', project='docs', label='docs-a')
+        self.complete(docs['task_id'])
+        atrice = self.submit(principal='alpha', project='atrice', label='audit-a')
+        self.assertTrue(atrice['creates_session'])
+        self.assertNotEqual(atrice['session_id'], docs['session_id'])
+
+        third = self.submit(principal='alpha', project='atrice', label='audit-b', instructions='ещё')
+        self.assertTrue(third['creates_session'])
+        self.assertNotIn(third['session_id'], {docs['session_id'], atrice['session_id']})
+
+    def test_rights_schema_and_instructions(self) -> None:
+        self.assertEqual(self.submit(principal='intruder')['error'], 'forbidden')
+        self.assertEqual(self.submit(principal='alpha', vm='vm-08')['error'], 'forbidden')
+        self.assertEqual(self.submit(principal='alpha', project='secret')['error'], 'forbidden')
+        self.assertEqual(self.submit(principal='alpha', instructions='ключ sk-corp-secret-key')['error'],
+                         'instructions-rejected')
+        self.assertEqual(self.submit(principal='alpha', instructions='текст\x1b[2J')['error'], 'instructions-rejected')
+        self.assertEqual(self.submit(principal='alpha', label='имя\n')['error'], 'bad-arguments')
+        self.assertEqual(self.service.submit('alpha', {'request_id': 'no-label-01', 'vm': 'vm-07',
+                                                       'project': 'atrice', 'instructions': 'x'})['error'],
+                         'bad-arguments')
+        self.assertEqual(self.submit(principal='alpha', session_id='vm-07:atr-0123456789abcdef')['error'],
+                         'bad-arguments')
+        self.assertEqual(self.count('tasks'), 0)
+        self.assertNotIn('sk-corp-secret-key', json.dumps(self.store.audit_records(), ensure_ascii=False))
+
+    def test_model_contract_is_unchanged(self) -> None:
+        self.assertEqual(sorted(contract.TOOL_SCHEMAS), ['get_task', 'list_sessions', 'start_task'])
+        result = self.service.call('alpha', 'submit_task', {'request_id': 'model-try-01', 'vm': 'vm-07',
+                                                            'project': 'atrice', 'label': 'x', 'instructions': 'x'})
+        self.assertEqual(result['error'], 'bad-arguments')
+        self.assertEqual(self.count('tasks'), 0)
+
+
+class SubmitApprovalTest(SubmitCase):
+    def test_nothing_reaches_guest_without_approval_even_for_reused_session(self) -> None:
+        executor = RecordingExecutor()
+        dispatcher = Dispatcher(self.store, principals(), executor, contract.ReportValidator(), refresh_seconds=0)
+        first = self.submit()
+        self.complete(first['task_id'])
+        reused = self.submit(instructions='вторая')
+        self.assertFalse(reused['creates_session'])
+        for _ in range(3):
+            dispatcher.step()
+        self.assertEqual(self.store.task(reused['task_id'])['state'], 'awaiting_approval')
+        self.assertFalse([call for call in executor.calls if call[0] == 'deliver'])
+        self.assertEqual([item['task_id'] for item in self.service.pending()], [reused['task_id']])
+        self.service.approve('operator', reused['task_id'])
+        with patch.object(executor, 'deliver', return_value=Delivery('delivered')) as deliver:
+            dispatcher.step()
+        deliver.assert_called_once()
+        self.assertEqual(deliver.call_args.args[0], 'task-deliver')
+        self.assertEqual(deliver.call_args.args[1]['task_id'], reused['task_id'])
+        self.assertEqual(self.store.task(reused['task_id'])['state'], 'running')
+
+
+class SubmitStandTest(StandCase):
+    def submit(self, request_id: str, **arguments: Any) -> dict[str, Any]:
+        arguments = dict({'request_id': request_id, 'vm': 'vm-07', 'project': 'atrice', 'label': 'audit-a',
+                          'instructions': 'Проверь модуль'}, **arguments)
+        return self.stand.service.submit_task(self.stand.PRINCIPAL, arguments)
+
+    def test_tmux_c_locale_preserves_pane_fields(self) -> None:
+        responder = self.stand.guest.responder
+        values = ('$1', 'atr-0123456789abcdef', '%3', '500', '/dev/pts/1', '0', '0', '1')
+        expected = dict(zip(responder.TASK_PANE_FIELDS, values))
+        output = responder.TASK_PANE_FORMAT
+        for field, value in expected.items():
+            output = output.replace('#{' + field + '}', value)
+        reply = subprocess.CompletedProcess([], 0, stdout=output.replace('\t', '_') + '\n')
+        with patch.object(subprocess, 'run', return_value=reply):
+            self.assertEqual(responder.TaskTmux.panes('=' + values[1]), [expected])
+            self.assertEqual(responder.TaskTmux.panes('%3'), [expected])
+
+    def test_cycle_to_report_and_reuse_of_same_session(self) -> None:
+        first = self.submit('stand-submit-1')
+        self.assertTrue(first['creates_session'], first)
+        self.assertEqual(self.submit('stand-submit-1')['task_id'], first['task_id'])
+        self.stand.service.approve('operator', first['task_id'])
+        done = self.stand.wait_state(first['task_id'], 'completed')
+        self.assertEqual(json.loads(done['report'])['outcome'], 'done')
+        view = self.stand.call('get_task', task_id=first['task_id'])
+        self.assertTrue(view['report']['untrusted'])
+        self.stand.dispatcher.refresh()
+        session = self.stand.store.session(first['session_id'])
+        self.assertEqual((session['status'], session['hook_state']), ('live', 'idle'))
+        second = self.submit('stand-submit-2', instructions='Проверь ещё раз')
+        self.assertTrue(second['ok'], second)
+        self.assertEqual((second['session_id'], second['creates_session']), (first['session_id'], False))
+        self.stand.service.approve('operator', second['task_id'])
+        self.stand.wait_state(second['task_id'], 'completed')
+        self.assertEqual(self.prompts(session['name']), 2)
+        self.assertEqual(self.stand.guest.sessions(), {session['name']})
+        self.assertEqual(self.submit('stand-submit-2', instructions='Проверь ещё раз')['task_id'], second['task_id'])
+        self.assertTrue(self.stand.store.verify_audit())
+
+    def test_busy_and_reserved_sessions_are_skipped(self) -> None:
+        busy = self.submit('stand-busy-01', instructions='[stand:slow=30] долгая работа')
+        self.stand.service.approve('operator', busy['task_id'])
+        self.stand.wait_state(busy['task_id'], 'running')
+        second = self.submit('stand-busy-02', label='audit-b', instructions='Проверь другое')
+        self.assertTrue(second['creates_session'], second)
+        self.assertNotEqual(second['session_id'], busy['session_id'])
+        third = self.submit('stand-busy-03', label='audit-c', instructions='Третья')
+        self.assertTrue(third['creates_session'], third)
+        self.assertNotIn(third['session_id'], {busy['session_id'], second['session_id']})
+        self.stand.service.reject('operator', third['task_id'], 'тест')
+        self.stand.service.reject('operator', second['task_id'], 'тест')
+        self.stand.service.cancel('operator', busy['task_id'])
+        self.stand.wait_state(busy['task_id'], 'cancelled')
 
 
 if __name__ == '__main__':

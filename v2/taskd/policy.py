@@ -1,10 +1,10 @@
-"""Права принципалов: какие ВМ и проекты, сколько сессий и доработок.
+"""Права принципалов: какие ВМ и проекты, сколько доработок.
 
 Файл .v2-state/orchestrator/principals.json (на хосте, в ВМ не монтируется):
 
     {"principals": {
        "qwen-host": {
-         "vms": {"vm-07": {"projects": {"atrice": "/home/agent/atrice"}, "max_sessions": 2}},
+         "vms": {"vm-07": {"projects": {"atrice": "/home/agent/atrice"}}},
          "max_revisions": 1}}}
 
 Проект — имя, видимое модели, и каталог внутри гостя, в котором запускается
@@ -22,10 +22,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .contract import PROJECT, VM_ID, TextPolicy
+from .protocols import GrantReader
 
 PRINCIPAL = re.compile(r'^[a-z0-9][a-z0-9@._-]{0,63}$')
 FOLDER_LIMIT = 1024
-DEFAULT_MAX_SESSIONS = 2
 DEFAULT_MAX_REVISIONS = 1
 
 
@@ -37,7 +37,6 @@ class PolicyError(ValueError):
 class VmGrant:
     vm: str
     projects: dict
-    max_sessions: int
 
 
 @dataclass(frozen=True)
@@ -54,7 +53,7 @@ class Grant:
         return grant.projects.get(project) if grant else None
 
 
-class Principals:
+class Principals(GrantReader):
     def __init__(self, document):
         self.grants = {}
         principals = document.get('principals') if isinstance(document, dict) else None
@@ -71,10 +70,7 @@ class Principals:
                 for project, folder in projects.items():
                     if not PROJECT.match(project) or not isinstance(folder, str) or not folder.startswith('/'):
                         raise PolicyError('проект %r: имя или каталог не подходят' % project)
-                maximum = vm_spec.get('max_sessions', 2)
-                if not isinstance(maximum, int) or not 1 <= maximum <= 8:
-                    raise PolicyError('max_sessions — от 1 до 8')
-                vms[vm] = VmGrant(vm, dict(projects), maximum)
+                vms[vm] = VmGrant(vm, dict(projects))
             revisions = spec.get('max_revisions', 1)
             if not isinstance(revisions, int) or not 0 <= revisions <= 3:
                 raise PolicyError('max_revisions — от 0 до 3')
@@ -84,7 +80,7 @@ class Principals:
     def load(cls, path):
         return cls(json.loads(Path(path).read_text(encoding='utf-8')))
 
-    def grant(self, principal):
+    def grant(self, principal: str) -> Grant | None:
         return self.grants.get(principal)
 
 
@@ -92,7 +88,7 @@ class GrantProblem(ValueError):
     pass
 
 
-class PrincipalsFile:
+class PrincipalsFile(GrantReader):
     """principals.json, перечитываемый при каждом обращении.
 
     Сервис и исполнитель получают его вместо Principals: проект, разрешённый
@@ -121,7 +117,7 @@ class PrincipalsFile:
             return 'principals.json не прочитан: %s' % error
         return None
 
-    def grant(self, principal):
+    def grant(self, principal: str) -> Grant | None:
         """Права принципала. Нечитаемый файл — не «прав нет», а PolicyError:
         исполнитель тогда пропускает шаг, а не проваливает подтверждённые задачи."""
         try:
@@ -159,20 +155,19 @@ class PrincipalsFile:
             return []
         if grant is None:
             return []
-        return [{'vm': vm, 'project': project, 'folder': folder, 'max_sessions': vm_grant.max_sessions}
+        return [{'vm': vm, 'project': project, 'folder': folder}
                 for vm, vm_grant in sorted(grant.vms.items()) for project, folder in sorted(vm_grant.projects.items())]
 
-    def allow(self, principal, vm, project, folder, max_sessions=None):
+    def allow(self, principal: str, vm: str, project: str, folder: str) -> None:
         """Разрешить проект в ВМ; остальные принципалы и проекты не меняются."""
         ProjectGrant.check(vm, project, folder)
         with self.locked():
             document = self.document()
             principals = document.setdefault('principals', {})
             spec = principals.setdefault(principal, {'vms': {}, 'max_revisions': DEFAULT_MAX_REVISIONS})
-            vm_spec = spec.setdefault('vms', {}).setdefault(vm, {'projects': {}, 'max_sessions': DEFAULT_MAX_SESSIONS})
+            vm_spec = spec.setdefault('vms', {}).setdefault(vm, {'projects': {}})
             vm_spec.setdefault('projects', {})[project] = folder
-            if max_sessions is not None:
-                vm_spec['max_sessions'] = max_sessions
+            vm_spec.pop('max_sessions', None)
             self.write(document)
 
     def revoke(self, principal, vm, project):

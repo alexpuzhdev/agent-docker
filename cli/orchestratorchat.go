@@ -11,12 +11,7 @@ import (
 	"unicode"
 )
 
-// Чат с моделью оркестратора — минимальный диалог из TUI по сохранённому
-// хостовому профилю. Первый этап: без инструментов и без доступа к рабочим
-// ВМ — запросы идут только к LiteLLM, тем же клиентом, что и проверки
-// /orchestrator. История живёт в памяти, пока открыт экран, и никуда не
-// пишется.
-
+// История чата главного экрана живёт в памяти до выхода или смены профиля.
 const (
 	// chatOutputTokens — лимит вывода одного ответа. Без лимита запрос не
 	// отправляется (см. modelConnection.complete).
@@ -30,6 +25,7 @@ type chatEntry struct {
 	role string // "user" | "assistant" | "atrice"
 	text string
 	// note — пометка под репликой: время ответа, отмена, ошибка.
+	brief   string
 	note    string
 	failed  bool
 	pending bool
@@ -193,6 +189,12 @@ func (session *chatSession) generate(ctx context.Context) error {
 	}
 	entry.text = result.text
 	entry.note = chatMetrics(result)
+	if result.finish != "length" && len(result.notes) == 0 {
+		entry.brief = seconds(result.total)
+		if n := result.usage.completionTokens; n != nil {
+			entry.brief += fmt.Sprintf(" · токенов ответа %d", *n)
+		}
+	}
 	if result.finish == "length" {
 		entry.note += fmt.Sprintf("; ответ обрезан лимитом %d токенов", chatOutputTokens)
 	}
@@ -205,6 +207,7 @@ func (session *chatSession) generate(ctx context.Context) error {
 		if strings.TrimSpace(entry.text) == "" {
 			entry.text = "(модель не ответила текстом)"
 		}
+		entry.brief = ""
 		result.toolCalls = nil
 	}
 	if len(result.toolCalls) == 0 {
@@ -284,10 +287,11 @@ func (session *chatSession) execute(ctx context.Context, call toolCall) error {
 			"message": "в аргументах учётные данные модели"})
 		return nil
 	}
-	// start_task меняет состояние сервиса: его исход нужен целиком, поэтому
+	assignment := call.Name == "start_task" || call.Name == "submit_task"
+	// Назначение меняет состояние сервиса, поэтому
 	// Esc его не обрывает (иначе задача осталась бы без карточки).
 	callContext := ctx
-	if call.Name == "start_task" {
+	if assignment {
 		callContext = context.WithoutCancel(ctx)
 	}
 	reply, err := session.tools.bridge.request(callContext, "call", map[string]any{"name": call.Name, "arguments": arguments})
@@ -295,7 +299,7 @@ func (session *chatSession) execute(ctx context.Context, call toolCall) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if call.Name == "start_task" {
+		if assignment {
 			// Запрос мог дойти до сервиса позже: задача тогда ждёт решения без карточки.
 			session.say("Atrice: сервис задач не ответил на назначение ("+plainText(err.Error())+"): исход "+
 				"неизвестен. Если задача появилась (/tasks, «ждёт подтверждения»), отмените её: /cancel tsk_….", true)
@@ -315,16 +319,16 @@ func (session *chatSession) execute(ctx context.Context, call toolCall) error {
 	}
 	ok, _ := result["ok"].(bool)
 	switch {
-	case call.Name == "start_task" && ok && text(result, "state") == "awaiting_approval" && ui != nil:
+	case assignment && ok && text(result, "state") == "awaiting_approval" && ui != nil:
 		session.setMode(&chatDecision{call: call, result: result, card: ui}, nil)
 		session.say(decisionCard(ui), false)
 		return errTurnWaits
-	case call.Name == "start_task" && ok:
+	case assignment && ok:
 		// Тот же request_id: назначение уже решено раньше — повторно не спрашиваем.
 		session.say("Atrice: это назначение уже было (задача "+text(result, "task_id")+", "+
 			taskStateWord(text(result, "state"))+"): повторного подтверждения не нужно.", false)
 		return session.follow(ctx, result, "решено ранее")
-	case call.Name == "start_task" && text(result, "error") == "forbidden" && ui["missing_grant"] != nil:
+	case assignment && text(result, "error") == "forbidden" && ui["missing_grant"] != nil:
 		missing, _ := ui["missing_grant"].(map[string]any)
 		ask := &chatGrantAsk{call: call, result: result, vm: text(missing, "vm"), project: text(missing, "project")}
 		session.setMode(nil, ask)
@@ -626,11 +630,11 @@ func (session *chatSession) command(ctx context.Context, line string) error {
 		case reply["ok"] != true:
 			session.say("Atrice: место не освобождено: "+text(reply, "message"), true)
 		default:
-			session.say("Atrice: место сессии "+argument+" освобождено; саму сессию в ВМ Atrice не закрывает.", false)
+			session.say("Atrice: сессия "+argument+" исключена из назначений и остаётся открытой в ВМ.", false)
 		}
 	default:
 		session.say("Atrice: команды — /tasks, /status tsk_…, /cancel tsk_…, /resolve tsk_… (задачу, ждущую "+
-			"оператора, — в failed), /release vm-NN:atr-… (освободить место сессии)", true)
+			"оператора, в failed), /release vm-NN:atr-… (исключить из назначений)", true)
 	}
 	return nil
 }
@@ -788,11 +792,14 @@ func wrapText(rows []string, width int) []string {
 
 // chatView — всё, что рисует экран чата.
 type chatView struct {
-	model   string
-	session *chatSession
-	input   line
-	notice  string
-	feed    *keyFeed
+	model                    string
+	session                  *chatSession
+	input                    line
+	notice                   string
+	height, width            int
+	cursorLine, cursorColumn int
+	scroll                   int
+	details                  bool
 	// decisionShown — когда экран впервые показал карточку решения.
 	decisionShown time.Time
 }
@@ -800,7 +807,10 @@ type chatView struct {
 // cardReadable — человек видел назначение целиком: оно помещается в окно
 // карточкой или прочитано просмотром (v).
 func (view chatView) cardReadable(decision *chatDecision) bool {
-	height, width := terminalSize()
+	height, width := view.height, view.width
+	if height == 0 {
+		height, width = terminalSize()
+	}
 	return decision.viewed || cardComplete(decision.card) && cardFits(decision.card, width, height)
 }
 
@@ -844,282 +854,17 @@ func instructionsPager(decision *chatDecision, feed *keyFeed, console streams) e
 	}
 }
 
-// renderChatScreen рисует экран: история снизу вверх до высоты окна, строка
-// статуса и строка ввода. Текст модели проходит через displayText.
-func renderChatScreen(view chatView, width, height int) string {
-	if width < 20 {
-		width = 20
-	}
-	header := []string{
-		truncate(colors.accent("atrice "+version+" — чат с моделью "+plainText(view.model)), width),
-		truncate(colors.muted("Профиль оркестратора с хоста; история только в памяти."), width),
-	}
-	for _, row := range wrapText(displayText(view.session.tools.summary()), width) {
-		header = append(header, truncate(colors.muted(row), width))
-	}
-	header = append(header, "")
-	room := height - len(header) - 3
-	if room < 1 {
-		room = 1
-	}
-	// Рисуется только видимый хвост истории: длинный разговор не
-	// переносится целиком на каждом кадре индикатора.
-	var body []string
-	entries := view.session.view()
-	first := len(entries)
-	for lines := 0; first > 0 && lines < room; first-- {
-		lines += 2 + strings.Count(entries[first-1].text, "\n") + len([]rune(entries[first-1].text))/max(width/2, 1)
-	}
-	for _, entry := range entries[first:] {
-		label, paint := "Вы:     ", colors.accent
-		switch entry.role {
-		case "assistant":
-			label, paint = "Модель: ", func(text string) string { return text }
-		case "atrice":
-			label, paint = "        ", colors.good
-			if entry.failed {
-				paint = colors.bad
-			}
-		}
-		rows := wrapText(displayText(entry.text), width-len([]rune(label)))
-		switch {
-		case entry.pending && entry.text == "" && entry.reasoning:
-			// Текст рассуждения не показывается: только факт и время ожидания.
-			rows = []string{colors.muted("Модель рассуждает · ждём ответ " + seconds(time.Since(entry.started)))}
-		case entry.pending && entry.role == "atrice":
-			rows[len(rows)-1] += colors.muted(" · " + seconds(time.Since(entry.started)))
-		case entry.pending:
-			rows[len(rows)-1] += "▍"
-		}
-		for index, row := range rows {
-			prefix := strings.Repeat(" ", len([]rune(label)))
-			if index == 0 {
-				prefix = label
-			}
-			body = append(body, truncate(paint(prefix)+row, width))
-		}
-		if entry.note != "" {
-			tone := colors.muted
-			if entry.failed && entry.role != "atrice" {
-				tone = colors.bad
-			}
-			for _, row := range wrapText(displayText(entry.note), width-8) {
-				body = append(body, truncate("        "+tone(row), width))
-			}
-		}
-		body = append(body, "")
-	}
-	keys := "Enter — отправить   Esc — отменить ответ или вернуться   Ctrl+L — очистить историю   /tasks /status /cancel"
-	prompt := "> "
-	decision, ask := view.session.mode()
-	switch {
-	case decision != nil && !view.cardReadable(decision):
-		keys, prompt = "v и Enter — прочитать назначение целиком   n и Enter или Esc — отклонить", "решение (v/n): "
-	case decision != nil:
-		keys, prompt = "y и Enter — подтвердить и запустить   v — целиком   n и Enter или Esc — отклонить", "решение (y/n): "
-	case ask != nil:
-		keys, prompt = "Enter — разрешить проект   Esc — не разрешать", "каталог в ВМ: "
-	}
-	footer := []string{
-		truncate(view.notice, width),
-		truncate(colors.muted(keys), width),
-		promptLine(line{runes: append([]rune(prompt), view.input.runes...), cursor: view.input.cursor + len([]rune(prompt))}, width),
-	}
-	if len(body) > room {
-		body = body[len(body)-room:]
-	}
-	lines := append(append(header, body...), footer...)
-	return strings.Join(lines, "\r\n")
-}
-
 // chatProfileProblem — почему чат не может начаться, словами для оператора.
 func chatProfileProblem(profile orchestratorProfile, state keyState, loadErr error) string {
 	switch {
 	case loadErr != nil:
 		return "Профиль оркестратора не прочитан (" + clean(loadErr.Error()) + "). Откройте /orchestrator и сохраните его заново."
 	case profile.BaseURL == "" || profile.Model == "":
-		return "Профиль оркестратора не настроен: откройте /orchestrator, заполните адрес LiteLLM и модель и нажмите «Сохранить»."
+		return "Оркестратор не настроен. Откройте /orchestrator."
 	case state == keyMissing:
 		return "В профиле нет ключа: введите его в /orchestrator и нажмите «Сохранить»."
 	case state == keyLoose:
 		return "Файл ключа доступен не только владельцу: нажмите «Сохранить» в /orchestrator, права станут 0600."
 	}
 	return ""
-}
-
-// chatKeys — клавиши экрана чата. Пока идёт ответ, набранное откладывается
-// в строку ввода, и отменять ответ должны только Esc, Ctrl+C и выход в меню:
-// буква q и Ctrl+D здесь — обычный ввод, а не отмена (так их понимает
-// общий индикатор действий).
-func chatKeys(feed *keyFeed) *keyFeed {
-	return newKeyFeed(func() menuKey {
-		pressed := feed.next()
-		if pressed.err == nil && (pressed.key == 'q' || pressed.key == keyEndOfStream) {
-			pressed.key = keyOther
-		}
-		return pressed
-	})
-}
-
-// chatScreen — экран чата по сохранённому профилю. Возвращается Esc без
-// идущего ответа; Esc во время ответа его отменяет.
-func chatScreen(root string, store orchestratorStore, feed *keyFeed, console streams) error {
-	profile, state, loadErr := store.load()
-	problem := chatProfileProblem(profile, state, loadErr)
-	var connection modelConnection
-	if problem == "" {
-		key, err := store.readKey()
-		if err == nil {
-			connection, err = newModelConnection(profile, key)
-		}
-		if err != nil {
-			problem = "Чат не запущен: " + clean(err.Error())
-		}
-	}
-	if problem != "" {
-		height, width := terminalSize()
-		lines := []string{truncate(colors.accent("atrice "+version+" — чат с моделью"), width), ""}
-		lines = append(lines, wrapped("", problem, width, colors.bad)...)
-		lines = append(lines, "", truncate(colors.muted("Любая клавиша — назад"), width))
-		if len(lines) > height && height > 0 {
-			lines = lines[:height]
-		}
-		fmt.Fprint(console.output, clearFrame+strings.Join(lines, "\r\n"))
-		pressed := feed.next()
-		return pressed.err
-	}
-	feed = chatKeys(feed)
-	view := chatView{model: profile.Model, session: newChatSession(connection), feed: feed}
-	view.session.tools = openTaskTools(root)
-	defer view.session.tools.close()
-	// act — шаг хода под индикатором: Esc отменяет ответ модели или
-	// ожидание итога задачи (сама задача при этом не отменяется).
-	act := func(phrase string, work func(context.Context) error) {
-		draw := func(status string) string {
-			height, width := terminalSize()
-			shown := view
-			shown.notice = status
-			return renderChatScreen(shown, width, height)
-		}
-		started := time.Now()
-		var workErr error
-		err := runActivity(feed, console.output, draw, true, []string{phrase + "; Esc — прервать"},
-			func(ctx context.Context) error {
-				workErr = work(ctx)
-				return nil
-			})
-		if view.session.waiting() {
-			// Набранное, пока шёл ход, не может стать решением: карточку
-			// человек ещё не видел. Решение — только вводом после показа.
-			feed.queue = nil
-			view.input = view.input.reset()
-			view.decisionShown = time.Time{}
-		}
-		switch {
-		case errors.Is(workErr, errTurnWaits):
-			// Ход дошёл до решения человека, даже если Esc нажат в тот же миг.
-			view.notice = colors.accent("Ждёт вашего решения.")
-		case err != nil && workErr == nil:
-			view.notice = activity{}.finish("Готово за "+seconds(time.Since(started))+".", nil).line(time.Now())
-		case err != nil:
-			view.session.interrupt("ход прерван оператором")
-			view.notice = colors.muted("Прервано.")
-		case workErr != nil:
-			view.notice = activity{}.finish("", errors.New("Ответ не получен.")).line(time.Now())
-		default:
-			view.notice = activity{}.finish("Готово за "+seconds(time.Since(started))+".", nil).line(time.Now())
-		}
-	}
-	for {
-		height, width := terminalSize()
-		fmt.Fprint(console.output, clearFrame+renderChatScreen(view, width, height))
-		if view.session.waiting() && view.decisionShown.IsZero() {
-			view.decisionShown = time.Now()
-		}
-		pressed := feed.next()
-		if pressed.err != nil {
-			return pressed.err
-		}
-		decision, ask := view.session.mode()
-		if (decision != nil || ask != nil) && time.Since(view.decisionShown) < decisionGuard {
-			// Клавиша пришла раньше, чем человек мог прочесть карточку.
-			continue
-		}
-		if decision != nil {
-			// Решение — словом и Enter: одиночная клавиша в начале новой реплики
-			// ничего не подтверждает.
-			reject := cancelKey(decodeKey(pressed.data))
-			answer := ""
-			if !reject {
-				updated, event := view.input.apply(pressed.data)
-				view.input = updated
-				if event != eventSubmit {
-					continue
-				}
-				answer = strings.ToLower(strings.TrimSpace(view.input.text()))
-				view.input = view.input.reset()
-			}
-			switch {
-			case reject || answer == "n" || answer == "н" || answer == "нет" || answer == "no":
-				act("Отказ записывается", func(ctx context.Context) error { return view.session.decide(ctx, false) })
-			case answer == "v" || answer == "м":
-				if err := instructionsPager(decision, feed, console); err != nil {
-					return err
-				}
-			case (answer == "y" || answer == "д" || answer == "да" || answer == "yes") && !view.cardReadable(decision):
-				view.notice = colors.bad("Назначение не видно целиком: сначала v и Enter — прочитать, затем y и Enter.")
-			case answer == "y" || answer == "д" || answer == "да" || answer == "yes":
-				act("Atrice доставляет поручение и ждёт итог", func(ctx context.Context) error {
-					return view.session.decide(ctx, true)
-				})
-			default:
-				view.notice = colors.bad("Ответ — y (подтвердить), n (отклонить) или v (прочитать целиком), затем Enter.")
-			}
-			continue
-		}
-		if ask != nil {
-			if cancelKey(decodeKey(pressed.data)) {
-				view.input = view.input.reset()
-				act("Модель получает отказ", func(ctx context.Context) error { return view.session.answerGrant(ctx, "") })
-				continue
-			}
-			updated, event := view.input.apply(pressed.data)
-			view.input = updated
-			if event == eventSubmit && strings.TrimSpace(view.input.text()) != "" {
-				answer := strings.TrimSpace(view.input.text())
-				view.input = view.input.reset()
-				act("Atrice записывает разрешение", func(ctx context.Context) error {
-					return view.session.answerGrant(ctx, answer)
-				})
-			}
-			continue
-		}
-		switch decodeKey(pressed.data) {
-		case keyEscape, keyInterrupt, keyDetach:
-			return nil
-		}
-		if len(pressed.data) == 1 && pressed.data[0] == 12 {
-			view.session.clear()
-			view.notice = colors.muted("История очищена: следующая реплика уйдёт без прежнего контекста.")
-			continue
-		}
-		updated, event := view.input.apply(pressed.data)
-		view.input = updated
-		if event != eventSubmit {
-			continue
-		}
-		text := strings.TrimSpace(view.input.text())
-		if text == "" {
-			continue
-		}
-		view.input = view.input.reset()
-		view.notice = ""
-		if strings.HasPrefix(text, "/") {
-			act("Atrice выполняет команду", func(ctx context.Context) error { return view.session.command(ctx, text) })
-			continue
-		}
-		act("POST /v1/chat/completions, поток ответа", func(ctx context.Context) error {
-			return view.session.send(ctx, text)
-		})
-	}
 }

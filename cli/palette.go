@@ -33,8 +33,7 @@ var menuCommands = []menuCommand{
 	{name: "/refresh", summary: "обновить статусы"},
 	{name: "/help", summary: "клавиши и команды"},
 	{name: "/quit", summary: "выйти"},
-	// Прежние имена пунктов /settings работают в 0.1.2 и уйдут в следующей
-	// версии: открывают /settings сразу на своём пункте.
+	// Прежние команды открывают /settings сразу на своём пункте.
 	{name: "/git", summary: "прежнее имя: /settings → Git-шлюз", vm: true, hidden: true},
 	{name: "/vm", summary: "прежнее имя /settings", vm: true, hidden: true},
 	{name: "/proxy", summary: "прежнее имя: /settings → Прокси", vm: true, hidden: true},

@@ -5,7 +5,7 @@ TUI (Go) сам разговаривает с LiteLLM: ключ модели о�
 сюда, а результат — обратно модели. Этот процесс — та же хостовая сторона,
 что и taskd.loop с operator_cli и dispatcher, только в одном месте:
 
-  модель    — call: list_sessions, start_task, get_task через TaskService
+  модель    - call: submit_task, list_sessions, start_task, get_task через TaskService
               от имени принципала чата (tui-chat): права, лимиты, ключи
               повтора и аудит — те же;
   оператор  — человек в TUI: describe показывает назначение, approve или
@@ -53,6 +53,25 @@ from .store import TaskStore
 
 CHAT_PRINCIPAL = 'tui-chat'
 CHAT_OPERATOR = 'tui-operator'
+CHAT_SCHEMAS = {
+    'submit_task': {
+        **contract.SUBMIT_SCHEMAS['submit_task'],
+        'description': (
+            'Основной способ поручить работу Claude. Если известны vm и project, сразу вызови submit_task '
+            'без list_sessions. Atrice выберет свободную сессию проекта или создаст новую с именем label. '
+            'При повторе сохрани request_id и все параметры. Для нового поручения выбери новый request_id. '
+            'Запуск подтверждает оператор.'
+        ),
+    },
+    **contract.TOOL_SCHEMAS,
+    'start_task': {
+        **contract.TOOL_SCHEMAS['start_task'],
+        'description': (
+            'Только для явно выбранной сессии, запроса новой сессии или доработки. '
+            + contract.TOOL_SCHEMAS['start_task']['description']
+        ),
+    },
+}
 
 
 class DispatcherThreads:
@@ -152,7 +171,7 @@ class ChatBridge:
     def op_hello(self, request):
         tools = [{'type': 'function', 'function': {'name': name, 'description': schema['description'],
                                                    'parameters': schema['parameters']}}
-                 for name, schema in contract.TOOL_SCHEMAS.items()]
+                 for name, schema in CHAT_SCHEMAS.items()]
         # После перезапуска TUI незавершённые задачи доводятся до конца.
         for vm in self.active_vms():
             self.dispatchers.ensure(vm)
@@ -163,24 +182,29 @@ class ChatBridge:
         name, arguments = request.get('name'), request.get('arguments')
         if not isinstance(arguments, dict):
             result = {'ok': False, 'error': 'bad-arguments', 'message': 'аргументы — объект JSON'}
-        elif name not in contract.TOOL_SCHEMAS:
+        elif not isinstance(name, str) or name not in CHAT_SCHEMAS:
             result = {'ok': False, 'error': 'unknown-tool', 'message': 'такого инструмента нет: доступны %s'
-                      % ', '.join(contract.TOOL_SCHEMAS)}
+                      % ', '.join(CHAT_SCHEMAS)}
         else:
             try:
-                result = self.service.call(CHAT_PRINCIPAL, name, arguments)
+                if name == 'submit_task':
+                    result = self.service.submit_task(CHAT_PRINCIPAL, arguments)
+                else:
+                    result = self.service.call(CHAT_PRINCIPAL, name, arguments)
             except PolicyError as problem:
                 result = {'ok': False, 'error': 'config', 'message': 'права чата не прочитаны: %s' % problem}
+        if name not in ('start_task', 'submit_task'):
+            return {'ok': True, 'result': result, 'ui': {}}
         ui = {}
-        if name == 'start_task' and result.get('ok'):
+        if result.get('ok'):
             ui = self.describe(result['task_id'])
-        elif name == 'start_task' and result.get('error') == 'forbidden' and isinstance(arguments, dict) \
+        elif result.get('error') == 'forbidden' and isinstance(arguments, dict) \
                 and isinstance(arguments.get('vm'), str) and contract.VM_ID.fullmatch(arguments['vm']):
             project = arguments.get('project')
             ui = {'missing_grant': {'vm': arguments['vm'],
                                     'project': project if isinstance(project, str) and
                                     contract.PROJECT.fullmatch(project) else None}}
-        elif name == 'start_task' and result.get('error') == 'project-required':
+        elif result.get('error') == 'project-required':
             try:
                 grant = self.principals.grant(CHAT_PRINCIPAL)
             except PolicyError:
@@ -277,11 +301,7 @@ class ChatBridge:
         project = request.get('project') or (ProjectGrant.name_from_folder(folder) if isinstance(folder, str) else None)
         if project is None:
             raise GrantProblem('имя проекта не выводится из каталога: задайте его явно')
-        maximum = request.get('max_sessions')
-        if maximum is not None and (not isinstance(maximum, int) or isinstance(maximum, bool) or
-                                    not 1 <= maximum <= 8):
-            raise GrantProblem('сессий в ВМ — от 1 до 8')
-        self.principals.allow(CHAT_PRINCIPAL, vm, project, folder, maximum)
+        self.principals.allow(CHAT_PRINCIPAL, vm, project, folder)
         with self.store.transaction() as connection:
             self.store.audit(connection, CHAT_OPERATOR, 'grant', {'principal': CHAT_PRINCIPAL, 'vm': vm,
                                                                   'project': project}, {'ok': True})

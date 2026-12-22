@@ -230,6 +230,9 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 	var pending <-chan menuInventory
 	var input <-chan menuKey
 	var prompt commandPrompt
+	var chat menuChat
+	chat.load(root)
+	defer chat.close()
 	// updating — индикатор фонового обновления статусов. Тик только
 	// перерисовывает кадр: новых опросов docker он не начинает.
 	var updating activity
@@ -249,7 +252,7 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 			refresh = false
 		}
 		tick = nil
-		if pending != nil && screenMotion {
+		if (pending != nil || chat.done != nil) && screenMotion {
 			tick = ticker.C
 		}
 		height, width := terminalSize()
@@ -257,11 +260,14 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 		if status == "" && pending != nil {
 			status = updating.line(time.Now())
 		}
-		frame := renderMenuWith(vms, cursor, width, height, root, status, prompt, time.Now())
+		frame := chat.frame(vms, cursor, width, height, status, prompt)
 		if onlyRepaint {
 			repaint(console.output, frame)
 		} else {
 			fmt.Fprint(console.output, clearFrame+frame)
+		}
+		if chat.focused {
+			fmt.Fprint(console.output, chat.view.cursorPosition())
 		}
 		onlyRepaint = false
 		if input == nil {
@@ -272,6 +278,18 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 		select {
 		case <-tick:
 			onlyRepaint = true
+			continue
+		case tools := <-chat.opening:
+			chat.opening = nil
+			chat.view.session.tools = tools
+			chat.view.notice = ""
+			if chat.submitOnOpen {
+				chat.submitOnOpen = false
+				chat.submit()
+			}
+			continue
+		case err := <-chat.done:
+			chat.finish(err)
 			continue
 		case snapshot := <-pending:
 			pending = nil
@@ -294,6 +312,12 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 				return 0
 			}
 			key, data = event.key, event.data
+		}
+		if chat.focused {
+			if err := chat.handle(menuKey{key: key, data: data}, console); err != nil {
+				return 0
+			}
+			continue
 		}
 		notice = ""
 		// Строка команд забирает ввод целиком, пока открыта: буквы в ней —
@@ -351,6 +375,10 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 			chosen = selectedName(vms, cursor)
 			continue
 		case actionDown:
+			if cursor >= len(vms)-1 {
+				chat.focus()
+				continue
+			}
 			cursor = moveCursor(cursor, 1, len(vms))
 			chosen = selectedName(vms, cursor)
 			continue
@@ -370,6 +398,7 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 			if err := orchestratorScreen(root, console); err != nil {
 				return 0
 			}
+			chat.load(root)
 			continue
 		case actionHelp:
 			if err := helpScreen(console); err != nil {

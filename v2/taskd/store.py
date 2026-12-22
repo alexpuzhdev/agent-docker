@@ -20,6 +20,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
 GENESIS = '0' * 64
 
@@ -87,6 +88,8 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id);
+CREATE INDEX IF NOT EXISTS sessions_idle_project ON sessions(principal, vm, project)
+    WHERE status = 'live' AND hook_state = 'idle';
 """
 
 
@@ -256,6 +259,23 @@ class TaskStore:
         """Сколько доработок у задачи с этим корнем."""
         return self.one('SELECT COUNT(*) AS n FROM tasks WHERE root_id = ? AND revision_of IS NOT NULL',
                         (root_id,), connection)['n']
+
+    def free_session(self, connection: sqlite3.Connection, principal: str, vm: str, project: str,
+                     label: str, active: tuple[str, ...]) -> dict[str, Any] | None:
+        """Сначала свободная сессия с указанным именем, затем самая старая."""
+        query = """
+            SELECT s.* FROM sessions AS s
+            WHERE s.principal = ? AND s.vm = ? AND s.project = ?
+              AND s.status = 'live' AND s.hook_state = 'idle'
+              AND NOT EXISTS (
+                  SELECT 1 FROM tasks AS t
+                  WHERE t.session_id = s.session_id AND t.state IN ({states})
+              )
+            ORDER BY (s.label = ?) DESC, s.created, s.session_id
+            LIMIT 1
+        """
+        return self.one(query.format(states=self.placeholders(active)), (principal, vm, project, *active, label),
+                        connection)
 
     def principal_sessions(self, principal, vm, statuses, connection=None):
         """Сессии принципала в ВМ с этими статусами, по времени создания."""

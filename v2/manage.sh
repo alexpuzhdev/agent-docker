@@ -52,7 +52,35 @@ compose() {
         mkdir -p "$GIT_CONTAINER_CONFIG" "$GIT_CONTAINER_MIRROR"
     fi
     export GIT_CONTAINER_CONFIG GIT_CONTAINER_MIRROR GIT_HOST_PUBLISHED_ROOT GIT_HOST_PUBLISH_SOCKET
-    docker compose --project-name "$project_prefix-$VM_NAME" -f "$root/v2/compose.yaml" "$@"
+    local override="$root/v2/compose.$VM_NAME.local.yaml"
+    local -a files=(-f "$root/v2/compose.yaml")
+    if [[ $project_prefix = agent-docker-v2 && -f $override ]]; then
+        files+=(-f "$override")
+    fi
+    docker compose --project-name "$project_prefix-$VM_NAME" "${files[@]}" "$@"
+}
+service_volumes() {
+    compose config --format json | python3 -c '
+import json
+import re
+import sys
+
+try:
+    config = json.load(sys.stdin)
+    mounts = config["services"]["vm"]["volumes"]
+    names = []
+    for path in ("/guest", "/images"):
+        mount, = (item for item in mounts if item["target"] == path)
+        name = config["volumes"][mount["source"]]["name"]
+        if mount["type"] != "volume" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            sys.exit(1)
+        names.append(name)
+    if names[0] == names[1]:
+        sys.exit(1)
+    print(*names)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+'
 }
 set_name() {
     VM_NAME=$1
@@ -1262,13 +1290,16 @@ stop_guest() {
             fail 'Гость не завершил штатную остановку.'
     fi
 }
-start_guest() {
+start_guest() (
+    local services_lock
+    exec {services_lock}>"$VM_STATE/services.lock"
+    flock -n "$services_lock" || fail "Идёт обслуживание $VM_NAME."
     if vm_running; then
         compose up -d --pull never --no-build --no-recreate
     else
         compose up -d --pull never --no-build
     fi
-}
+)
 # open_console открывает консоль гостя и прибирает её за собой.
 #
 # Закрытый хостовый терминал изнутри гостя не виден: docker exec с tty
@@ -1386,6 +1417,8 @@ remove_guest() {
     # после него несуществующий гость выглядел бы настроенным.
     test "$VM_STATE" = "$state_root/$VM_NAME" || fail 'Каталог состояния VM не распознан.'
     test -d "$VM_STATE" || fail "$VM_NAME не найдена: каталог состояния отсутствует."
+    exec 9>"$VM_STATE/services.lock"
+    flock -n 9 || fail "Идёт запуск или обслуживание $VM_NAME."
     if ! (stop_guest); then
         printf 'Штатное выключение %s не завершилось, контейнеры останавливаются принудительно.\n' "$VM_NAME" >&2
     fi
@@ -1514,6 +1547,17 @@ case "$target" in
                 fi
             done
         fi
+        ;;
+    vm-update-services)
+        test -n "${VM:-}" || fail "Укажите ВМ явно."
+        configured
+        exec 9>"$VM_STATE/services.lock"
+        flock -n 9 || fail "Идёт запуск или обслуживание $VM_NAME."
+        running=$(compose ps -q vm) || fail "Не удалось проверить состояние $VM_NAME."
+        test -z "$running" || fail "Сначала штатно остановите $VM_NAME. Остановка завершит все сессии tmux."
+        volumes=$(service_volumes) || fail "Не удалось определить тома /guest и /images для $VM_NAME в Compose."
+        read -r guest_volume base_volume <<< "$volumes"
+        bash v2/update-services.sh "$image" "$guest_volume" "$base_volume"
         ;;
     vm-stop)
         configured

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -20,22 +19,21 @@ const (
 	projectsVM projectsField = iota
 	projectsName
 	projectsFolder
-	projectsSessions
 	projectsAllow
 	projectsRevoke
 	projectsBack
 )
 
-var projectsFields = []projectsField{projectsVM, projectsName, projectsFolder, projectsSessions, projectsAllow,
+var projectsFields = []projectsField{projectsVM, projectsName, projectsFolder, projectsAllow,
 	projectsRevoke, projectsBack}
 
 // projectsView — всё, что рисует экран проектов.
 type projectsView struct {
-	vm, name, folder, sessions line
-	focus                      projectsField
-	grants                     []taskGrant
-	notice                     string
-	problem                    string
+	vm, name, folder line
+	focus            projectsField
+	grants           []taskGrant
+	notice           string
+	problem          string
 }
 
 func (view *projectsView) text(field projectsField) *line {
@@ -46,8 +44,6 @@ func (view *projectsView) text(field projectsField) *line {
 		return &view.name
 	case projectsFolder:
 		return &view.folder
-	case projectsSessions:
-		return &view.sessions
 	}
 	return nil
 }
@@ -65,13 +61,6 @@ func (view projectsView) projectRequest(withFolder bool) (map[string]any, string
 		return request, ""
 	}
 	request["folder"] = strings.TrimSpace(view.folder.text())
-	if count := strings.TrimSpace(view.sessions.text()); count != "" {
-		number, err := strconv.Atoi(count)
-		if err != nil {
-			return nil, "Сессий в ВМ — число от 1 до 8."
-		}
-		request["max_sessions"] = number
-	}
 	return request, ""
 }
 
@@ -183,8 +172,6 @@ func projectsLabel(field projectsField) string {
 		return "Имя проекта"
 	case projectsFolder:
 		return "Каталог в ВМ"
-	case projectsSessions:
-		return "Сессий в ВМ"
 	}
 	return ""
 }
@@ -197,8 +184,6 @@ func projectsHint(field projectsField) string {
 		return "латиницей, как модель будет его называть; пусто — по имени каталога"
 	case projectsFolder:
 		return "абсолютный путь внутри ВМ, например /home/agent/atrice; в нём запускаются новые сессии Claude"
-	case projectsSessions:
-		return "сколько управляемых сессий чат может держать в этой ВМ, 1–8; пусто — 2"
 	}
 	return ""
 }
@@ -217,12 +202,12 @@ func renderProjectsScreen(view projectsView, width, height int) string {
 		lines = append(lines, truncate(colors.muted("  ничего — по умолчанию чат не может создавать сессии"), width))
 	}
 	for _, grant := range view.grants {
-		lines = append(lines, truncate(fmt.Sprintf("  %s / %s — каталог %s, сессий до %d", plainText(grant.VM),
-			plainText(grant.Project), plainText(grant.Folder), grant.MaxSessions), width))
+		lines = append(lines, truncate(fmt.Sprintf("  %s / %s   %s", plainText(grant.VM),
+			plainText(grant.Project), plainText(grant.Folder)), width))
 	}
 	lines = append(lines, "", truncate(colors.accent("Изменить"), width))
 	labelWidth := 15
-	for _, field := range []projectsField{projectsVM, projectsName, projectsFolder, projectsSessions} {
+	for _, field := range []projectsField{projectsVM, projectsName, projectsFolder} {
 		focused := field == view.focus
 		marker := "  "
 		if focused {

@@ -210,7 +210,7 @@ func toolSession(t *testing.T, fake *toolLiteLLM, tasks taskTools) *chatSession 
 	session := newChatSession(fake.connection(t))
 	session.tools = &chatTools{bridge: tasks, specs: []any{map[string]any{"type": "function",
 		"function": map[string]any{"name": "start_task", "parameters": map[string]any{"type": "object"}}}},
-		grants: []taskGrant{{VM: "vm-05", Project: "atrice", Folder: "/home/agent/atrice", MaxSessions: 2}}}
+		grants: []taskGrant{{VM: "vm-05", Project: "atrice", Folder: "/home/agent/atrice"}}}
 	return session
 }
 
@@ -571,6 +571,15 @@ func scriptInput(t *testing.T, output *syncBuffer, steps []scriptStep) {
 }
 
 func TestOrchestratorChatCreatesSessionEndToEnd(t *testing.T) {
+	runChatAssignment(t, "start_task", "")
+}
+
+func TestOrchestratorChatSubmitsTaskEndToEnd(t *testing.T) {
+	runChatAssignment(t, "submit_task", `"project":"atrice",`)
+}
+
+func runChatAssignment(t *testing.T, name, projectField string) {
+	t.Helper()
 	for _, tool := range []string{"python3", "tmux"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("нужен " + tool)
@@ -585,15 +594,15 @@ func TestOrchestratorChatCreatesSessionEndToEnd(t *testing.T) {
 	t.Setenv("ATRICE_TASKD_STAND_ROOT", stand)
 	project := filepath.Join(stand, "home", "atrice") // каталог проекта в «госте» стенда
 	fake := newToolLiteLLM(t,
-		toolReply{calls: [][2]string{{"start_task", `{"request_id":"req-e2e-00001","vm":"vm-05",` +
+		toolReply{calls: [][2]string{{name, `{"request_id":"req-e2e-00001","vm":"vm-05",` + projectField +
 			`"label":"проверка оркестратора","instructions":"Ответь «Готов к работе»"}`}}},
-		toolReply{text: "Сессия «проверка оркестратора» создана, Claude ответил: Готов к работе."})
+		toolReply{text: "Сессия проверка оркестратора создана, Claude ответил: Готов к работе."})
 	if err := store.save(fake.profile(), fixtureKey); err != nil {
 		t.Fatal(err)
 	}
 	output := &syncBuffer{}
 	scriptInput(t, output, []scriptStep{
-		{"", "\t", 0}, {"", "\t", 0}, {"", "\t", 0}, {"", "\r", 0}, // «Чат с моделью»
+		{"", "\x1b[B", 0},
 		{"Управление сессиями: разрешённых проектов нет", "Создай в vm-05 новую сессию Claude с именем проверка " +
 			"оркестратора. Попроси Claude ответить Готов к работе", 0},
 		{"", "\r", 0},
@@ -601,11 +610,11 @@ func TestOrchestratorChatCreatesSessionEndToEnd(t *testing.T) {
 		{"", "\r", 0},
 		{"решение (y/n)", "y", 500 * time.Millisecond},
 		{"", "\r", 0},
-		{"Модель: Сессия «проверка оркестратора» создана", "\x1b", 0},
+		{"● Сессия проверка оркестратора создана", "\x1b", 0},
 		{"", "\x1b", 0},
 	})
 	done := make(chan error, 1)
-	go func() { done <- orchestratorScreen(root, streams{output: output, errors: io.Discard}) }()
+	go func() { menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{}); done <- nil }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -636,6 +645,10 @@ func TestOrchestratorChatCreatesSessionEndToEnd(t *testing.T) {
 	posts := fake.recorded()
 	if len(posts) != 2 {
 		t.Fatalf("запросов модели %d (ожидались вызов инструмента и итог)", len(posts))
+	}
+	specs, _ := json.Marshal(posts[0]["tools"])
+	if !strings.Contains(string(specs), `"name":"`+name+`"`) || strings.Contains(string(specs), project) {
+		t.Fatalf("Неверные инструменты чата %s", specs)
 	}
 	encoded, _ := json.Marshal(posts[len(posts)-1]["messages"])
 	if !strings.Contains(string(encoded), `\"state\":\"completed\"`) || strings.Contains(string(encoded), project) {
@@ -668,9 +681,9 @@ func TestProjectsScreenGrantsAndRevokes(t *testing.T) {
 	output := &syncBuffer{}
 	scriptInput(t, output, []scriptStep{
 		{"ничего — по умолчанию", "vm-05", 0}, {"", "\r", 0}, {"", "atrice", 0}, {"", "\r", 0}, {"", "relative", 0}, {"", "\r", 0},
-		{"", "\r", 0}, {"", "\r", 0}, // пустое «Сессий», затем «Разрешить»
-		{"Не записано: каталог проекта", "\x1b[A", 0}, {"", "\x1b[A", 0}, {"", "\x15", 0}, {"", "/home/agent/atrice", 0},
-		{"", "\t", 0}, {"", "\t", 0}, {"", "\r", 0},
+		{"", "\r", 0},
+		{"Не записано: каталог проекта", "\x1b[A", 0}, {"", "\x15", 0}, {"", "/home/agent/atrice", 0},
+		{"", "\t", 0}, {"", "\r", 0},
 		{"Разрешено: vm-05 / atrice", "\t", 0}, {"", "\r", 0},
 		{"Проект убран", "\x1b", 0},
 	})
@@ -709,16 +722,14 @@ func TestTypeAheadDoesNotDecide(t *testing.T) {
 	t.Cleanup(func() { openTaskTools = saved })
 	output := &syncBuffer{}
 	scriptInput(t, output, []scriptStep{
-		{"", "Создай", 0}, {"", "\r", 0},
+		{"", "\x1b[B", 0}, {"", "Создай", 0}, {"", "\r", 0},
 		{"", "д", 0}, {"", "y", 0}, {"", "\r", 0}, // набрано, пока модель отвечает
 		{"Ждёт вашего решения.", "y", 0}, {"", "\r", 0}, // сразу после показа — в защитной паузе
 		{"", "y", 600 * time.Millisecond}, {"", "e", 0}, {"", "s", 0}, {"", "!", 0}, {"", "\r", 0}, // не решение
-		{"Ответ — y (подтвердить)", "n", 0}, {"", "\r", 0},
+		{"Введите y (подтвердить)", "n", 0}, {"", "\r", 0},
 		{"отклонено вами", "\x1b", 0},
 	})
-	if err := chatScreen(root, store, newKeyFeed(byteKeys), streams{output: output, errors: io.Discard}); err != nil {
-		t.Fatalf("%v\n%s", err, tail(output.String()))
-	}
+	menuLoop(root, streams{output: output, errors: io.Discard}, &fakeTerminal{})
 	if contains(tasks.ops(), "approve") || !contains(tasks.ops(), "reject") {
 		t.Fatalf("решение по набранному заранее: %v", tasks.ops())
 	}
