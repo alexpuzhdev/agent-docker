@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -77,7 +78,7 @@ function readManifest(publishedRoot) {
             typeof entry.store !== 'string' || !storePattern.test(entry.store) || typeof entry.write !== 'boolean') {
             throw new Error('Некорректный манифест проектов.');
         }
-        projects.set(alias, { store: entry.store, write: entry.write });
+        projects.set(alias, { store: entry.store, write: entry.write, access: entry.access });
     }
     return projects;
 }
@@ -199,12 +200,55 @@ function publishedGeneration(root) {
     }
 }
 
-function publishAvailable(socketPath) {
+async function publishAvailable(socketPath) {
+    if (!socketPath) return false;
+    return new Promise(resolve => {
+        const client = net.createConnection(socketPath);
+        const timer = setTimeout(() => finish(false), 1000);
+        function finish(ready) {
+            clearTimeout(timer);
+            client.destroy();
+            resolve(ready);
+        }
+        let reply = '';
+        client.on('data', chunk => {
+            reply += chunk.toString('latin1');
+            if (!'ready\n'.startsWith(reply)) finish(false);
+            else if (reply === 'ready\n') finish(true);
+        });
+        client.once('error', () => finish(false));
+        client.once('close', () => finish(false));
+        client.once('connect', () => client.write('ping\n'));
+    }).catch(() => false);
+}
+
+async function serveCapabilities(root, socket, outgoing) {
     try {
-        return Boolean(socketPath) && fs.statSync(socketPath).isSocket();
+        const ready = await publishAvailable(socket);
+        const manifest = readManifest(root);
+        if (!manifest) return outgoing.writeHead(404).end();
+        const projects = [];
+        for (const [alias, entry] of manifest) {
+            const { base, read, write, taskBranch, workspace } = entry.access;
+            const valid = value => typeof value === 'string' && value.length <= 120 && branchPattern.test(value);
+            const patterns = list => Array.isArray(list) && list.length <= 64 &&
+                list.every(value => typeof value === 'string' && valid(value.replace(/\/\*$/, '')));
+            if (!valid(base) || !patterns(read) || !patterns(write) || (taskBranch !== '' && !valid(taskBranch)) ||
+                typeof workspace !== 'string' || (workspace !== '' && !aliasPattern.test(workspace))) {
+                return outgoing.writeHead(503).end();
+            }
+            projects.push({ alias, base, read, write, workspace, taskBranch, push: entry.write && ready });
+        }
+        outgoing.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        outgoing.end(JSON.stringify({ version: 1, projects }));
     } catch {
-        return false;
+        outgoing.writeHead(503).end();
     }
+}
+
+function refusePush(outgoing, reason) {
+    outgoing.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    outgoing.end('Atrice: ' + reason + '\n');
 }
 
 async function preparePush(root, published, view) {
@@ -231,6 +275,9 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     root = process.env.GIT_MIRROR_ROOT ?? mirrorRoot, locator = locate,
     publishedRoot = process.env.GIT_HOST_PUBLISHED_ROOT, publishSocket = process.env.GIT_HOST_PUBLISH_SOCKET) {
     return async (incoming, outgoing) => {
+        if (publishedRoot && incoming.method === 'GET' && incoming.url === '/atrice/capabilities') {
+            return serveCapabilities(publishedRoot, publishSocket, outgoing);
+        }
         const route = routeOf(incoming.method, incoming.url);
         if (!route) return outgoing.writeHead(404).end();
 
@@ -243,7 +290,10 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
                 return outgoing.writeHead(503).end();
             }
             if (!target) return outgoing.writeHead(404).end();
-            if (writing && (!target.write || !publishAvailable(publishSocket))) return outgoing.writeHead(403).end();
+            if (writing && !target.write) return refusePush(outgoing, 'Проект доступен только для чтения.');
+            if (writing && !await publishAvailable(publishSocket)) {
+                return refusePush(outgoing, 'Обработчик push недоступен. Проверьте фоновую службу в настройках Git.');
+            }
         } else {
             // Прежний режим с токеном в контейнере шлюза обслуживает только
             // одно назначение: несколько проектов доступны лишь через хост.

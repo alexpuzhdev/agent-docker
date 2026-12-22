@@ -322,11 +322,34 @@ test('host projects are served only by neutral alias from the manifest', async t
         assert.equal((await refs(missing)).status, 404, missing);
     }
     // Запись: флаг манифеста и работающий обработчик на хосте.
-    assert.equal((await receive('docs')).status, 403);
+    const readOnly = await receive('docs');
+    assert.equal(readOnly.status, 403);
+    assert.match(await readOnly.text(), /только для чтения/);
     assert.equal((await receive('p1')).status, 403, 'обработчик публикации не запущен');
-    const listener = require('node:net').createServer(connection => connection.end());
+    await run('python3', ['-c', 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])', socket]);
+    const unavailable = await receive('p1');
+    assert.equal(unavailable.status, 403, 'сокет остался после остановки обработчика');
+    assert.match(await unavailable.text(), /Обработчик push недоступен/);
+    await assert.rejects(git('-C', path.join(root, 'clone-p1'), 'push', '--dry-run', 'origin', 'HEAD:work'),
+        /Обработчик push недоступен/);
+    assert.equal((await refs('p1')).status, 200);
+    await fs.unlink(socket);
+    let response = 'silent';
+    const listener = require('node:net').createServer(connection => {
+        connection.once('data', request => {
+            assert.equal(request.toString(), 'ping\n');
+            if (response === 'silent') return;
+            if (response === 'invalid') return connection.end('failed\n');
+            connection.write('rea');
+            setImmediate(() => connection.end('dy\n'));
+        });
+    });
     await new Promise(resolve => listener.listen(socket, resolve));
     t.after(() => listener.close());
+    assert.equal((await receive('p1')).status, 403, 'обработчик не ответил в срок');
+    response = 'invalid';
+    assert.equal((await receive('p1')).status, 403, 'неподходящий ответ обработчика');
+    response = 'ready';
     assert.equal((await receive('p1')).status, 200);
     assert.equal((await receive('docs')).status, 403);
     const listing = await (await refs('p1')).text();

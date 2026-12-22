@@ -2,11 +2,32 @@
 
 Единственный репозиторий: `agent-docker`. Базовая ветка для работы над гостевыми VM: `v2-kve`.
 
+## Настройки в Atrice для каждого релиза
+
+Каждую новую или изменённую пользовательскую настройку реализуем в терминальном
+меню `atrice` в том же релизе, что и саму функцию. Для ВМ точка входа
+`/settings`, для оркестратора `/orchestrator`. Пользователь должен видеть,
+к чему применяется настройка, задать или изменить её и проверить результат
+без ручной правки конфигов, переменных окружения и запуска скриптов.
+Секреты вводятся скрыто, при повторном открытии виден только статус.
+
+В self-review перед готовностью функции, PR и выпуском включать пункт
+**Настройка в Atrice**. Указать путь в меню и результат проверки сохранения,
+повторного открытия и фактического применения настройки. Проверить, что
+ошибка ввода сохраняет прежнюю рабочую конфигурацию. Если пользовательских
+настроек в изменениях нет, отметить пункт как неприменимый.
+
+## Команды и устройство проекта
+
 - Настройка первого гостя: `make` или `make vm-setup`.
 - Сценарии Docker Compose для гостевой VM хранятся в `v2/compose.yaml`.
 - Проверка shell-сценариев: `bash -n v2/manage.sh v2/start-vm.sh v2/guest.sh v2/prepare-base.sh v2/prepare-guest.sh v2/serial-profile.sh v2/guest-dev-tools.sh cli/install.sh v2/install-sessions-guest.sh v2/atrice-tmux-profile.sh`.
 - Проверка JS: `node --check` для каждого изменённого файла `.cjs`.
 - Проверка Git-шлюза: `node --test v2/tests/test_git_gateway.cjs` и `python3 -m unittest v2/tests/test_git_mirror.py`.
+- Проверка каталога Git-проектов и аудита зеркал на временных репозиториях:
+  `python3 -m unittest v2.tests.test_git_projects v2.tests.test_git_audit`.
+- Сквозная проверка нескольких проектов на локальных HTTPS-серверах:
+  `python3 -m unittest v2.tests.test_git_projects_e2e`.
 - Проверка журнала SNI: `node --test v2/tests/test_sni_log.cjs`.
 - Проверка настройки Git через Make: `bash v2/tests/test_vm_setup_git.sh`.
 - Проверка статуса Git-шлюза: `bash v2/tests/test_vm_git_status.sh`.
