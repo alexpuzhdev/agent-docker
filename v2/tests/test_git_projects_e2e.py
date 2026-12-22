@@ -272,6 +272,79 @@ class FourProjectsEndToEnd(stand.ProjectsStand):
 
     # Сценарий.
 
+    def test_named_branches_and_merge(self) -> None:
+        project = PROJECTS[0]
+        self.settings('add', request={
+            'alias': project.alias, 'repository': project.repository, 'baseBranch': 'master',
+            'write': True, 'branchRules': {'read': ['release/*'], 'write': ['feat/*', 'fix/one']},
+        }, token=project.token)
+        self.set_ca(project.alias, self.forges[project.forge].authority.ca_pem)
+        self.rules(project.alias, 'filter', self.filter_rules(project)).check_returncode()
+        self.rules(project.alias, 'audit', self.AUDIT_RULES).check_returncode()
+        self.sync()
+        base = self.start_gateway()
+        self.start_writer()
+        url = f'{base}/{project.alias}.git'
+        self.assertEqual(set(self.remote_refs(url)), {'HEAD', 'refs/heads/master', f'refs/heads/{RELEASE}'})
+        checkout = self.work / 'client'
+        self.guest('clone', '-q', url, str(checkout))
+        self.assertEqual(self.guest('branch', '--show-current', cwd=checkout).stdout.strip(), 'master')
+        self.guest('switch', '-c', 'feat/123', cwd=checkout)
+        (checkout / 'change').write_text('one')
+        self.guest('add', 'change', cwd=checkout)
+        self.guest('commit', '-m', 'first', cwd=checkout)
+        self.guest('push', '-u', 'origin', 'feat/123', cwd=checkout)
+        self.guest('merge', '--no-edit', 'origin/' + RELEASE, cwd=checkout)
+        self.guest('push', cwd=checkout)
+        self.guest('fetch', cwd=checkout)
+        head = self.guest('rev-parse', 'HEAD', cwd=checkout).stdout.strip()
+        self.assertEqual(self.remote_refs(url)['refs/heads/feat/123'], head)
+        upstream = self.bares[project.alias]
+        self.assertEqual(self.owner_git(upstream, 'show', 'feat/123:change'), 'one')
+        self.assertEqual(self.owner_git(upstream, 'rev-parse', 'feat/123^2'),
+                         self.owner_git(upstream, 'rev-parse', RELEASE))
+        self.assertIn(CORP_HOST, self.owner_git(upstream, 'show', 'feat/123:config.txt'))
+        self.guest('switch', '-c', 'fix/one', 'origin/master', cwd=checkout)
+        (checkout / 'patch').write_text('two')
+        self.guest('add', 'patch', cwd=checkout)
+        self.guest('commit', '-m', 'second', cwd=checkout)
+        self.guest('push', '-u', 'origin', 'fix/one', cwd=checkout)
+        self.settings('update', project.alias, request={
+            'branchRules': {'read': ['release/*'], 'write': ['feat/*', 'fix/one', 'refactoring/*']},
+        })
+        self.assertEqual(self.manifest(), {})
+        self.sync()
+        self.assertEqual(self.remote_refs(url)['refs/heads/feat/123'], head)
+        self.guest('push', 'origin', 'HEAD:refactoring/copy', cwd=checkout)
+        self.assertEqual(self.owner_git(upstream, 'rev-parse', 'refactoring/copy'),
+                         self.owner_git(upstream, 'rev-parse', 'fix/one'))
+        seed = self.work / 'private-update'
+        self.git('clone', '-q', str(upstream), str(seed))
+        self.owner_git(seed, 'switch', RELEASE)
+        (seed / 'CODEOWNERS').write_text('private')
+        self.owner_git(seed, 'add', 'CODEOWNERS')
+        self.owner_git(seed, 'commit', '-qm', 'owner update')
+        self.owner_git(seed, 'push', '-q', 'origin', RELEASE + ':release/new')
+        self.sync()
+        self.guest('fetch', cwd=checkout)
+        before = self.upstream_tips()
+        self.guest('switch', '-c', 'feat/conflict', cwd=checkout)
+        self.guest('merge', '--no-edit', 'origin/release/new', cwd=checkout)
+        self.assertNotEqual(self.guest('push', 'origin', 'feat/conflict', cwd=checkout, check=False).returncode, 0)
+        self.guest('switch', 'fix/one', cwd=checkout)
+        for target in ('HEAD:master', f'HEAD:{RELEASE}', 'HEAD:fix/other', 'HEAD:work', ':feat/123',
+                       '+HEAD:feat/123', 'HEAD:refs/tags/new'):
+            with self.subTest(target=target):
+                result = self.guest('push', 'origin', target, cwd=checkout, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(project.token, result.stderr)
+                if target == 'HEAD:fix/other':
+                    self.assertIn('запрещена правилами проекта', result.stderr)
+        (checkout / 'config.txt').write_text('edited')
+        self.guest('commit', '-am', 'filtered', cwd=checkout)
+        self.assertNotEqual(self.guest('push', cwd=checkout, check=False).returncode, 0)
+        self.assertEqual(self.upstream_tips(), before)
+
     def test_four_projects_matrix(self) -> None:
         # Отрицательный контроль аудита: без правил фильтрации маркеры в
         # старых версиях файлов останавливают публикацию.

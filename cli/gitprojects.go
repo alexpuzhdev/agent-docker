@@ -24,8 +24,15 @@ import (
 	"time"
 )
 
-// gitProject — строка ответа vm-git-projects list. Токена в ответе нет.
+type branchRules struct {
+	Read  []string `json:"read"`
+	Write []string `json:"write"`
+}
+
+// gitProject содержит данные ответа list без токена.
 type gitProject struct {
+	Profile      string            `json:"profile"`
+	Rules        *branchRules      `json:"branchRules"`
 	Alias        string            `json:"alias"`
 	Provider     string            `json:"provider"`
 	Origin       string            `json:"origin"`
@@ -46,12 +53,16 @@ type gitProject struct {
 }
 
 type gitProjectList struct {
-	Limit    int          `json:"limit"`
-	Projects []gitProject `json:"projects"`
+	WriterRunning *bool        `json:"writerRunning"`
+	Limit         int          `json:"limit"`
+	Projects      []gitProject `json:"projects"`
 }
 
 // gitProjectRequest — запрос add и update. Пустые поля update не передаёт.
 type gitProjectRequest struct {
+	Profile      *string           `json:"profile,omitempty"`
+	Rules        *branchRules      `json:"branchRules,omitempty"`
+	BaseBranch   string            `json:"baseBranch,omitempty"`
 	Alias        string            `json:"alias,omitempty"`
 	Provider     string            `json:"provider,omitempty"`
 	Origin       string            `json:"origin,omitempty"`
@@ -76,6 +87,7 @@ var (
 		"tls":     "сертификат не прошёл проверку",
 		"denied":  "провайдер подтвердил отказ",
 		"publish": "ошибка публикации на хосте",
+		"branch":  "недоступна базовая ветка",
 	}
 )
 
@@ -108,6 +120,8 @@ func gitProjectAccess(project gitProject) string {
 	switch {
 	case !project.Served:
 		return "не выдаётся"
+	case project.WriteOpen && project.Rules != nil:
+		return "чтение и запись по правилам"
 	case project.WriteOpen:
 		return "чтение и запись в work → " + project.WriteBranch
 	default:
@@ -118,6 +132,17 @@ func gitProjectAccess(project gitProject) string {
 // gitProjectBranches сортирует ветки чтения по именам в госте.
 func gitProjectBranches(project gitProject) string {
 	var parts []string
+	if project.Profile != "" {
+		parts = append(parts, "профиль "+clean(project.Profile))
+	}
+	if rules := project.Rules; rules != nil {
+		if project.Write && len(rules.Write) > 0 {
+			parts = append(parts, "запись "+clean(strings.Join(rules.Write, ", ")))
+		}
+		if len(rules.Read) > 0 {
+			parts = append(parts, "чтение "+clean(strings.Join(rules.Read, ", ")))
+		}
+	}
 	if project.Write && project.WriteBranch != "" {
 		parts = append(parts, "запись "+clean(project.WriteBranch))
 	}
@@ -142,7 +167,13 @@ func gitProjectLines(list gitProjectList) []string {
 	if len(list.Projects) == 0 {
 		return append(lines, "Проектов нет. Добавьте первый: провайдер, репозиторий, токен.")
 	}
+	if list.WriterRunning != nil && !*list.WriterRunning {
+		lines = append(lines, "Обработчик push выключен. Для запуска откройте действия по Tab.")
+	}
 	for _, project := range list.Projects {
+		if list.WriterRunning != nil && !*list.WriterRunning {
+			project.WriteOpen = false
+		}
 		server := "GitHub"
 		if project.Provider == "gitlab" {
 			server = "GitLab " + project.Origin
@@ -252,7 +283,11 @@ func (call gitProjectsCall) add(ctx context.Context, request gitProjectRequest, 
 	if err != nil {
 		return err
 	}
-	_, err = call.manage(ctx, "vm-git-projects", []string{"add"}, nil, body, &token)
+	var secret *string
+	if token != "" {
+		secret = &token
+	}
+	_, err = call.manage(ctx, "vm-git-projects", []string{"add"}, nil, body, secret)
 	return err
 }
 

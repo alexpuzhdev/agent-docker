@@ -18,7 +18,8 @@ const gitProjectsListLimit = 60 * time.Second
 
 // gitProjectsView - всё, что рисует экран списка проектов.
 type gitProjectsView struct {
-	vm VM
+	vm   VM
+	list gitProjectList
 	// lines - строки адаптера или объяснение отказа.
 	lines []string
 	// failed - список не получен: lines содержат причину.
@@ -45,7 +46,7 @@ func newGitProjectsScreen(launcher menuLauncher, vm VM) gitProjectsScreen {
 // Enter перечитывает его. Ошибка - только ошибка чтения клавиш.
 func (screen gitProjectsScreen) open(vm VM) (string, error) {
 	console := screen.launcher.console
-	feed := newKeyFeed(runeKeys)
+	feed := newKeyFeed(byteKeys)
 	view := gitProjectsView{vm: vm}
 	if !screen.load(feed, &view) {
 		return "", nil
@@ -64,6 +65,22 @@ func (screen gitProjectsScreen) open(vm VM) (string, error) {
 			view.offset = max(view.offset-1, 0)
 		case keyDown:
 			view.offset++
+		case keyTab:
+			if view.failed {
+				continue
+			}
+			notice, err := screen.actions(feed, view)
+			if err != nil {
+				return "", err
+			}
+			if notice != "" {
+				previous := view
+				if !screen.load(feed, &view) {
+					view = previous
+				}
+				view.lines = append([]string{plainText(notice)}, view.lines...)
+				view.offset = 0
+			}
 		case keyEnter:
 			previous := view
 			if !screen.load(feed, &view) {
@@ -100,6 +117,7 @@ func (screen gitProjectsScreen) load(feed *keyFeed, view *gitProjectsView) bool 
 		return true
 	}
 	view.failed = false
+	view.list = list
 	view.lines = gitProjectLines(list)
 	return true
 }
@@ -128,7 +146,7 @@ func (view *gitProjectsView) render(width, height int) string {
 		}
 		lines = append(lines, row)
 	}
-	hint := "Enter обновить   Esc назад"
+	hint := "Tab действия   Enter обновить   Esc назад"
 	if len(rows) > room {
 		hint = "Стрелки листать   " + hint
 	}

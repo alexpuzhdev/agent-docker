@@ -152,6 +152,9 @@ func (settings settingsScreen) openItem(vm VM, item choiceItem) (string, error) 
 		}
 		// Наружу выходит только аудит зеркала с длинным отчётом.
 		next, err := gitScreen(launcher.root, vm, launcher.console)
+		if next == "git-projects" {
+			return newGitProjectsScreen(launcher, vm).open(vm)
+		}
 		if err != nil || next == "" {
 			return "", err
 		}

@@ -355,7 +355,8 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     };
 }
 
-if (require.main === module && !['--host-publication', '--host-write', '--host-projects'].includes(process.argv[2])) {
+const capabilities = ['--host-publication', '--host-write', '--host-projects', '--host-branches'];
+if (require.main === module && !capabilities.includes(process.argv[2])) {
     try {
         const settings = process.argv[2] === '--settings';
         const branchMap = process.argv[2] === '--read-branches';

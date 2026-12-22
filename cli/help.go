@@ -6,7 +6,7 @@ import "errors"
 var errFlagRoot = errors.New("--root требует путь к каталогу agent-docker")
 
 // version печатается по atrice version и попадает в заголовок меню.
-const version = "0.1.3"
+const version = "0.1.4"
 
 // helpText — единственная справка CLI: она же показывается при ошибке разбора.
 const helpText = `atrice — управление изолированными окружениями agent-docker.
@@ -89,6 +89,8 @@ Enter выполняет подсвеченную, Esc закрывает. Им�
   git audit <VM>               проверить, какие данные доступны в зеркале
   git host-sync <VM>           обновить зеркало только для чтения с хоста
   git host-writer <VM>         запустить публикацию Git на хосте
+  git host-background <VM>     запустить публикацию и обновление зеркал в фоне
+  git host-background-stop <VM> остановить фоновую службу Git
   git host-activate <VM>       подключить зеркало, перезапустив только шлюз
   git host-disable <VM>        отключить зеркало хоста
   git status <VM>              показать назначение шлюза без токена
