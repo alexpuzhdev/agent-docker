@@ -133,6 +133,13 @@ class Upstream:
     )
     CONFIRM_DELAY = float(os.environ.get('GIT_HOST_DENIAL_CONFIRM_DELAY', '1'))
 
+    @staticmethod
+    def push(url: str, env: dict[str, str], branch: str, current: str | None, tip: str) -> None:
+        lease = f'--force-with-lease=refs/heads/{branch}:{current or ""}'
+        if Upstream.run(SOURCE, 'push', '-q', url, f'{tip}:refs/heads/{branch}', lease, url=url, env=env,
+                        writing=True).returncode:
+            raise Refused('Репозиторий не принял изменения. Выполните git pull --rebase и повторите push.')
+
     @classmethod
     def denied(cls, stderr: bytes) -> bool:
         text = stderr.decode('utf8', errors='replace').casefold()
@@ -816,6 +823,12 @@ def resolve():
 
 class CommitPatch:
     @staticmethod
+    def protected(tip: str, content_filter: ContentFilter | None) -> set[bytes]:
+        visible = sanitized_tree(tip, content_filter)
+        return set(git(SOURCE, 'diff-tree', '--name-only', '-r', '--no-renames', '-z',
+                       tip + '^{tree}', visible).stdout.split(b'\0'))
+
+    @staticmethod
     def apply(tip: str, parent: str, commit: str, hook: dict[str, str], protected_paths: set[bytes],
               content_filter: ContentFilter | None) -> str:
         changes = git(CLEAN, 'diff-tree', '-r', '--no-renames', '-z', parent, commit, env=hook).stdout.split(b'\0')
@@ -859,12 +872,7 @@ def export(config, state, old, new, *, incoming: dict[str, str] | None = None,
         raise Refused('Основная ветка обновилась. Выполните git pull --rebase и повторите push.')
     tip = entry['base']
     projected = []
-    protected_paths: set[bytes] = set()
-    if content_filter is not None:
-        visible_tree = sanitized_tree(tip, content_filter)
-        protected_paths = set(git(
-            SOURCE, 'diff-tree', '--name-only', '-r', '--no-renames', '-z', tip + '^{tree}', visible_tree,
-        ).stdout.split(b'\0'))
+    protected_paths = CommitPatch.protected(tip, content_filter) if content_filter else set()
     identity = clean_env(**IDENTITY, GIT_AUTHOR_DATE=SNAPSHOT_DATE, GIT_COMMITTER_DATE=SNAPSHOT_DATE) \
         if incoming is not None else clean_env(**IDENTITY)
     for commit in commits:
@@ -877,10 +885,7 @@ def export(config, state, old, new, *, incoming: dict[str, str] | None = None,
     if not already_sent:
         if current != entry['upstream']:
             raise Refused('Ветка изменилась. Выполните git pull --rebase и повторите push.')
-        lease = f'--force-with-lease=refs/heads/{branch}:{current or ""}'
-        if Upstream.run(SOURCE, 'push', '-q', url, f'{tip}:refs/heads/{branch}', lease, url=url, env=env,
-                        writing=True).returncode:
-            raise Refused('Репозиторий не принял изменения. Выполните git pull --rebase и повторите push.')
+        Upstream.push(url, env, branch, current, tip)
     raw_ref = 'refs/source/work' if config['readBranches'] else 'refs/source/write'
     git(SOURCE, 'update-ref', raw_ref, tip)
     state['branches'][WORK_BRANCH] = {'upstream': tip, 'base': tip, 'clean': new}
