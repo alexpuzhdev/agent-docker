@@ -2,9 +2,8 @@
 
 Каталог — единственный источник настроек нескольких назначений. Он лежит в
 приватном каталоге хоста и хранит провайдера, адрес, токен и ветки каждого
-проекта. Гость видит только нейтральные алиасы: шлюз читает публичный
-манифест, где для алиаса записаны случайный идентификатор хранилища и флаг
-записи, и ничего больше.
+проекта. Манифест содержит нейтральный алиас, идентификатор хранилища,
+флаг записи, гостевые правила веток и настройки рабочей папки.
 
 У каждого проекта своё хранилище с той же раскладкой, что у прежнего режима
 с одним репозиторием: приватная часть с движком зеркала, правилами фильтрации
@@ -146,7 +145,7 @@ class Project:
     def settings_from_request(cls, request: dict[str, object], token: str) -> dict[str, object]:
         """Переводит запрос интерфейса в формат repository.json прежнего режима."""
         allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches', 'baseBranch'}
-        allowed.update(('branchRules', 'profile'))
+        allowed.update(('branchRules', 'profile', 'workspace', 'taskBranch'))
         if set(request) - allowed:
             raise SettingsRefused('Разрешены поля: ' + ', '.join(sorted(allowed)) + '.')
         provider = request.get('provider', 'github')
@@ -189,6 +188,11 @@ class Project:
             settings['readBranches'] = reads
         if base is not None:
             settings['baseBranch'] = base
+        for field in ('workspace', 'taskBranch'):
+            if not isinstance(request.get(field, ''), str):
+                raise SettingsRefused('Имя папки и ветка задачи должны быть строками.')
+            if request.get(field):
+                settings[field] = request[field]
         MirrorEngine.validate(settings)
         return settings
 
@@ -242,6 +246,27 @@ class Project:
             if self.alias == word or (len(word) >= 4 and word in self.alias):
                 raise SettingsRefused('Алиас не должен повторять провайдера, сервер, владельца или имя репозитория.')
 
+    def guest_access(self) -> dict[str, object]:
+        config = MirrorEngine.module().parse_config(self.settings)
+        rules = config['rules']
+        read = list(rules.read) if rules else list(config['readBranches'])
+        write = list(rules.write) if rules else (['work'] if config['branch'] else [])
+        return {
+            'base': config['baseBranch'] if rules else 'main', 'read': read, 'write': write,
+            'workspace': self.settings.get('workspace', ''), 'taskBranch': self.settings.get('taskBranch', ''),
+        }
+
+    def check_workspace(self) -> None:
+        group = self.settings.get('workspace', '')
+        if not isinstance(group, str):
+            raise SettingsRefused('Для рабочей папки нужно нейтральное имя в формате алиаса.')
+        if group:
+            Project(self.store, group, self.settings).check_alias()
+        task = self.settings.get('taskBranch', '')
+        rules = MirrorEngine.module().BranchRules((), tuple(self.guest_access()['write']))
+        if not isinstance(task, str) or (task and not rules.allows(task, writing=True)):
+            raise SettingsRefused('Для worktree нужна разрешённая ветка записи. Проверьте настройку рабочей папки.')
+
     def summary(self) -> dict[str, object]:
         reads = self.settings.get('readBranches', {})
         return {
@@ -249,6 +274,7 @@ class Project:
             'write': self.writable, 'writeBranch': self.settings.get('writeBranch') if self.writable else '',
             'readBranches': reads, 'baseBranch': self.settings.get('baseBranch', ''),
             **{key: self.settings[key] for key in ('branchRules', 'profile') if key in self.settings},
+            **{key: self.settings[key] for key in ('workspace', 'taskBranch') if key in self.settings},
             'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
         }
 
@@ -565,6 +591,7 @@ class ProjectCatalog:
         targets: set[tuple[str, str, str, str]] = set()
         for project in projects:
             project.check_alias()
+            project.check_workspace()
             if project.alias in aliases:
                 raise SettingsRefused(f'Алиас {project.alias} уже занят.')
             if project.store in stores:
@@ -600,7 +627,7 @@ class ProjectCatalog:
         Поэтому любое изменение назначения, веток или правил фильтрации и
         аудита снимает выдачу сразу, а не после следующей синхронизации.
         """
-        visible = {key: value for key, value in settings.items() if key != 'token'}
+        visible = {key: value for key, value in settings.items() if key not in ('token', 'workspace', 'taskBranch')}
         if visible.get('write') is not True:
             visible['writeBranch'] = ''
         visible.setdefault('provider', 'github')
@@ -950,7 +977,7 @@ class ProjectCatalog:
         for project, _, served, writable in self.entries():
             stores.add(project.store)
             if served:
-                projects[project.alias] = {'store': project.store, 'write': writable}
+                projects[project.alias] = {'store': project.store, 'write': writable, 'access': project.guest_access()}
         AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
         self.collect_garbage(stores)
 

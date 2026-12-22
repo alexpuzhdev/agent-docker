@@ -272,6 +272,57 @@ class FourProjectsEndToEnd(stand.ProjectsStand):
 
     # Сценарий.
 
+    def workspace(self, base: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        client = self.work / 'client.py'
+        client.write_text((self.project / 'v2/guest-workspace.py').read_text().replace(
+            "'git.agent-docker.test'", repr(base.removeprefix('http://'))))
+        result = subprocess.run([sys.executable, str(client), *args], env={**self.env, 'HOME': str(self.work)},
+                                text=True, capture_output=True, timeout=60, check=False)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def test_workspace_and_guest_rights(self) -> None:
+        self.add_projects()
+        self.settings('update', 'alpha', request={
+            'branchRules': {'write': ['feat/*'], 'read': ['release/*']}, 'baseBranch': 'master'})
+        self.sync('alpha')
+        self.sync('bravo')
+        self.settings('update', 'alpha', request={'workspace': 'suite', 'taskBranch': 'feat/demo'})
+        self.settings('update', 'bravo', request={'workspace': 'suite'})
+        rejected = self.settings('update', 'alpha', request={'taskBranch': 'master'}, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        base = self.start_gateway()
+        raw = self.workspace(base, 'capabilities', '--json').stdout
+        rows = json.loads(raw)['projects']
+        self.assertEqual([row['alias'] for row in rows], ['alpha', 'bravo'])
+        self.assertEqual(rows[0]['taskBranch'], 'feat/demo')
+        self.assertFalse(rows[0]['push'])
+        self.assertEqual(rows[1]['write'], ['work'])
+        for project in PROJECTS:
+            for secret in (project.repository, project.token, project.write_branch, project.provider):
+                self.assertNotIn(secret, raw)
+        self.start_writer()
+        self.assertTrue(json.loads(self.workspace(base, 'capabilities', '--json').stdout)['projects'][0]['push'])
+        self.assertNotEqual(self.workspace(base, 'workspace', '--task', 'feat/demo', check=False).returncode, 0)
+        self.assertFalse((self.work / 'projects').exists())
+        self.workspace(base, 'workspace')
+        checkout = self.work / 'tasks/suite/feat+demo/alpha'
+        self.assertEqual(self.guest('branch', '--show-current', cwd=checkout).stdout.strip(), 'feat/demo')
+        self.assertTrue((self.work / 'projects/suite/bravo/.git').is_dir())
+        (checkout / 'draft').write_text('local')
+        self.workspace(base, 'workspace', 'alpha')
+        self.assertEqual((checkout / 'draft').read_text(), 'local')
+        self.guest('add', 'draft', cwd=checkout)
+        self.guest('commit', '-m', 'test', cwd=checkout)
+        self.guest('push', '-u', 'origin', 'HEAD', cwd=checkout)
+        self.assertEqual(self.upstream_file(self.bares['alpha'], 'feat/demo', 'draft'), 'local')
+        (self.work / 'tasks/suite/feat+other').symlink_to(self.work)
+        blocked = self.workspace(base, 'workspace', 'alpha', '--task', 'feat/other', check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.settings('remove', 'alpha')
+        self.assertNotIn('alpha', self.workspace(base, 'capabilities', '--json').stdout)
+
     def test_named_branches_and_merge(self) -> None:
         project = PROJECTS[0]
         self.settings('add', request={

@@ -31,6 +31,8 @@ type branchRules struct {
 
 // gitProject содержит данные ответа list без токена.
 type gitProject struct {
+	Workspace        string            `json:"workspace"`
+	TaskBranch       string            `json:"taskBranch"`
 	ReplacementCount int               `json:"replacementCount"`
 	Profile          string            `json:"profile"`
 	Rules            *branchRules      `json:"branchRules"`
@@ -61,6 +63,8 @@ type gitProjectList struct {
 
 // gitProjectRequest — запрос add и update. Пустые поля update не передаёт.
 type gitProjectRequest struct {
+	Workspace    *string           `json:"workspace,omitempty"`
+	TaskBranch   *string           `json:"taskBranch,omitempty"`
 	Profile      *string           `json:"profile,omitempty"`
 	Rules        *branchRules      `json:"branchRules,omitempty"`
 	BaseBranch   string            `json:"baseBranch,omitempty"`
@@ -185,6 +189,15 @@ func gitProjectLines(list gitProjectList) []string {
 			"  гостю: "+clean(gitProjectAccess(project))+", "+clean(project.GuestURL))
 		if branches := gitProjectBranches(project); branches != "" {
 			lines = append(lines, "  ветки: "+branches)
+		}
+		group := ""
+		if project.Workspace != "" {
+			group = clean(project.Workspace) + "/"
+		}
+		lines = append(lines, "  папка: ~/projects/"+group+clean(project.Alias))
+		if project.TaskBranch != "" {
+			folder := strings.ReplaceAll(clean(project.TaskBranch), "/", "+")
+			lines = append(lines, "  worktree: ~/tasks/"+group+folder+"/"+clean(project.Alias)+" ("+clean(project.TaskBranch)+")")
 		}
 		if project.Reason != nil && project.State != "ok" {
 			if label, known := gitProjectReason[*project.Reason]; known {

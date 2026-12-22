@@ -20,7 +20,9 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			choiceItem{"Запустить в фоне", "обновлять зеркала и принимать push", "background"},
 			choiceItem{"Остановить фон", "остановить обновление и обработчик push", "background-stop"},
 			choiceItem{"Отключить выдачу", "закрыть доступ ко всем проектам ВМ", "disable"},
-			choiceItem{"Заменить фрагмент", "скрыть текст во всей истории одного проекта", "replace"})
+			choiceItem{"Заменить фрагмент", "скрыть текст во всей истории одного проекта", "replace"},
+			choiceItem{"Рабочая папка", "группа проектов и ветка задачи для worktree", "workspace"},
+			choiceItem{"PR, MR и CI", "проверить открытый запрос и последний запуск для ветки", "review"})
 	} else if view.vm.Git != nil {
 		items = append(items, choiceItem{"Перенести прежнее зеркало", "сохранить адрес project.git и историю", "migrate"})
 	}
@@ -31,7 +33,8 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	}
 	action := items[index]
 	var project gitProject
-	if action.target == "edit" || action.target == "remove" || action.target == "replace" {
+	switch action.target {
+	case "edit", "remove", "replace", "workspace", "review":
 		var choices []choiceItem
 		for _, p := range view.list.Projects {
 			choices = append(choices, choiceItem{clean(p.Alias), clean(p.Repository), p.Alias})
@@ -42,10 +45,14 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 		}
 		project = view.list.Projects[selected]
 	}
-	if action.target == "edit" || action.target == "add" {
+	switch action.target {
+	case "workspace":
+		return screen.workspace(feed, project)
+	case "review":
+		return screen.review(feed, project)
+	case "edit", "add":
 		return screen.edit(feed, project)
-	}
-	if action.target == "replace" {
+	case "replace":
 		return screen.replace(feed, project.Alias)
 	}
 	title := action.label + " " + project.Alias
@@ -69,6 +76,63 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			return err
 		}
 	})
+}
+
+func (screen gitProjectsScreen) workspace(feed *keyFeed, project gitProject) (string, error) {
+	title := "Рабочая папка " + clean(project.Alias)
+	group, err := screen.input(feed, title, "Имя группы в ~/projects. Пусто для папки по алиасу. Имя видно гостю.", project.Workspace, false)
+	if err == errCanceled {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	task, err := screen.input(feed, title, "Ветка worktree, например feat/42. Пусто для обычного клона. "+gitProjectBranches(project), project.TaskBranch, false)
+	if err == errCanceled {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	group, task = strings.TrimSpace(group), strings.TrimSpace(task)
+	header := []string{"Группа " + clean(group), "Ветка задачи " + clean(task), "Ранее созданные папки останутся на месте."}
+	if ok, err := screen.confirm(feed, title, header); err != nil || !ok {
+		return "", err
+	}
+	return screen.execute(feed, "В госте выполните atrice workspace "+project.Alias, func(ctx context.Context) error {
+		return screen.call.update(ctx, project.Alias, gitProjectRequest{Workspace: &group, TaskBranch: &task}, nil)
+	})
+}
+
+func (screen gitProjectsScreen) review(feed *keyFeed, project gitProject) (string, error) {
+	branch := project.TaskBranch
+	if branch == "" {
+		branch = project.BaseBranch
+		if project.Rules == nil {
+			branch = "main"
+			if project.WriteBranch != "" {
+				branch = "work"
+			}
+		}
+	}
+	title := "PR, MR и CI / " + clean(project.Alias)
+	name, err := screen.input(feed, title, "Гостевая ветка. Проверка выполняется на хосте с профилем проекта.", branch, false)
+	if err == errCanceled {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var result []byte
+	notice, err := screen.execute(feed, title, func(ctx context.Context) error {
+		var failure error
+		result, failure = screen.call.manage(ctx, "vm-git-projects", []string{"review", project.Alias, strings.TrimSpace(name)}, nil, nil, nil)
+		return failure
+	})
+	if len(result) == 0 {
+		return notice, err
+	}
+	return clean(strings.TrimSpace(string(result))), nil
 }
 
 func (screen gitProjectsScreen) replace(feed *keyFeed, alias string) (string, error) {

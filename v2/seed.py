@@ -28,6 +28,7 @@ for line in Path('/config/allowed-domains').read_text().splitlines():
 source = 'https://' + os.environ['CLAUDE_DOWNLOAD_HOST']
 debian = 'https://' + 'deb.debian.org'
 files = {
+    '/usr/local/bin/atrice': ('0755', Path('/opt/agent-docker/guest-workspace.py').read_text()),
     '/etc/profile.d/agent-docker-serial.sh': (
         '0644', Path('/opt/agent-docker/serial-profile.sh').read_text()
     ),

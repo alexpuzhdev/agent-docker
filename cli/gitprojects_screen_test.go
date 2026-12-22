@@ -241,6 +241,25 @@ func TestGitProjectHiddenReplacement(t *testing.T) {
 	}
 }
 
+func TestGitWorkspaceAndReviewMenu(t *testing.T) {
+	keys := append(toGitItem(), "\t")
+	keys = append(keys, repeatKey("\x1b[B", 9)...)
+	save := append(keys, "\r", "\r", "suite", "\r", "work", "\r", "\x1b[B", "\r", "\x1b")
+	run, calls := projectsMenu(t, true, gitProjectsBranchFixture, save...)
+	if !strings.Contains(calls, "vm-git-projects update backend VM=vm-01") ||
+		!strings.Contains(run.output, "atrice workspace backend") {
+		t.Fatal("Папка не сохранена для выбранного проекта")
+	}
+	stored := strings.Replace(gitProjectsBranchFixture, `"alias": "backend"`,
+		`"alias": "backend", "workspace": "suite", "taskBranch": "work"`, 1)
+	review := append(keys, "\x1b[B", "\r", "\r", "\r", "\x1b")
+	run, calls = projectsMenu(t, true, stored, review...)
+	if !strings.Contains(run.output, "~/tasks/suite/work/backend") ||
+		!strings.Contains(calls, "vm-git-projects review backend work VM=vm-01") {
+		t.Fatal("Проверка должна использовать сохранённую ветку проекта")
+	}
+}
+
 func TestGitProjectEditRemoveAndCancel(t *testing.T) {
 	start := append(toGitItem(), "\t", "\x1b[B")
 	edit := append(start, "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\x1b[B", "\r", "\x1b")

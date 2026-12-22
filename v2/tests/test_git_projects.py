@@ -235,7 +235,8 @@ class ProjectsStand(unittest.TestCase):
         manifest = json.loads((self.public / 'projects.json').read_text())
         self.assertEqual(set(manifest), {'version', 'projects'})
         for entry in manifest['projects'].values():
-            self.assertEqual(set(entry), {'store', 'write'})
+            self.assertEqual(set(entry), {'store', 'write', 'access'})
+            self.assertEqual(set(entry['access']), {'base', 'read', 'write', 'workspace', 'taskBranch'})
         return manifest['projects']
 
     def listing(self) -> dict[str, dict[str, object]]:
