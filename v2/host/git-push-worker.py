@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
 
 
 class PushRequest(socketserver.StreamRequestHandler):
@@ -40,7 +41,10 @@ class PushRequest(socketserver.StreamRequestHandler):
     # Ответ хука: ok — записано и опубликовано; partial — запись в upstream
     # подтверждена, но новая копия не опубликована (код задания 5); failed —
     # ничего не записано или исход неизвестен.
-    REPLIES = {0: b'ok\n', 5: b'partial\n', 7: b'work\n', 8: b'branch\n'}
+    PROBE = 256
+    REPLIES: ClassVar[dict[int, bytes]] = {
+        0: b'ok\n', 5: b'partial\n', 7: b'work\n', 8: b'branch\n', PROBE: b'ready\n',
+    }
 
     def publish(self) -> bytes:
         return self.REPLIES.get(self.receive(), b'failed\n')
@@ -58,6 +62,8 @@ class PushRequest(socketserver.StreamRequestHandler):
             line += char
         else:
             return -1
+        if line == b'ping':
+            return self.PROBE
         header = json.loads(line)
         base = {'generation', 'old', 'new', 'size'}
         if not isinstance(header, dict) or set(header) not in (base, base | {'project'}, base | {'project', 'branch'}):

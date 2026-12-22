@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -199,12 +200,31 @@ function publishedGeneration(root) {
     }
 }
 
-function publishAvailable(socketPath) {
-    try {
-        return Boolean(socketPath) && fs.statSync(socketPath).isSocket();
-    } catch {
-        return false;
-    }
+async function publishAvailable(socketPath) {
+    if (!socketPath) return false;
+    return new Promise(resolve => {
+        const client = net.createConnection(socketPath);
+        const timer = setTimeout(() => finish(false), 1000);
+        function finish(ready) {
+            clearTimeout(timer);
+            client.destroy();
+            resolve(ready);
+        }
+        let reply = '';
+        client.on('data', chunk => {
+            reply += chunk.toString('latin1');
+            if (!'ready\n'.startsWith(reply)) finish(false);
+            else if (reply === 'ready\n') finish(true);
+        });
+        client.once('error', () => finish(false));
+        client.once('close', () => finish(false));
+        client.once('connect', () => client.write('ping\n'));
+    }).catch(() => false);
+}
+
+function refusePush(outgoing, reason) {
+    outgoing.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    outgoing.end('Atrice: ' + reason + '\n');
 }
 
 async function preparePush(root, published, view) {
@@ -243,7 +263,10 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
                 return outgoing.writeHead(503).end();
             }
             if (!target) return outgoing.writeHead(404).end();
-            if (writing && (!target.write || !publishAvailable(publishSocket))) return outgoing.writeHead(403).end();
+            if (writing && !target.write) return refusePush(outgoing, 'Проект доступен только для чтения.');
+            if (writing && !await publishAvailable(publishSocket)) {
+                return refusePush(outgoing, 'Обработчик push недоступен. Проверьте фоновую службу в настройках Git.');
+            }
         } else {
             // Прежний режим с токеном в контейнере шлюза обслуживает только
             // одно назначение: несколько проектов доступны лишь через хост.
