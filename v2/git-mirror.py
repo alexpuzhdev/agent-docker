@@ -814,6 +814,29 @@ def resolve():
         print(home.relative_to(ROOT))
 
 
+class CommitPatch:
+    @staticmethod
+    def apply(tip: str, parent: str, commit: str, hook: dict[str, str], protected_paths: set[bytes],
+              content_filter: ContentFilter | None) -> str:
+        changes = git(CLEAN, 'diff-tree', '-r', '--no-renames', '-z', parent, commit, env=hook).stdout.split(b'\0')
+        for info, name in zip(changes[0::2], changes[1::2]):
+            modes = info.lstrip(b':').split(b' ')[:2]
+            path = name.decode('utf8', errors='surrogateescape')
+            filtered = name in protected_paths or (content_filter is not None and content_filter.policy.excludes(path))
+            if GITLINK in modes or excluded(path):
+                raise Refused('Изменение служебных файлов и подмодулей репозитория не разрешено.')
+            if filtered:
+                raise Refused('Изменение отфильтрованных файлов не разрешено.')
+        patch = git(CLEAN, 'diff-tree', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff',
+                    '--no-textconv', parent, commit, env=hook).stdout
+        with tempfile.TemporaryDirectory(dir=ROOT / 'tmp') as scratch:
+            index = clean_env(GIT_INDEX_FILE=f'{scratch}/index', GIT_WORK_TREE=scratch)
+            git(SOURCE, 'read-tree', tip, env=index)
+            if patch and git(SOURCE, 'apply', '--cached', '--binary', env=index, input=patch, check=False).returncode:
+                raise Refused('Изменения конфликтуют с веткой. Выполните git pull --rebase и повторите push.')
+            return output(SOURCE, 'write-tree', env=index)
+
+
 def export(config, state, old, new, *, incoming: dict[str, str] | None = None,
            content_filter: ContentFilter | None = None):
     branch = config['branch']
@@ -846,24 +869,8 @@ def export(config, state, old, new, *, incoming: dict[str, str] | None = None,
         if incoming is not None else clean_env(**IDENTITY)
     for commit in commits:
         parent = output(CLEAN, 'rev-parse', commit + '^', env=hook)
-        changes = git(CLEAN, 'diff-tree', '-r', '--no-renames', '-z', parent, commit, env=hook).stdout.split(b'\0')
-        for info, name in zip(changes[0::2], changes[1::2]):
-            modes = info.lstrip(b':').split(b' ')[:2]
-            path = name.decode('utf8', errors='surrogateescape')
-            filtered = name in protected_paths or (content_filter is not None and content_filter.policy.excludes(path))
-            if GITLINK in modes or excluded(path):
-                raise Refused('Изменение служебных файлов и подмодулей репозитория не разрешено.')
-            if filtered:
-                raise Refused('Изменение отфильтрованных файлов не разрешено.')
-        patch = git(CLEAN, 'diff-tree', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff',
-                    '--no-textconv', parent, commit, env=hook).stdout
+        tree = CommitPatch.apply(tip, parent, commit, hook, protected_paths, content_filter)
         message = git(CLEAN, 'log', '-1', '--format=%B', commit, env=hook).stdout
-        with tempfile.TemporaryDirectory(dir=ROOT / 'tmp') as scratch:
-            index = clean_env(GIT_INDEX_FILE=f'{scratch}/index', GIT_WORK_TREE=scratch)
-            git(SOURCE, 'read-tree', tip, env=index)
-            if patch and git(SOURCE, 'apply', '--cached', '--binary', env=index, input=patch, check=False).returncode:
-                raise Refused('Изменения конфликтуют с веткой. Выполните git pull --rebase и повторите push.')
-            tree = output(SOURCE, 'write-tree', env=index)
         tip = output(SOURCE, 'commit-tree', tree, '-p', tip, '-F', '-', env=identity, input=message)
         projected.append((tip, commit))
     already_sent = incoming is not None and current == tip
