@@ -3,6 +3,7 @@ import fcntl
 import fnmatch
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -70,7 +71,15 @@ UPSTREAM_BRANCH = re.compile(r'(?!.*\.\.)(?!.*\.lock(?:/|$))'
 
 
 class Refused(Exception):
-    pass
+    EXIT_CODE = 1
+
+
+class WorkOnly(Refused):
+    EXIT_CODE = 7
+
+
+class BranchDenied(Refused):
+    EXIT_CODE = 8
 
 
 class MissingBranch(Refused):
@@ -156,11 +165,27 @@ class Upstream:
         probe = git(ROOT, 'ls-remote', url, 'HEAD', env=env, check=False)
         return probe.returncode != 0 and cls.denied(probe.stderr)
 
+    @staticmethod
+    def limit_listing() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024,) * 2)
+
+    @staticmethod
+    def list_patterns(repo: Path, args: tuple[str, ...], env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+        with tempfile.TemporaryFile(dir=ROOT / 'tmp') as listing:
+            result = subprocess.run(['git', '-C', str(repo), *args], env=env, stdout=listing,
+                                    stderr=subprocess.PIPE, timeout=600, preexec_fn=Upstream.limit_listing)
+            listing.seek(0)
+            result.stdout = listing.read()
+            return result
+
     @classmethod
     def run(cls, repo, *args, url: str, env: dict[str, str], writing: bool = False) -> subprocess.CompletedProcess:
         """Вызов git с адресом upstream. Отказ переводится в понятное исключение."""
         try:
-            result = git(repo, *args, env=env, check=False)
+            if args[0] == 'ls-remote' and any('*' in arg for arg in args):
+                result = cls.list_patterns(repo, args, env)
+            else:
+                result = git(repo, *args, env=env, check=False)
         except subprocess.TimeoutExpired:
             # Тайм-аут — временный сбой с общим текстом, как любая сетевая ошибка.
             raise subprocess.CalledProcessError(1, 'git') from None
@@ -177,6 +202,47 @@ class Upstream:
         return result
 
 
+@dataclass(frozen=True)
+class BranchRules:
+    read: tuple[str, ...]
+    write: tuple[str, ...]
+
+    @staticmethod
+    def matches(pattern: str, branch: str) -> bool:
+        return branch.startswith(pattern[:-1]) if pattern.endswith('/*') else branch == pattern
+
+    @classmethod
+    def overlap(cls, first: str, second: str) -> bool:
+        return cls.matches(first, second) or cls.matches(second, first)
+
+    @staticmethod
+    def valid(branch: str) -> bool:
+        return len(branch) <= 120 and branch != 'HEAD' and bool(UPSTREAM_BRANCH.fullmatch(branch))
+
+    @classmethod
+    def parse(cls, rules: object, base: str | None, write: bool) -> 'BranchRules':
+        if not base or not cls.valid(base) or not isinstance(rules, dict) or set(rules) - {'read', 'write'}:
+            raise ValueError('Укажите базовую ветку и правила read и write.')
+        read, writes = rules.get('read', []), rules.get('write', [])
+        if not isinstance(read, list) or not isinstance(writes, list) or bool(writes) != write:
+            raise ValueError('Запись и список разрешённых веток должны соответствовать друг другу.')
+        return cls.checked(read, writes, base)
+
+    @classmethod
+    def checked(cls, read: list[str], writes: list[str], base: str) -> 'BranchRules':
+        patterns = read + writes
+        if len(patterns) > 64 or any(not isinstance(item, str) or len(item) > 120 or
+                                    not cls.valid(item.removesuffix('/*')) for item in patterns):
+            raise ValueError('Разрешены до 64 имён веток или масок вида feat/*.')
+        if any(cls.overlap(a, b) for a in writes for b in [base, 'main', 'master', *read]):
+            raise ValueError('Запись пересекается с защищённой веткой или правилом чтения.')
+        return cls(tuple(read), tuple(writes))
+
+    def allows(self, branch: str, *, writing: bool) -> bool:
+        patterns = self.write if writing else self.read + self.write
+        return self.valid(branch) and any(self.matches(pattern, branch) for pattern in patterns)
+
+
 class MirrorConfig(TypedDict):
     provider: str
     origin: str
@@ -185,6 +251,7 @@ class MirrorConfig(TypedDict):
     branch: str | None
     readBranches: dict[str, str]
     baseBranch: str | None
+    rules: BranchRules | None
 
 
 class BranchTip(TypedDict):
@@ -210,6 +277,27 @@ class ProjectionStore:
     def known_commit(self, source: str) -> str | None:
         row = self.database.execute('SELECT clean FROM projection WHERE source = ?', (source,)).fetchone()
         return row[0] if row else None
+
+    def originals(self, clean: set[str]) -> dict[str, str]:
+        self.database.execute('CREATE INDEX IF NOT EXISTS projected_commit ON projection(clean)')
+        slots = ','.join('?' for _ in clean)
+        rows = self.database.execute(f'SELECT clean, source FROM projection WHERE clean IN ({slots})', tuple(clean))
+        return dict(rows)
+
+    def save_batch(self, changes: dict[str, str]) -> None:
+        if not changes:
+            return
+        slots = ','.join('?' for _ in changes)
+        rows = self.database.execute(f'SELECT source, clean FROM projection WHERE source IN ({slots})', tuple(changes))
+        if any(changes[raw] != clean for raw, clean in rows):
+            raise Refused('Коммит уже опубликован с другими метаданными.')
+        self.remember_commits(list(changes.items()))
+
+    @classmethod
+    @contextmanager
+    def open(cls) -> Generator['ProjectionStore', None, None]:
+        with closing(sqlite3.connect(STATE.parent / PROJECTION_FILE)) as database, database:
+            yield cls(database)
 
     def known_tree(self, source: str) -> str | None:
         row = self.database.execute('SELECT clean FROM trees WHERE source = ?', (source,)).fetchone()
@@ -238,9 +326,12 @@ class GitCommitGraph(CommitGraph):
         result = Upstream.run(SOURCE, 'ls-remote', url, *patterns, url=url, env=env)
         if result.returncode:
             raise subprocess.CalledProcessError(1, 'git')
-        for line in result.stdout.decode().strip().splitlines():
-            sha, name = line.split('\t', 1)
+        wildcard = any('*' in pattern for pattern in patterns)
+        for line in io.BytesIO(result.stdout):
+            sha, name = line.decode().rstrip('\n').split('\t', 1)
             listing[name] = sha
+            if len(listing) > 256 and wildcard:
+                raise Refused('Выбрано больше 256 веток. Сузьте правила чтения и записи.')
         return listing
 
     def read(self, tips: list[str], known: list[str]) -> Generator[tuple[str, str, list[str]], None, None]:
@@ -350,9 +441,20 @@ class HistoryProjection:
         write_ref = f'refs/heads/{write_branch}' if write_branch else None
         url, env = remote_env(self.config)
         requested = list(refs.values()) + ([write_ref] if write_ref else [])
+        rules = self.config.get('rules')
+        if rules:
+            requested.extend('refs/heads/' + pattern for pattern in rules.read + rules.write)
         remote = self.graph.upstream_refs(url, env, requested)
+        if rules:
+            base = self.config['baseBranch']
+            refs = {name[11:]: name for name in remote if name.startswith('refs/heads/') and
+                    (name[11:] == base or rules.allows(name[11:], writing=False))}
+            if len(refs) > 256:
+                raise Refused('Выбрано больше 256 веток. Сузьте правила чтения и записи.')
         if MirrorSettings.base_ref(self.config) not in remote:
             raise MissingBranch(MirrorSettings.base_missing(self.config))
+        if rules:
+            self.prune(set(refs))
         if not all(name in remote for name in refs.values()):
             raise MissingBranch('Одна из разрешённых веток чтения недоступна.')
         if write_ref and write_ref in remote:
@@ -368,6 +470,14 @@ class HistoryProjection:
         if not all(ref(SOURCE, f'refs/source/{alias}') == value for alias, value in tips.items()):
             raise Refused('Ветка изменилась при обновлении. Повторите git fetch.')
         return tips, tips.get(WORK_BRANCH)
+
+    def prune(self, desired: set[str]) -> None:
+        for repo, prefix in ((CLEAN, 'heads'), (SOURCE, 'export'), (SOURCE, 'source')):
+            names = output(repo, 'for-each-ref', '--format=%(refname:strip=2)', f'refs/{prefix}/')
+            for name in set(names.splitlines()) - desired:
+                git(repo, 'update-ref', '-d', f'refs/{prefix}/{name}')
+        for name in self.state['branches'].keys() - desired:
+            del self.state['branches'][name]
 
     def finish_push(self) -> None:
         pending = self.state.pop('projectionPush', [])
@@ -419,13 +529,15 @@ class HistoryProjection:
             tip = ref(CLEAN, f'refs/heads/{alias}')
             if clean != tip:
                 changed[alias] = clean
-            origin = write if alias == WORK_BRANCH else upstream
+            origin = write if alias == WORK_BRANCH and not self.config.get('rules') else upstream
             branches[alias] = {'upstream': origin, 'base': upstream, 'clean': clean}
         if changed:
             updates = [f'update refs/export/{alias} {clean}\n' for alias, clean in changed.items()]
             git(SOURCE, 'update-ref', '--stdin', input=''.join(updates).encode())
             refspecs = [f'+refs/export/{alias}:refs/heads/{alias}' for alias in changed]
             git(CLEAN, 'fetch', '-q', '--atomic', '--no-tags', str(SOURCE), *refspecs)
+        if self.config.get('rules'):
+            git(CLEAN, 'symbolic-ref', 'HEAD', f"refs/heads/{self.config['baseBranch']}")
 
 
 def excluded(path):
@@ -498,10 +610,15 @@ class MirrorSettings:
                                  not UPSTREAM_BRANCH.fullmatch(base)):
             raise ValueError('Некорректная базовая ветка.')
         branch = config.get('writeBranch')
+        named = None
+        if 'branchRules' in config:
+            if branch or reads:
+                raise ValueError('Нельзя совмещать алиасы веток и правила branchRules.')
+            named = BranchRules.parse(config['branchRules'], base, write)
         writable = (write and isinstance(branch, str) and len(branch) <= 120 and branch not in ('main', 'master') and
                     UPSTREAM_BRANCH.fullmatch(branch) and branch != base and branch not in reads.values())
         return {'provider': provider, 'origin': origin, 'repository': repository, 'token': token,
-                'branch': branch if writable else None, 'readBranches': reads, 'baseBranch': base}
+                'branch': branch if writable else None, 'readBranches': reads, 'baseBranch': base, 'rules': named}
 
     @staticmethod
     def base_ref(config: MirrorConfig) -> str:
@@ -600,6 +717,8 @@ def select(config, policy: ContentPolicy | None = None):
         key['contentPolicy'] = policy.digest
     if config['readBranches']:
         key['readBranches'] = config['readBranches']
+    if config.get('rules'):
+        key['namedBranches'] = True
     if config['provider'] != 'github':
         key.update(provider=config['provider'], origin=config['origin'])
     name = hmac.new(secret(), json.dumps(key, sort_keys=True).encode(), hashlib.sha256).hexdigest()
@@ -787,11 +906,11 @@ def sync():
         key, home = select(config, policy)
         retire(home)
         state = load_state(key)
-        keep_history = bool(config['readBranches'])
+        keep_history = bool(config['readBranches'] or config['rules'])
         prepare(keep_history)
         if keep_history:
-            with closing(sqlite3.connect(STATE.parent / PROJECTION_FILE)) as database, database:
-                HistoryProjection(config, state, ProjectionStore(database), GitCommitGraph(), content_filter).sync()
+            with ProjectionStore.open() as store:
+                HistoryProjection(config, state, store, GitCommitGraph(), content_filter).sync()
             save_state(state)
             print(home.relative_to(ROOT))
             return
@@ -911,10 +1030,83 @@ def receive():
         save_state(state)
 
 
+class BranchExport:
+    def __init__(self, repo: Path, store: ProjectionStore, content_filter: ContentFilter | None) -> None:
+        self.repo = repo
+        self.store = store
+        self.content_filter = content_filter
+        self.hook = clean_env(GIT_OBJECT_DIRECTORY=str(repo / 'objects'))
+        self.identity = clean_env(**IDENTITY, GIT_AUTHOR_DATE=SNAPSHOT_DATE, GIT_COMMITTER_DATE=SNAPSHOT_DATE)
+
+    def translate(self, commit: str, parent: str, originals: list[str]) -> str:
+        tip = originals[0]
+        protected = CommitPatch.protected(tip, self.content_filter)
+        if len(originals) == 2:
+            other = originals[1]
+            protected.update(CommitPatch.protected(other, self.content_filter))
+            changed = git(SOURCE, 'diff-tree', '--name-only', '-r', '--no-renames', '-z', tip, other)
+            if protected.intersection(changed.stdout.rstrip(b'\0').split(b'\0')) - {b''}:
+                raise Refused('Скрытые файлы родителей различаются. Слияние должен проверить владелец.')
+        tree = CommitPatch.apply(tip, parent, commit, self.hook, protected, self.content_filter)
+        if sanitized_tree(tree, self.content_filter) != output(self.repo, 'rev-parse', commit + '^{tree}'):
+            raise Refused('Результат изменился при фильтрации.')
+        message = git(self.repo, 'log', '-1', '--format=%B', commit).stdout
+        args = [arg for parent in originals for arg in ('-p', parent)]
+        return output(SOURCE, 'commit-tree', tree, *args, '-F', '-', env=self.identity, input=message)
+
+    def replay(self, revisions: str, new: str) -> str:
+        commits = output(self.repo, 'rev-list', '--topo-order', '--reverse', '--parents', revisions)
+        graph = [line.split() for line in commits.splitlines()]
+        if any(len(row) not in (2, 3) for row in graph):
+            raise Refused('Нужен коммит от истории проекта или слияние двух веток.')
+        originals = self.store.originals({new} | {parent for _, *parents in graph for parent in parents})
+        changes = {}
+        for commit, *parents in graph:
+            if not all(parent in originals for parent in parents):
+                raise Refused('Родитель не найден в истории проекта.')
+            raw = self.translate(commit, parents[0], [originals[parent] for parent in parents])
+            if raw in changes:
+                raise Refused('Повторяющийся коммит с другими метаданными.')
+            changes[raw] = commit
+            originals[commit] = raw
+        self.store.save_batch(changes)
+        if new not in originals:
+            raise Refused('Вершина не найдена в истории проекта.')
+        return originals[new]
+
+    def publish(self, config: MirrorConfig, state: MirrorState, old: str, new: str, branch: str) -> None:
+        entry = state['branches'].get(branch)
+        if old != (entry['clean'] if entry else ZERO) or (not entry and len(state['branches']) >= 256):
+            raise Refused('Список веток изменился или заполнен. Обновите зеркало.')
+        if entry and git(self.repo, 'merge-base', '--is-ancestor', old, new, check=False).returncode:
+            raise Refused('Перезапись истории запрещена.')
+        tips = {item['clean'] for item in state['branches'].values()}
+        parents = [arg for tip in sorted(tips) for arg in ('-p', tip)]
+        boundary = output(self.repo, 'commit-tree', new + '^{tree}', *parents, '-m', 'Граница', env=self.identity)
+        revisions = f'{boundary}..{new}'
+        if output(self.repo, 'rev-list', '--max-count=1', revisions):
+            HostPush.audit(self.repo, boundary, new)
+        raw = self.replay(revisions, new)
+        expected = entry['upstream'] if entry else None
+        _, current = upstream_heads(config, branch)
+        if current != raw:
+            if current != expected or (current and git(SOURCE, 'merge-base', '--is-ancestor', current, raw,
+                                                       check=False).returncode):
+                raise Refused('Ветка изменилась в upstream. Обновите зеркало.')
+            url, env = remote_env(config)
+            Upstream.push(url, env, branch, current, raw)
+        git(SOURCE, 'update-ref', f'refs/source/{branch}', raw)
+        git(CLEAN, 'fetch', '-q', '--no-tags', str(self.repo), f'refs/heads/incoming:refs/heads/{branch}')
+        git(SOURCE, 'fetch', '-q', '--no-tags', str(CLEAN), f'+refs/heads/{branch}:refs/export/{branch}')
+        state['branches'][branch] = {'upstream': raw, 'base': raw, 'clean': new}
+
+
 class HostPush:
-    @staticmethod
-    def receive(old: str, new: str, pack: Path) -> None:
-        if not HOST_DIRECT or not all(re.fullmatch(r'[a-f0-9]{40}', oid) and oid != ZERO for oid in (old, new)):
+    def __init__(self, exporter: type[BranchExport]) -> None:
+        self.exporter = exporter
+
+    def receive(self, old: str, new: str, pack: Path) -> None:
+        if not HOST_DIRECT or new == ZERO or not all(re.fullmatch(r'[a-f0-9]{40}', oid) for oid in (old, new)):
             raise Refused('Некорректный запрос публикации.')
         with locked():
             config = load_config()
@@ -922,12 +1114,20 @@ class HostPush:
             policy = ContentPolicy.load(Path(policy_path)) if policy_path else None
             key, _ = select(config, policy)
             state = saved_state(key)
-            if state is None or not config['branch']:
-                raise Refused('Зеркало ожидает настройки ветки записи и синхронизации.')
-            HostPush.verify_target(config)
-            entry = state['branches'].get(WORK_BRANCH)
-            if entry and entry['clean'] == new and ref(CLEAN, 'refs/heads/work') == new:
-                _, remote = upstream_heads(config, config['branch'])
+            branch = os.environ.get('GIT_HOST_BRANCH', WORK_BRANCH)
+            rules = config['rules']
+            if state is None:
+                raise Refused('Зеркало ожидает синхронизации.')
+            if rules:
+                if not os.environ.get('GIT_HOST_STORE') or not rules.allows(branch, writing=True):
+                    raise BranchDenied('Запись в эту ветку запрещена.')
+            elif not config['branch'] or branch != WORK_BRANCH or old == ZERO:
+                raise WorkOnly('Запись разрешена только в ветку work.')
+            target = branch if rules else config['branch']
+            HostPush.verify_target({**config, 'branch': target})
+            entry = state['branches'].get(branch)
+            if entry and entry['clean'] == new and ref(CLEAN, f'refs/heads/{branch}') == new:
+                _, remote = upstream_heads(config, target)
                 if remote == entry['upstream']:
                     return
             with tempfile.TemporaryDirectory(dir=ROOT / 'tmp') as temporary:
@@ -944,9 +1144,14 @@ class HostPush:
                 if result.returncode:
                     raise Refused('Не удалось проверить полученные объекты.')
                 git(repo, 'update-ref', 'refs/heads/incoming', new)
+                content_filter = ContentFilter(policy) if policy else None
+                if rules:
+                    with ProjectionStore.open() as store:
+                        self.exporter(repo, store, content_filter).publish(config, state, old, new, branch)
+                    save_state(state)
+                    return
                 HostPush.audit(repo, old, new)
                 hook_env = clean_env(GIT_OBJECT_DIRECTORY=str(repo / 'objects'))
-                content_filter = ContentFilter(policy) if policy else None
                 export(config, state, old, new, incoming=hook_env, content_filter=content_filter)
                 git(CLEAN, 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
                     str(repo), 'refs/heads/incoming:refs/heads/work')
@@ -1005,7 +1210,7 @@ def main():
             if not load_config()['branch']:
                 raise Refused('Для публикации укажите разрешённую ветку записи.')
         elif len(sys.argv) == 5 and sys.argv[1] == 'host-receive':
-            HostPush.receive(sys.argv[2], sys.argv[3], Path(sys.argv[4]))
+            HostPush(BranchExport).receive(sys.argv[2], sys.argv[3], Path(sys.argv[4]))
         elif len(sys.argv) == 2 and sys.argv[1] in commands:
             commands[sys.argv[1]]()
         else:
@@ -1018,7 +1223,7 @@ def main():
             sys.exit(MissingBranch.EXIT_CODE)
         if isinstance(refusal, UpstreamUnavailable) and refusal.tls:
             sys.exit(UpstreamUnavailable.TLS_EXIT_CODE)
-        sys.exit(1)
+        sys.exit(refusal.EXIT_CODE)
     except Exception:
         print('agent-docker: Git-шлюз не смог обработать запрос.', file=sys.stderr)
         sys.exit(1)

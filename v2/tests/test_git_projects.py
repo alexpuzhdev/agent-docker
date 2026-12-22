@@ -315,6 +315,65 @@ class ProjectsStand(unittest.TestCase):
             self.assertNotIn(secret.encode(), dump + refs.encode(), secret)
 
 
+class BranchPolicyTest(ProjectsStand):
+    def test_profile_shared_only_on_same_server_and_rotated_together(self) -> None:
+        request = {'repository': 'owner/alpha', 'profile': 'team', 'baseBranch': 'main', 'branchRules': {}}
+        self.settings('add', request=request, token=GITHUB_TOKEN)
+        self.settings('add', request={**request, 'repository': 'owner/other'})
+        catalog = self.private / 'projects.json'
+        self.assertEqual(catalog.read_text().count(GITHUB_TOKEN), 1)
+        self.assertEqual(self.listing()['p2']['profile'], 'team')
+        for change in ({'provider': 'gitlab', 'origin': GITLAB_ORIGIN}, {'profile': 'unknown'}):
+            result = self.settings('add', request={**request, **change}, check=False)
+            self.assertNotEqual(result.returncode, 0)
+        self.sync('p1')
+        self.assertIn('p1', self.manifest())
+        rejected = self.settings('update', 'p2', request={}, token=GITLAB_TOKEN, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('p1', self.manifest())
+        self.settings('update', 'p2', request={}, token=GITHUB_TOKEN[::-1])
+        self.assertEqual(self.manifest(), {})
+        self.assertNotIn(GITHUB_TOKEN, catalog.read_text())
+        self.assertNotIn('team', (self.public / 'projects.json').read_text())
+        self.settings('remove', 'p1')
+        self.assertEqual(list(self.listing()), ['p2'])
+        self.assertEqual(catalog.read_text().count(GITHUB_TOKEN[::-1]), 1)
+        self.settings('remove', 'p2')
+        self.assertEqual(self.listing(), {})
+        self.assertNotIn(GITHUB_TOKEN[::-1], catalog.read_text())
+
+    def test_masks_and_legacy_claims(self) -> None:
+        request = {'repository': 'owner/alpha', 'baseBranch': 'agent/base', 'write': True}
+        for pattern in ('*', 'feat*', 'agent/*', 'main', 'master', 'feat/../x', 'test/x', 'feat/**', 'refs:bad'):
+            with self.subTest(pattern=pattern):
+                rules = {'read': ['test/*'], 'write': [pattern]}
+                result = self.settings('add', request={**request, 'branchRules': rules},
+                                       token=GITHUB_TOKEN, check=False)
+                self.assertNotEqual(result.returncode, 0)
+        self.settings('add', request={**request, 'branchRules': {'write': ['feat/*']}}, token=GITHUB_TOKEN)
+        for change in ({'writeBranch': 'feat/a'}, {'branchRules': {'write': ['feat/team/*']}}):
+            self.assertNotEqual(self.settings('add', request={**request, **change},
+                                              token=GITHUB_TOKEN, check=False).returncode, 0)
+        other = self.state_root / 'vm-08'
+        other.mkdir()
+        (other / 'resources').write_text('2 1024 8\n')
+        (other / 'upstream').write_text((self.state / 'upstream').read_text())
+        result = self.manage('vm-git-projects', 'add', extra={'VM': 'vm-08'}, token=GITHUB_TOKEN,
+                             stdin=json.dumps({**request, 'writeBranch': 'feat/a'}))
+        self.assertIn('vm-07', result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_sync_prunes_removed_branches_and_follows_upstream(self) -> None:
+        self.settings('add', request={'repository': 'owner/alpha', 'baseBranch': 'main',
+                                      'branchRules': {'read': ['agent/*']}}, token=GITHUB_TOKEN)
+        self.sync()
+        self.assertEqual(self.git('-C', str(self.served('p1')), 'branch', '--list', 'agent/*').strip(), 'agent/task')
+        self.git('-C', str(self.alpha), 'branch', '-d', 'agent/task')
+        self.git('-C', str(self.alpha), 'branch', 'agent/new')
+        self.sync()
+        self.assertEqual(self.git('-C', str(self.served('p1')), 'branch', '--list', 'agent/*').strip(), 'agent/new')
+
+
 class GitProjectsTest(ProjectsStand):
     """Каталог, выдача и публикация на локальных upstream через file://."""
 
@@ -511,6 +570,18 @@ class LegacyStand(ProjectsStand):
 
 class MigrationTest(LegacyStand):
     """Явный перенос /project.git в каталог и откат без смены адреса и SHA."""
+
+    def test_rollback_cannot_drop_project_rules(self) -> None:
+        self.legacy_setup()
+        self.settings('migrate')
+        self.settings('update', 'project', request={'baseBranch': 'main', 'branchRules': {'write': ['feat/*']}})
+        self.sync()
+        before = self.manifest()
+        result = self.settings('rollback', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('branchRules', result.stderr)
+        self.assertEqual(self.manifest(), before)
+        self.assertFalse((self.state / 'git/repository.json').exists())
 
     def test_migration_keeps_project_url_and_shas_and_rolls_back(self) -> None:
         legacy_view = self.legacy_setup()
