@@ -40,7 +40,7 @@ class PushRequest(socketserver.StreamRequestHandler):
     # Ответ хука: ok — записано и опубликовано; partial — запись в upstream
     # подтверждена, но новая копия не опубликована (код задания 5); failed —
     # ничего не записано или исход неизвестен.
-    REPLIES = {0: b'ok\n', 5: b'partial\n'}
+    REPLIES = {0: b'ok\n', 5: b'partial\n', 7: b'work\n', 8: b'branch\n'}
 
     def publish(self) -> bytes:
         return self.REPLIES.get(self.receive(), b'failed\n')
@@ -60,13 +60,16 @@ class PushRequest(socketserver.StreamRequestHandler):
             return -1
         header = json.loads(line)
         base = {'generation', 'old', 'new', 'size'}
-        if not isinstance(header, dict) or set(header) not in (base, base | {'project'}):
+        if not isinstance(header, dict) or set(header) not in (base, base | {'project'}, base | {'project', 'branch'}):
             return -1
         generation, old, new, size = (header[key] for key in ('generation', 'old', 'new', 'size'))
         # Проект каталога шлюз называет нейтральным алиасом. Право записи в
         # него хост проверяет заново, здесь проверяется только форма.
         project = header.get('project')
         if 'project' in header and (not isinstance(project, str) or not self.ALIAS.fullmatch(project)):
+            return -1
+        branch = header.get('branch', 'work')
+        if not isinstance(branch, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./-]{0,119}', branch):
             return -1
         if not isinstance(generation, str) or not re.fullmatch(r'view-[a-zA-Z0-9]{10}', generation):
             return -1
@@ -89,7 +92,7 @@ class PushRequest(socketserver.StreamRequestHandler):
                 return -1
             try:
                 return self.run_job([*self.server.command, generation, old, new, pack.name,
-                                     *([project] if project else [])])
+                                     *([project, branch] if project else [])])
             finally:
                 self.server.slots.release()
 
@@ -158,7 +161,7 @@ if __name__ == '__main__':
     args.socket.unlink(missing_ok=True)
     try:
         with PushServer(args.socket.name, args.scratch, ['bash', str(args.manage), 'vm-git-host-receive']) as worker:
-            print('Публикация в work включена. Для остановки нажмите Ctrl+C.', flush=True)
+            print('Обработчик публикации Git запущен. Для остановки нажмите Ctrl+C.', flush=True)
             try:
                 worker.serve_forever()
             finally:

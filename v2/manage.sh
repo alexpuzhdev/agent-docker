@@ -668,6 +668,8 @@ host_git_sync_store() (
     "${isolated_git[@]}" init -q --bare --template= --initial-branch=main "$draft/clean.git"
     "${isolated_git[@]}" -C "$draft/clean.git" fetch -q --atomic --no-tags --no-write-fetch-head \
         "$private/engine/$location/clean.git" 'refs/heads/*:refs/heads/*'
+    "${isolated_git[@]}" -C "$draft/clean.git" symbolic-ref HEAD \
+        "$("${isolated_git[@]}" -C "$private/engine/$location/clean.git" symbolic-ref HEAD)"
     cmp -s -- "$config" "$work/repository.json" ||
         fail 'Назначение Git-шлюза изменилось во время синхронизации. Повторите команду.'
     if [[ -n $ca ]]; then
@@ -728,7 +730,9 @@ host_git_projects_sync() (
     local listing id alias status failures=0 jobs pid
     local -A aliases=() stores=()
     listing=$(git_projects stores ${ALIAS:+--alias "$ALIAS"}) || fail 'Не удалось прочитать каталог Git-проектов.'
-    git_projects enable || fail 'Не удалось включить выдачу Git-проектов.'
+    if [[ ${1:-} != background ]]; then
+        git_projects enable || fail 'Не удалось включить выдачу Git-проектов.'
+    fi
     jobs=${GIT_HOST_SYNC_JOBS:-4}
     [[ $jobs =~ ^[1-9][0-9]?$ ]] || fail 'GIT_HOST_SYNC_JOBS задаёт число от 1 до 99.'
     report() {
@@ -1056,13 +1060,51 @@ host_git_rebuild_rollback() (
     printf '%s: восстановлена копия до пересборки %s. Пересобранная сохранена в %s.\n' "$VM_NAME" "$stamp" "$back"
 )
 
+host_git_background() (
+    configured
+    local unit interval=${GIT_HOST_SYNC_INTERVAL:-300}
+    unit=$(systemd-escape --path --template='atrice-git@.service' "$VM_STATE") ||
+        fail 'Не удалось определить имя службы Git.'
+    if [[ $target = vm-git-host-background-stop ]]; then
+        systemctl --user stop "$unit"
+        return
+    fi
+    git_projects_enabled || fail 'Добавьте хотя бы один проект.'
+    [[ $interval =~ ^[1-9][0-9]{1,4}$ ]] || fail 'Интервал синхронизации от 10 до 99999 секунд.'
+    if [[ $target = vm-git-host-background ]]; then
+        if git_writer_running; then fail 'Обработчик публикации этой ВМ уже запущен.'; fi
+        systemd-run --user --collect --unit="$unit" --property=Type=exec \
+            --setenv=VM="$VM_NAME" --setenv=V2_STATE_DIR="$state_root" --setenv=GIT_HOST_SYNC_INTERVAL="$interval" \
+            --setenv=V2_PROJECT_PREFIX="$project_prefix" --setenv=PATH="$PATH" \
+            /bin/bash "$root/v2/manage.sh" vm-git-background-loop
+        for (( attempt=0; attempt<50; attempt++ )); do
+            systemctl --user is-active --quiet "$unit" || break
+            git_writer_running && return 0
+            sleep 0.1
+        done
+        fail 'Обработчик не запустился. Проверьте журнал пользовательской службы Git.'
+    fi
+    unset ALIAS
+    host_git_worker background &
+    local worker=$!
+    while kill -0 "$worker" 2>/dev/null; do
+        if ! test -f "$VM_STATE/git-host-private/projects-disabled"; then
+            host_git_projects_sync background &
+            wait "$!" || printf 'Не все зеркала обновлены. Проверьте статус проектов.\n' >&2
+        fi
+        sleep "$interval" &
+        wait -n "$worker" "$!" || break
+    done
+    exit 1
+)
+
 host_git_worker() (
     configured
     local private="$VM_STATE/git-host-private" ipc="$VM_STATE/git-host-ipc"
     if git_projects_enabled; then
         # Один обработчик на ВМ принимает публикации всех проектов: проект
         # указан в запросе, и хост заново проверяет право записи в него.
-        git_projects has-writable || exit 1
+        if [[ ${1:-} != background ]]; then git_projects has-writable || exit 1; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
         GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" python3 "$root/v2/git-mirror.py" host-check-write
@@ -1106,7 +1148,7 @@ host_git_receive_project() (
     flock 9
     git_projects authorize-receive "$store" "$alias" || exit 1
     local status=0
-    host_git_receive_into "$private/repository.json" "$private" "$public" "$generation" "$old" "$new" "$pack" ||
+    host_git_receive_into "$private/repository.json" "$private" "$public" "$generation" "$old" "$new" "$pack" "${6:-work}" ||
         status=$?
     if (( status == 3 )); then
         git_projects record "$store" revoked || true
@@ -1150,7 +1192,7 @@ host_git_receive_into() {
     if test -f "$private/ca.pem"; then ca="$private/ca.pem"; fi
     env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM GIT_HOST_DIRECT=1 \
         GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_AUDIT_RULES="$audit" GIT_HOST_CA_FILE="$ca" \
-        GIT_HOST_VISUAL_APPROVALS="$approvals" GIT_HOST_STORE="$store" \
+        GIT_HOST_VISUAL_APPROVALS="$approvals" GIT_HOST_STORE="$store" GIT_HOST_BRANCH="${8:-work}" \
         GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$config" \
         python3 "$root/v2/git-mirror.py" host-receive "$old" "$new" "$pack"
 }
@@ -1200,13 +1242,14 @@ host_git_activate() (
         # проектов его не читает и не выдаёт ничего, поэтому образ проверяется.
         git_projects publish || fail 'Не удалось обновить манифест Git-проектов.'
         probe=--host-projects
+        if git_projects list | grep -F '"branchRules":' >/dev/null; then probe=--host-branches; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
     fi
     proxy_image=$(compose config --images proxy)
     if ! docker run --rm --pull never --network none "$proxy_image" \
         node /opt/agent-docker/git-gateway.cjs "$probe"; then
-        fail 'Установите образ шлюза с поддержкой зеркала хоста.'
+        fail 'Обновите образ шлюза через vm-setup для поддержки настроенных зеркал хоста.'
     fi
     compose up -d --no-deps --no-build --pull never --force-recreate proxy
     host_git_proxy_active || fail 'Контейнер шлюза не подхватил зеркало хоста.'
@@ -1449,9 +1492,9 @@ fi
 
 if [[ $target = vm-git-host-receive ]]; then
     set_name "${VM:?}"
-    if test "$#" -eq 6; then
+    if [[ $# = 6 || $# = 7 ]]; then
         [[ $6 =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || fail 'Некорректный запрос публикации.'
-        host_git_receive_project "$2" "$3" "$4" "$5" "$6"
+        host_git_receive_project "$2" "$3" "$4" "$5" "$6" "${7:-work}"
     else
         test "$#" -eq 5 || fail 'Некорректный запрос публикации.'
         host_git_receive "$2" "$3" "$4" "$5"
@@ -1468,11 +1511,12 @@ if [[ $target = vm-git-projects ]]; then
     configured
     shift
     case ${1:-} in
-        list|add|update|remove|rules|ca|status|rollback|visual) ;;
+        list) if git_writer_running; then set -- "$@" --writer-running; fi ;;
+        add|update|remove|rules|ca|status|rollback|visual) ;;
         migrate) git_projects_migration_ready ;;
         *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit, ca ALIAS set|clear, visual ALIAS list|approve|revoke|extract, status, migrate, rollback.' ;;
     esac
-    if [[ $1 = add || ( $1 = update && -n ${GIT_TOKEN_FD:-} ) ]]; then
+    if [[ ( $1 = add || $1 = update ) && -n ${GIT_TOKEN_FD:-} ]]; then
         git_projects "$@" --token-fd 3 3< <(printf '%s\n' "$git_token")
     else
         git_projects "$@"
@@ -1487,6 +1531,7 @@ case "$target" in
     vm-git) configure_git ;;
     vm-git-host-sync|vm-git-projects-sync) host_git_sync ;;
     vm-git-host-writer) host_git_worker ;;
+    vm-git-host-background|vm-git-host-background-stop|vm-git-background-loop) host_git_background ;;
     vm-git-host-rebuild|vm-git-host-rebuild-rollback)
         test -n "${VM:-}" || fail 'Укажите ВМ явно.'
         if [[ $target = vm-git-host-rebuild ]]; then host_git_rebuild; else host_git_rebuild_rollback; fi

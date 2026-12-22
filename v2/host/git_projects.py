@@ -92,6 +92,8 @@ class MirrorEngine:
         try:
             cls.module().parse_config(settings)
         except ValueError as error:
+            if 'branchRules' in settings:
+                raise SettingsRefused(str(error)) from error
             raise SettingsRefused('Некорректный провайдер, адрес, репозиторий, токен или ветки чтения.') from error
 
     @classmethod
@@ -143,6 +145,7 @@ class Project:
     def settings_from_request(cls, request: dict[str, object], token: str) -> dict[str, object]:
         """Переводит запрос интерфейса в формат repository.json прежнего режима."""
         allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches', 'baseBranch'}
+        allowed.update(('branchRules', 'profile'))
         if set(request) - allowed:
             raise SettingsRefused('Разрешены поля: ' + ', '.join(sorted(allowed)) + '.')
         provider = request.get('provider', 'github')
@@ -166,8 +169,9 @@ class Project:
             raise SettingsRefused('Провайдер может быть github или gitlab.')
         if not isinstance(write, bool):
             raise SettingsRefused('Поле write принимает true или false.')
-        if write and (not isinstance(branch, str) or len(branch) > 120 or branch in ('main', 'master') or
-                      not cls.BRANCH.fullmatch(branch)):
+        if write and request.get('branchRules') is None and (
+                not isinstance(branch, str) or len(branch) > 120 or branch in ('main', 'master') or
+                not cls.BRANCH.fullmatch(branch)):
             raise SettingsRefused('Для записи укажите отдельную ветку, например agent/task. main и master запрещены.')
         if write and isinstance(reads, dict) and (branch == base or branch in reads.values()):
             raise SettingsRefused('Ветка записи не может совпадать с базовой веткой или веткой чтения.')
@@ -176,6 +180,10 @@ class Project:
             ('project' if provider == 'gitlab' else 'repository'): repository,
             'token': token, 'write': write, 'writeBranch': branch if write else '',
         }
+        if request.get('branchRules') is not None:
+            settings['branchRules'] = request['branchRules']
+        if request.get('profile'):
+            settings['profile'] = request['profile']
         if reads:
             settings['readBranches'] = reads
         if base is not None:
@@ -200,12 +208,19 @@ class Project:
     @property
     def writable(self) -> bool:
         """Запись открыта ровно тогда, когда её примет движок зеркала."""
-        return MirrorEngine.module().parse_config(self.settings)['branch'] is not None
+        config = MirrorEngine.module().parse_config(self.settings)
+        return bool(config['branch'] or (config['rules'] and config['rules'].write))
 
-    def write_target(self) -> tuple[str, str, str, str] | None:
+    def write_targets(self) -> list[tuple[str, str, str, str]]:
         if not self.writable:
-            return None
-        return (self.provider, self.origin.casefold(), self.repository.casefold(), str(self.settings['writeBranch']))
+            return []
+        rules = MirrorEngine.module().parse_config(self.settings)['rules']
+        branches = rules.write if rules else [str(self.settings['writeBranch'])]
+        return [(self.provider, self.origin.casefold(), self.repository.casefold(), branch) for branch in branches]
+
+    @staticmethod
+    def conflict(first: tuple[str, str, str, str], second: tuple[str, str, str, str]) -> bool:
+        return first[:3] == second[:3] and MirrorEngine.module().BranchRules.overlap(first[3], second[3])
 
     def revealing_words(self) -> set[str]:
         words = set(self.PROVIDER_WORDS)
@@ -232,6 +247,7 @@ class Project:
             'alias': self.alias, 'provider': self.provider, 'origin': self.origin, 'repository': self.repository,
             'write': self.writable, 'writeBranch': self.settings.get('writeBranch') if self.writable else '',
             'readBranches': reads, 'baseBranch': self.settings.get('baseBranch', ''),
+            **{key: self.settings[key] for key in ('branchRules', 'profile') if key in self.settings},
             'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
         }
 
@@ -365,17 +381,16 @@ class WriteClaims:
             try:
                 if catalog.is_file():
                     projects = ProjectCatalog(other).load()
-                    targets = [project.write_target() for project in projects]
+                    targets = [target for project in projects for target in project.write_targets()]
                 elif legacy.is_file():
-                    targets = [Project('0' * 16, Project.LEGACY_ALIAS, json.loads(legacy.read_text())).write_target()]
+                    targets = Project('0' * 16, Project.LEGACY_ALIAS, json.loads(legacy.read_text())).write_targets()
                 else:
                     continue
             except (OSError, ValueError, SettingsRefused):
                 raise SettingsRefused(f'Настройки Git ВМ {other.name} не читаются: запись закрыта, '
                                       'пока нельзя проверить, что ветка не занята.') from None
             for target in targets:
-                if target is not None:
-                    claims[target] = other.name
+                claims[target] = other.name
         return claims
 
     def check(self, projects: list['Project']) -> None:
@@ -383,10 +398,75 @@ class WriteClaims:
             return
         foreign = self.foreign()
         for project in projects:
-            owner = foreign.get(project.write_target())  # type: ignore[arg-type]
+            owner = next((name for target in project.write_targets() for other, name in foreign.items()
+                          if Project.conflict(target, other)), None)
             if owner is not None:
                 raise SettingsRefused(f'Эта ветка upstream уже открыта для записи в ВМ {owner}. '
                                       'Запись в одну ветку разрешена только одному проекту на хосте.')
+
+
+class CredentialProfiles:
+    @staticmethod
+    def encode(projects: list[Project]) -> dict[str, object]:
+        profiles = {}
+        entries = []
+        for project in projects:
+            settings = project.settings.copy()
+            name = settings.get('profile')
+            if name:
+                profiles[name] = {'origin': project.origin, 'provider': project.provider,
+                                  'token': settings.pop('token')}
+            entries.append({**project.saved(), 'settings': settings})
+        return {'projects': entries, **({'profiles': profiles} if profiles else {})}
+
+    @staticmethod
+    def decode(saved: dict[str, object]) -> list[Project]:
+        profiles = saved.get('profiles', {})
+        if not isinstance(profiles, dict):
+            raise SettingsRefused('Каталог профилей повреждён.')
+        projects = []
+        entries = saved['projects']
+        assert isinstance(entries, list)
+        for entry in entries:
+            settings = entry.get('settings') if isinstance(entry, dict) else None
+            if isinstance(settings, dict) and 'profile' in settings:
+                name = settings['profile']
+                profile = profiles.get(name) if isinstance(name, str) and Project.ALIAS.fullmatch(name) else None
+                if not isinstance(profile, dict) or not isinstance(settings.get('profileRevision'), str) or any(
+                        settings.get(key) != profile.get(key)
+                        for key in ('provider', 'origin')):
+                    raise SettingsRefused('Профиль не соответствует серверу проекта.')
+                settings['token'] = profile.get('token')
+            projects.append(Project.from_saved(entry))
+        return projects
+
+    @staticmethod
+    def resolve(projects: list[Project], request: dict[str, object], token: str | None,
+                current: Project | None = None) -> dict[str, object]:
+        name = request.get('profile')
+        if name not in (None, '') and (not isinstance(name, str) or not Project.ALIAS.fullmatch(name)):
+            raise SettingsRefused('Имя профиля задаётся как алиас проекта.')
+        group = [p for p in projects if name and p.settings.get('profile') == name]
+        if group and token and current not in group:
+            raise SettingsRefused('Профиль уже существует. Оставьте токен пустым для повторного использования.')
+        if group:
+            previous = group[0].settings
+            settings = Project.settings_from_request(request, token or str(previous['token']))
+            if any(settings[key] != previous[key] for key in ('origin', 'provider')):
+                raise SettingsRefused('Профиль закреплён за другим сервером.')
+            revision = secrets.token_hex(8) if token else previous['profileRevision']
+            for project in group:
+                project.settings.update(token=settings['token'], profileRevision=revision)
+            settings['profileRevision'] = revision
+            return settings
+        if not token and current and not name and 'profile' not in current.settings:
+            token = str(current.settings['token'])
+        if not token:
+            raise SettingsRefused('Для нового профиля или проекта нужен токен.')
+        settings = Project.settings_from_request(request, token)
+        if name:
+            settings['profileRevision'] = secrets.token_hex(8)
+        return settings
 
 
 class ProjectCatalog:
@@ -420,13 +500,13 @@ class ProjectCatalog:
         if not isinstance(saved, dict) or saved.get('version') != self.VERSION or not isinstance(
                 saved.get('projects'), list):
             raise SettingsRefused('Каталог Git-проектов повреждён.')
-        projects = [Project.from_saved(entry) for entry in saved['projects']]
+        projects = CredentialProfiles.decode(saved)
         self.check(projects)
         return projects
 
     def save(self, projects: list[Project]) -> None:
         self.check(projects)
-        AtomicFile.write_json(self.path, {'version': self.VERSION, 'projects': [p.saved() for p in projects]})
+        AtomicFile.write_json(self.path, {'version': self.VERSION, **CredentialProfiles.encode(projects)})
 
     def check(self, projects: list[Project]) -> None:
         if len(projects) > self.LIMIT:
@@ -440,15 +520,14 @@ class ProjectCatalog:
                 raise SettingsRefused(f'Алиас {project.alias} уже занят.')
             if project.store in stores:
                 raise SettingsRefused('Каталог Git-проектов повреждён.')
-            target = project.write_target()
-            if target is not None and target in targets:
+            requested = project.write_targets()
+            if any(Project.conflict(a, b) for a in requested for b in targets):
                 raise SettingsRefused('Эта ветка upstream уже открыта для записи под другим алиасом. '
                                       'Один upstream можно подключить несколько раз, но запись в одну ветку — '
                                       'только под одним алиасом.')
             aliases.add(project.alias)
             stores.add(project.store)
-            if target is not None:
-                targets.add(target)
+            targets.update(requested)
 
     def find(self, projects: list[Project], alias: str) -> Project:
         for project in projects:
@@ -513,12 +592,12 @@ class ProjectCatalog:
                 self.save(projects)
             self.write_manifest()
 
-    def add(self, request: dict[str, object], token: str) -> Project:
+    def add(self, request: dict[str, object], token: str | None) -> Project:
         with self.editing() as projects:
             alias = request.pop('alias', None) or self.free_alias(projects)
             if not isinstance(alias, str):
                 raise SettingsRefused('Алиас должен быть строкой.')
-            project = Project(secrets.token_hex(8), alias, Project.settings_from_request(request, token))
+            project = Project(secrets.token_hex(8), alias, CredentialProfiles.resolve(projects, request, token))
             projects.append(project)
         return project
 
@@ -527,16 +606,16 @@ class ProjectCatalog:
             project = self.find(projects, alias)
             renamed = request.pop('alias', None)
             current = project.summary()
-            merged = {key: current[key] for key in ('provider', 'origin', 'repository', 'write', 'writeBranch',
-                                                    'readBranches', 'baseBranch')}
+            merged = {key: value for key, value in current.items() if key not in ('alias', 'guestUrl')}
             if request.get('provider') == 'github' and 'origin' not in request:
                 merged['origin'] = None
+            if request.get('branchRules') is not None:
+                merged.update(writeBranch='', readBranches={})
             merged.update(request)
             target_changed = any(merged[key] != current[key] for key in ('provider', 'origin', 'repository'))
-            if target_changed and token is None:
+            if target_changed and token is None and not merged.get('profile'):
                 raise SettingsRefused('При смене репозитория или провайдера задайте новый токен.')
-            settings = Project.settings_from_request(merged, token if token is not None else str(
-                project.settings['token']))
+            settings = CredentialProfiles.resolve(projects, merged, token, project)
             if target_changed:
                 # Новое назначение начинает с чистого хранилища: снимки и
                 # правила прежнего upstream к нему не относятся.
@@ -787,9 +866,11 @@ class ProjectCatalog:
     def entries(self) -> list[tuple[Project, StoreStatus, bool, bool]]:
         """Проект, его состояние, выдаётся ли он гостю и разрешена ли запись."""
         rows = []
+        enabled = not self.disabled_flag.exists()
         for project in self.load():
             status = StoreStatus.load(self.status_path(project.store))
-            served = (status.serves and status.view_digest == self.content_digest(project.settings, project.store)
+            served = (status.serves and enabled
+                      and status.view_digest == self.content_digest(project.settings, project.store)
                       and self.published_view(project.store) is not None)
             rows.append((project, status, served, served and status.state == 'ok' and project.writable))
         return rows
@@ -813,10 +894,9 @@ class ProjectCatalog:
         шлюз видит либо прежний, либо новый набор алиасов целиком."""
         projects: dict[str, dict[str, object]] = {}
         stores: set[str] = set()
-        disabled = self.disabled_flag.exists()
         for project, _, served, writable in self.entries():
             stores.add(project.store)
-            if served and not disabled:
+            if served:
                 projects[project.alias] = {'store': project.store, 'write': writable}
         AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
         self.collect_garbage(stores)
@@ -884,7 +964,12 @@ class ProjectCatalog:
             target = ('GitLab ' + project.origin if project.provider == 'gitlab' else 'GitHub')
             lines.append(f'{project.alias}: {summary["guestUrl"]}')
             lines.append(f'  Провайдер: {target}; репозиторий: {project.repository}')
-            if project.writable:
+            if 'branchRules' in summary:
+                rules = summary['branchRules']
+                lines.append(f'  База: {summary["baseBranch"]}')
+                lines.append('  Чтение: ' + ', '.join(rules.get('read', [])))
+                lines.append('  Запись: ' + (', '.join(rules.get('write', [])) or 'нет'))
+            elif project.writable:
                 lines.append(f'  Ветка записи: {summary["writeBranch"]}')
             else:
                 lines.append('  Режим: только чтение')
@@ -904,7 +989,8 @@ class ProjectCatalog:
             if not served:
                 access = 'не выдаётся'
             elif writable and writer_running:
-                access = 'чтение и публикация в work'
+                access = ('чтение и публикация по правилам' if 'branchRules' in summary
+                          else 'чтение и публикация в work')
             elif writable:
                 access = 'только чтение, обработчик публикации не запущен'
             else:
@@ -1081,9 +1167,10 @@ class LegacyMigration:
         catalog = self.catalog
         with AtomicFile.locked(self.private / 'publish.lock'):
             projects = catalog.load()
-            if [project.alias for project in projects] != [Project.LEGACY_ALIAS]:
-                raise SettingsRefused('Откат возможен, когда в каталоге остался только проект project. '
-                                      'Удалите остальные проекты и повторите.')
+            if (len(projects) != 1 or projects[0].alias != Project.LEGACY_ALIAS or
+                    {'branchRules', 'profile'}.intersection(projects[0].settings)):
+                raise SettingsRefused('Откат возможен, когда в каталоге остался только проект project '
+                                      'без branchRules и profile. Проверьте состав каталога и настройки.')
             project = projects[0]
             if catalog.disabled_flag.exists():
                 raise SettingsRefused('Выдача проектов выключена. Включите её синхронизацией и повторите откат.')
@@ -1140,9 +1227,9 @@ class ProjectCommand:
         parser = argparse.ArgumentParser(description='Каталог Git-проектов ВМ на хосте.')
         parser.add_argument('--state', type=Path, required=True)
         commands = parser.add_subparsers(dest='command', required=True)
-        commands.add_parser('list')
+        commands.add_parser('list').add_argument('--writer-running', action='store_true')
         add = commands.add_parser('add')
-        add.add_argument('--token-fd', type=int, required=True)
+        add.add_argument('--token-fd', type=int)
         update = commands.add_parser('update')
         update.add_argument('alias')
         update.add_argument('--token-fd', type=int)
@@ -1202,9 +1289,9 @@ class ProjectCommand:
         arguments, catalog = self.arguments, self.catalog
         command = arguments.command
         if command == 'list':
-            print(json.dumps(catalog.listing(), ensure_ascii=False))
+            print(json.dumps({**catalog.listing(), 'writerRunning': arguments.writer_running}, ensure_ascii=False))
         elif command == 'add':
-            token = self.read_token(arguments.token_fd)
+            token = self.read_token(arguments.token_fd) if arguments.token_fd is not None else None
             project = catalog.add(self.read_request(), token)
             print(json.dumps({'alias': project.alias, 'guestUrl': project.summary()['guestUrl']}))
         elif command == 'update':

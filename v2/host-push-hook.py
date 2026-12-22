@@ -11,23 +11,47 @@ import tempfile
 
 class PushHook:
     MAX_BYTES = 256 * 1024 * 1024
+    MESSAGES = {
+        b'work\n': 'Запись разрешена только в ветку work.',
+        b'branch\n': 'Запись в эту ветку запрещена правилами проекта.',
+        b'partial\n': ('Изменения записаны в upstream, но новая копия на хосте не опубликована. '
+                       'Проект открыт только для чтения до синхронизации хоста. Затем выполните '
+                       'git fetch. Повторять push не нужно.'),
+    }
 
     @classmethod
     def limit_pack(cls) -> None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (cls.MAX_BYTES, cls.MAX_BYTES))
 
+    @staticmethod
+    def update(project: str | None) -> tuple[str, str, str]:
+        data = sys.stdin.read(1025)
+        updates = [line.split() for line in data.splitlines() if line.strip()]
+        if len(data) > 1024 or len(updates) != 1 or len(updates[0]) != 3:
+            raise ValueError('За один push можно обновить одну ветку.')
+        old, new, target = updates[0]
+        if not project and target != 'refs/heads/work':
+            raise ValueError('Запись разрешена только в ветку work.')
+        return old, new, target
+
     @classmethod
     def run(cls) -> None:
-        updates = [line.split() for line in sys.stdin.read(1024).splitlines() if line.strip()]
-        if len(updates) != 1 or len(updates[0]) != 3 or updates[0][2] != 'refs/heads/work':
-            raise ValueError('Запись разрешена только в ветку work.')
-        old, new, _ = updates[0]
-        if not all(re.fullmatch(r'[a-f0-9]{40}', oid) and int(oid, 16) for oid in (old, new)):
-            raise ValueError('Создание и удаление веток не разрешено.')
+        project = os.environ.get('AT_PUBLISH_PROJECT')
+        old, new, target = cls.update(project)
+        if not re.fullmatch(r'refs/heads/([a-zA-Z0-9][a-zA-Z0-9_./-]{0,119})', target):
+            raise ValueError('Запись разрешена только в ветки проекта.')
+        if not all(re.fullmatch(r'[a-f0-9]{40}', oid) for oid in (old, new)) or not int(new, 16):
+            raise ValueError('Удаление веток не разрешено.')
+        excluded = f'^{old}\n'.encode()
+        if not int(old, 16):
+            if not project:
+                raise ValueError('Создание веток не разрешено.')
+            excluded = subprocess.check_output(['git', 'for-each-ref', '--format=^%(objectname)', 'refs/heads/'],
+                                               stderr=subprocess.DEVNULL, timeout=30)
         with tempfile.TemporaryFile(dir=os.environ['TMPDIR']) as pack:
             result = subprocess.run(
                 ['git', 'pack-objects', '--stdout', '--revs'],
-                input=f'{new}\n^{old}\n'.encode(), stdout=pack, stderr=subprocess.DEVNULL, timeout=90,
+                input=f'{new}\n'.encode() + excluded, stdout=pack, stderr=subprocess.DEVNULL, timeout=90,
                 preexec_fn=cls.limit_pack,
             )
             size = pack.tell()
@@ -35,8 +59,9 @@ class PushHook:
                 raise ValueError('Публикация содержит слишком большой или некорректный пакет Git.')
             pack.seek(0)
             request = {'generation': os.environ['AT_PUBLISHED_VIEW'], 'old': old, 'new': new, 'size': size}
-            if os.environ.get('AT_PUBLISH_PROJECT'):
-                request['project'] = os.environ['AT_PUBLISH_PROJECT']
+            if project:
+                request['project'] = project
+                request['branch'] = target.removeprefix('refs/heads/')
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(550)
                 client.connect(os.environ['AT_PUBLISH_SOCKET'])
@@ -46,12 +71,9 @@ class PushHook:
                 client.shutdown(socket.SHUT_WR)
                 with client.makefile('rb') as acknowledgement:
                     reply = acknowledgement.readline(8)
-            if reply == b'partial\n':
-                raise ValueError('Изменения записаны в upstream, но новая копия на хосте не опубликована. '
-                                 'Проект открыт только для чтения до синхронизации хоста; затем выполните '
-                                 'git fetch. Повторять push не нужно.')
             if reply != b'ok\n':
-                raise ValueError('Хост не подтвердил публикацию. Проверьте состояние ветки и повторите push.')
+                raise ValueError(cls.MESSAGES.get(reply, 'Хост не подтвердил публикацию. '
+                                                        'Проверьте состояние ветки и повторите push.'))
 
 
 if __name__ == '__main__':

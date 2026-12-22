@@ -206,3 +206,52 @@ func TestGitProjectsLongBranchesRemainReadable(t *testing.T) {
 		t.Fatalf("Ветка чтения недоступна на узком экране:\n%s", frame)
 	}
 }
+
+func TestGitProjectsOpenAndAddWithHiddenToken(t *testing.T) {
+	token := strings.Repeat("x", 24)
+	keys := append(toGitItem(), "\x10", "\t", "\r", "api", "\r", "\r", "owner/orders", "\r",
+		"team", "\r", "\r", "release/*", "\r", "feat/*, fix/*", "\r", token, "\r", "\x1b[B", "\r", "\x1b")
+	run, calls := projectsMenu(t, false, `{"limit":16,"projects":[]}`, keys...)
+	if !strings.Contains(calls, "vm-git-projects add VM=vm-01") ||
+		!strings.Contains(run.output, "Сохранить проект api") || strings.Contains(run.output+calls, token) {
+		t.Fatalf("Проект не отправлен через форму или токен попал в вывод, вызовы %q", calls)
+	}
+}
+
+func TestGitProjectEditRemoveAndCancel(t *testing.T) {
+	start := append(toGitItem(), "\t", "\x1b[B")
+	edit := append(start, "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\x1b[B", "\r", "\x1b")
+	run, calls := projectsMenu(t, true, gitProjectsBranchFixture, edit...)
+	if !strings.Contains(calls, "vm-git-projects update backend") || !strings.Contains(run.output, "Имена веток заменят прежние алиасы") {
+		t.Fatalf("Не подтверждён переход на имена веток, вызовы %q", calls)
+	}
+	remove := append(start, "\x1b[B", "\r", "\r")
+	_, calls = projectsMenu(t, true, gitProjectsBranchFixture, append(remove, "\r", "\x1b")...)
+	if strings.Contains(calls, " remove ") {
+		t.Fatal("Удаление по умолчанию")
+	}
+	_, calls = projectsMenu(t, true, gitProjectsBranchFixture, append(remove, "\x1b[B", "\r", "\x1b")...)
+	if !strings.Contains(calls, "vm-git-projects remove backend") {
+		t.Fatalf("Не удалён выбранный проект, вызовы %q", calls)
+	}
+}
+
+func TestGitProjectRulesShowAccessOnlyWithWriter(t *testing.T) {
+	list, err := parseGitProjects([]byte(`{"limit":16,"writerRunning":false,"projects":[
+        {"alias":"api","profile":"team","state":"ok","baseBranch":"test",
+         "served":true,"write":true,"writeOpen":true,
+         "branchRules":{"read":["release/*"],"write":["feat/*","fix/*"]}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(gitProjectLines(list), "\n")
+	for _, want := range []string{"только чтение", "профиль team", "база test", "запись feat/*, fix/*", "чтение release/*"} {
+		if !strings.Contains(lines, want) {
+			t.Fatalf("нет %q в %s", want, lines)
+		}
+	}
+	*list.WriterRunning = true
+	if !strings.Contains(strings.Join(gitProjectLines(list), "\n"), "чтение и запись по правилам") {
+		t.Fatal("Нет доступа к записи")
+	}
+}
