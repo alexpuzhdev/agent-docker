@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +33,7 @@ type gitProject struct {
 	Write        bool              `json:"write"`
 	WriteBranch  string            `json:"writeBranch"`
 	ReadBranches map[string]string `json:"readBranches"`
+	BaseBranch   string            `json:"baseBranch"`
 	GuestURL     string            `json:"guestUrl"`
 	State        string            `json:"state"`
 	Served       bool              `json:"served"`
@@ -113,6 +115,26 @@ func gitProjectAccess(project gitProject) string {
 	}
 }
 
+// gitProjectBranches сортирует ветки чтения по именам в госте.
+func gitProjectBranches(project gitProject) string {
+	var parts []string
+	if project.Write && project.WriteBranch != "" {
+		parts = append(parts, "запись "+clean(project.WriteBranch))
+	}
+	if project.BaseBranch != "" {
+		parts = append(parts, "база "+clean(project.BaseBranch))
+	}
+	if len(project.ReadBranches) > 0 {
+		reads := make([]string, 0, len(project.ReadBranches))
+		for alias, branch := range project.ReadBranches {
+			reads = append(reads, clean(alias)+"="+clean(branch))
+		}
+		sort.Strings(reads)
+		parts = append(parts, "чтение "+strings.Join(reads, ", "))
+	}
+	return strings.Join(parts, " · ")
+}
+
 // gitProjectLines — строки списка проектов для экрана: по проекту заголовок
 // и подробности с отступом. Цвета и обрезку по ширине добавляет экран.
 func gitProjectLines(list gitProjectList) []string {
@@ -129,6 +151,9 @@ func gitProjectLines(list gitProjectList) []string {
 			clean(project.Alias)+" — "+gitProjectState[project.State],
 			"  "+clean(server)+": "+clean(project.Repository),
 			"  гостю: "+clean(gitProjectAccess(project))+", "+clean(project.GuestURL))
+		if branches := gitProjectBranches(project); branches != "" {
+			lines = append(lines, "  ветки: "+branches)
+		}
 		if project.Reason != nil && project.State != "ok" {
 			if label, known := gitProjectReason[*project.Reason]; known {
 				lines = append(lines, "  причина: "+label)

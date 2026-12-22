@@ -51,6 +51,7 @@ func vmActions(vm VM) []choiceItem {
 		choiceItem{"Вход Claude Code", "авторизация агента внутри ВМ", "claude-auth"},
 		choiceItem{"Логи", "последние 50 строк журналов ВМ и шлюза", "vm-logs"},
 		choiceItem{"Профиль", "идентификаторы запущенной ВМ", "vm-profile"},
+		choiceItem{"Kaiten", "общий профиль хоста и предпросмотр карточки", "tracker"},
 		choiceItem{"Убрать из списка", "контейнеры удаляются, диск и настройки остаются", "vm-remove"},
 	)
 	if vm.Running() {

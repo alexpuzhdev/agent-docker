@@ -142,7 +142,14 @@ func (settings settingsScreen) open(name string, start []string) (string, error)
 func (settings settingsScreen) openItem(vm VM, item choiceItem) (string, error) {
 	launcher := settings.launcher
 	switch item.target {
+	case "tracker":
+		return trackerScreen(launcher.root, launcher.console)
 	case "vm-git-status":
+		// Многопроектный режим: сразу список проектов с состоянием и
+		// ветками. Для одного проекта остаётся прежняя форма.
+		if gitProjectsEnabled(vm.Dir) {
+			return newGitProjectsScreen(launcher, vm).open(vm)
+		}
 		// Наружу выходит только аудит зеркала с длинным отчётом.
 		next, err := gitScreen(launcher.root, vm, launcher.console)
 		if err != nil || next == "" {
