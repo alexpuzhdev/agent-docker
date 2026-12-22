@@ -19,7 +19,8 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			choiceItem{"Подключить зеркала", "перезапустить только шлюз ВМ", "activate"},
 			choiceItem{"Запустить в фоне", "обновлять зеркала и принимать push", "background"},
 			choiceItem{"Остановить фон", "остановить обновление и обработчик push", "background-stop"},
-			choiceItem{"Отключить выдачу", "закрыть доступ ко всем проектам ВМ", "disable"})
+			choiceItem{"Отключить выдачу", "закрыть доступ ко всем проектам ВМ", "disable"},
+			choiceItem{"Заменить фрагмент", "скрыть текст во всей истории одного проекта", "replace"})
 	} else if view.vm.Git != nil {
 		items = append(items, choiceItem{"Перенести прежнее зеркало", "сохранить адрес project.git и историю", "migrate"})
 	}
@@ -30,7 +31,7 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	}
 	action := items[index]
 	var project gitProject
-	if action.target == "edit" || action.target == "remove" {
+	if action.target == "edit" || action.target == "remove" || action.target == "replace" {
 		var choices []choiceItem
 		for _, p := range view.list.Projects {
 			choices = append(choices, choiceItem{clean(p.Alias), clean(p.Repository), p.Alias})
@@ -43,6 +44,9 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	}
 	if action.target == "edit" || action.target == "add" {
 		return screen.edit(feed, project)
+	}
+	if action.target == "replace" {
+		return screen.replace(feed, project.Alias)
 	}
 	title := action.label + " " + project.Alias
 	if ok, err := screen.confirm(feed, title, []string{action.detail}); !ok || err != nil {
@@ -64,6 +68,37 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			_, err := call.manage(ctx, "vm-git-host-"+action.target, nil, nil, nil, nil)
 			return err
 		}
+	})
+}
+
+func (screen gitProjectsScreen) replace(feed *keyFeed, alias string) (string, error) {
+	title := "Заменить фрагмент в " + clean(alias)
+	before, err := screen.input(feed, title, "Исходный текст. Для изменения правила введите тот же фрагмент. Ввод скрыт.", "", true)
+	if err == errCanceled {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	after, err := screen.input(feed, title, "Нейтральный текст для гостя. Ввод скрыт.", "", true)
+	if err == errCanceled {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(before) == "" || strings.TrimSpace(after) == "" || strings.Contains(after, before) {
+		return "Нужны два непустых значения. Замена не должна содержать исходный фрагмент.", nil
+	}
+	header := []string{
+		"Замена применяется ко всем текстовым файлам во всей выдаваемой истории.",
+		"Выдача проекта остановится до синхронизации. Затем потребуется новый clone.",
+	}
+	if ok, err := screen.confirm(feed, title, header); err != nil || !ok {
+		return "", err
+	}
+	return screen.execute(feed, "Синхронизируйте зеркала для применения фильтра.", func(ctx context.Context) error {
+		return screen.call.replace(ctx, alias, before, after)
 	})
 }
 
@@ -104,7 +139,7 @@ func (screen gitProjectsScreen) input(feed *keyFeed, label, hint, initial string
 		var event lineEvent
 		state, event = state.apply(key.data)
 		if event == eventSubmit {
-			return strings.TrimSpace(state.text()), nil
+			return state.text(), nil
 		}
 	}
 }
@@ -164,7 +199,7 @@ func (screen gitProjectsScreen) edit(feed *keyFeed, p gitProject) (string, error
 		if err != nil {
 			return "", err
 		}
-		*field.value = value
+		*field.value = strings.TrimSpace(value)
 	}
 	if p.Provider == "gitlab" && p.Origin == "" {
 		return "Для GitLab укажите адрес сервера.", nil

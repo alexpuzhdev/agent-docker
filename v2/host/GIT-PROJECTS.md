@@ -17,6 +17,7 @@ VM=vm-01 GIT_TOKEN_FD=3 bash v2/manage.sh vm-git-projects add      3<token  <req
 VM=vm-01 [GIT_TOKEN_FD=3] bash v2/manage.sh vm-git-projects update p1 [3<token] <changes.json
 VM=vm-01 bash v2/manage.sh vm-git-projects remove p1
 VM=vm-01 bash v2/manage.sh vm-git-projects rules p1 filter|audit  <rules.json
+VM=vm-01 bash v2/manage.sh vm-git-projects rules p1 replace       <pair.json
 VM=vm-01 bash v2/manage.sh vm-git-projects ca p1 set               <ca.pem
 VM=vm-01 bash v2/manage.sh vm-git-projects ca p1 clear
 VM=vm-01 bash v2/manage.sh vm-git-projects status
@@ -37,6 +38,23 @@ VM=vm-01 [ALIAS=p1] [REBUILD=метка] bash v2/manage.sh vm-git-host-rebuild-r
 Синхронизацию настраивают переменные: `GIT_HOST_SYNC_JOBS` — сколько проектов
 обновляется одновременно (по умолчанию 4), `GIT_HOST_SYNC_TIMEOUT` — предел
 обращения одного проекта к upstream в секундах (по умолчанию 600).
+
+## Замены в фильтре проекта
+
+`rules ALIAS replace` принимает один объект с полями `from` и `to` через stdin.
+Обе строки должны быть непустыми. Замена не должна содержать исходный
+фрагмент. Под блокировкой публикации команда обновляет пару по точному
+совпадению `from` либо добавляет её в конец списка, сохраняя остальные
+правила и исключения. При нескольких совпадениях, ошибке формата или
+утрате обязательного фильтра операция отклоняется. В `list` доступно
+только число замен `replacementCount`. Значение `-1` означает ошибку
+чтения фильтра.
+
+Версия аудита входит в отпечаток снимка каталога. При пересборке манифеста
+копия, проверенная прежней версией, снимается с выдачи до новой успешной
+проверки. Правило `pyproject-contact` помечает строки с адресами почты
+в файлах `pyproject.toml` на любом уровне дерева. В отчёт входят путь,
+ревизия, номер строки и правило. Текст строки в отчёт не записывается.
 
 ## Профили и реальные имена веток
 

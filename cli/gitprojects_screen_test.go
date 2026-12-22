@@ -218,6 +218,29 @@ func TestGitProjectsOpenAndAddWithHiddenToken(t *testing.T) {
 	}
 }
 
+func TestGitProjectHiddenReplacement(t *testing.T) {
+	start := append(toGitItem(), "\t")
+	for i := 0; i < 8; i++ {
+		start = append(start, "\x1b[B")
+	}
+	start = append(start, "\r", "\r", "private-fragment", "\r")
+	keys := append(start, "safe-fragment", "\r", "\x1b[B", "\r", "\x1b")
+	run, calls := projectsMenu(t, true, gitProjectsBranchFixture, keys...)
+	if !strings.Contains(calls, "vm-git-projects rules backend replace VM=vm-01") ||
+		strings.Contains(run.output+calls, "private-fragment") || strings.Contains(run.output+calls, "safe-fragment") {
+		t.Fatal("Проверьте выбор проекта и скрытый ввод замены")
+	}
+	run, calls = projectsMenu(t, true, gitProjectsBranchFixture, append(start, "private-fragment", "\r", "\x1b")...)
+	if strings.Contains(calls, " rules ") || !strings.Contains(run.output, "Замена не должна содержать") {
+		t.Fatal("Одинаковые значения должны отклоняться до записи")
+	}
+	answer := strings.Replace(gitProjectsBranchFixture, `"alias": "backend"`, `"alias": "backend", "replacementCount": 2`, 1)
+	run, _ = projectsMenu(t, true, answer, append(toGitItem(), "\x1b")...)
+	if !strings.Contains(run.output, "замен в фильтре: 2") {
+		t.Fatal("При повторном открытии не видно числа замен")
+	}
+}
+
 func TestGitProjectEditRemoveAndCancel(t *testing.T) {
 	start := append(toGitItem(), "\t", "\x1b[B")
 	edit := append(start, "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\r", "\x1b[B", "\r", "\x1b")

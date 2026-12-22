@@ -19,7 +19,7 @@
     add                       JSON проекта на stdin, токен — через --token-fd
     update ALIAS              JSON изменяемых полей на stdin, токен — через --token-fd
     remove ALIAS
-    rules ALIAS filter|audit  JSON правил на stdin
+    rules ALIAS filter|audit|replace  JSON правил на stdin
     ca ALIAS set|clear        доверенный CA проекта (PEM на stdin) или системный набор
     status                    текст для atrice git status
     migrate                   явный перенос прежнего /project.git в каталог
@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 # Соседний модуль аудита. Пакетный импорт (from v2.host import git_projects)
@@ -469,6 +470,54 @@ class CredentialProfiles:
         return settings
 
 
+class FilterRules(TypedDict, total=False):
+    exclude: list[str]
+    replace: list[dict[str, str]]
+
+
+class ProjectReplacements:
+    @staticmethod
+    def load(private: Path) -> FilterRules:
+        path = private / 'filter-rules.json'
+        if not path.exists():
+            if (private / 'filter-required').exists():
+                raise SettingsRefused('Сначала восстановите обязательный фильтр проекта.')
+            return {}
+        MirrorEngine.validate_filter(path)
+        return json.loads(path.read_bytes())
+
+    @classmethod
+    def count(cls, private: Path) -> int:
+        try:
+            return len(cls.load(private).get('replace', []))
+        except (SettingsRefused, OSError, ValueError):
+            return -1
+
+    @staticmethod
+    def checked_pair(draft: Path, text: str) -> dict[str, str]:
+        pair = json.loads(text)
+        draft.write_text(json.dumps({'replace': [pair]}))
+        MirrorEngine.validate_filter(draft)
+        before, after = pair['from'], pair['to']
+        if not before.strip() or not after.strip() or before in after:
+            raise SettingsRefused('Нужны два непустых значения. Замена не должна содержать исходный фрагмент.')
+        return pair
+
+    @classmethod
+    def updated(cls, private: Path, draft: Path, text: str) -> str:
+        pair = cls.checked_pair(draft, text)
+        rules = cls.load(private)
+        pairs = rules.setdefault('replace', [])
+        found = [item for item in pairs if item['from'] == pair['from']]
+        if len(found) > 1:
+            raise SettingsRefused('В фильтре несколько замен для одного фрагмента.')
+        if found:
+            found[0]['to'] = pair['to']
+        else:
+            pairs.append(pair)
+        return json.dumps(rules, ensure_ascii=False)
+
+
 class ProjectCatalog:
     """Проекты одной ВМ: хранение, проверки, хранилища и манифест для шлюза."""
 
@@ -562,6 +611,7 @@ class ProjectCatalog:
             path = self.store_private(store) / name
             rules[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ''
         visible['rules'] = rules
+        visible['auditVersion'] = 2
         return hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
 
     # Изменение настроек.
@@ -639,6 +689,9 @@ class ProjectCatalog:
             project = self.project_of_store(store)
             with tempfile.TemporaryDirectory(dir=private) as scratch:
                 draft = Path(scratch) / 'rules.json'
+                if kind == 'replace':
+                    text = ProjectReplacements.updated(private, draft, text)
+                    kind = 'filter'
                 draft.write_text(text)
                 if kind == 'filter':
                     MirrorEngine.validate_filter(draft)
@@ -945,6 +998,7 @@ class ProjectCatalog:
             rows.append({**project.summary(), 'state': status.state, 'served': served, 'writeOpen': writable,
                          'lastSuccess': status.last_success or None, 'lastAttempt': status.last_attempt or None,
                          'reason': status.reason or None,
+                         'replacementCount': ProjectReplacements.count(self.store_private(project.store)),
                          'ca': (self.store_private(project.store) / 'ca.pem').is_file(),
                          'syncRequired': self.sync_required(project, status)})
         return {'limit': self.LIMIT, 'projects': rows}
@@ -1236,7 +1290,7 @@ class ProjectCommand:
         commands.add_parser('remove').add_argument('alias')
         rules = commands.add_parser('rules')
         rules.add_argument('alias')
-        rules.add_argument('kind', choices=('filter', 'audit'))
+        rules.add_argument('kind', choices=('filter', 'audit', 'replace'))
         ca = commands.add_parser('ca')
         ca.add_argument('alias')
         ca.add_argument('action', choices=('set', 'clear'))

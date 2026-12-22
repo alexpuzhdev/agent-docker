@@ -31,25 +31,26 @@ type branchRules struct {
 
 // gitProject содержит данные ответа list без токена.
 type gitProject struct {
-	Profile      string            `json:"profile"`
-	Rules        *branchRules      `json:"branchRules"`
-	Alias        string            `json:"alias"`
-	Provider     string            `json:"provider"`
-	Origin       string            `json:"origin"`
-	Repository   string            `json:"repository"`
-	Write        bool              `json:"write"`
-	WriteBranch  string            `json:"writeBranch"`
-	ReadBranches map[string]string `json:"readBranches"`
-	BaseBranch   string            `json:"baseBranch"`
-	GuestURL     string            `json:"guestUrl"`
-	State        string            `json:"state"`
-	Served       bool              `json:"served"`
-	WriteOpen    bool              `json:"writeOpen"`
-	LastSuccess  *string           `json:"lastSuccess"`
-	LastAttempt  *string           `json:"lastAttempt"`
-	Reason       *string           `json:"reason"`
-	CA           bool              `json:"ca"`
-	SyncRequired bool              `json:"syncRequired"`
+	ReplacementCount int               `json:"replacementCount"`
+	Profile          string            `json:"profile"`
+	Rules            *branchRules      `json:"branchRules"`
+	Alias            string            `json:"alias"`
+	Provider         string            `json:"provider"`
+	Origin           string            `json:"origin"`
+	Repository       string            `json:"repository"`
+	Write            bool              `json:"write"`
+	WriteBranch      string            `json:"writeBranch"`
+	ReadBranches     map[string]string `json:"readBranches"`
+	BaseBranch       string            `json:"baseBranch"`
+	GuestURL         string            `json:"guestUrl"`
+	State            string            `json:"state"`
+	Served           bool              `json:"served"`
+	WriteOpen        bool              `json:"writeOpen"`
+	LastSuccess      *string           `json:"lastSuccess"`
+	LastAttempt      *string           `json:"lastAttempt"`
+	Reason           *string           `json:"reason"`
+	CA               bool              `json:"ca"`
+	SyncRequired     bool              `json:"syncRequired"`
 }
 
 type gitProjectList struct {
@@ -193,6 +194,11 @@ func gitProjectLines(list gitProjectList) []string {
 		if project.CA {
 			lines = append(lines, "  TLS: доверенный CA проекта")
 		}
+		if project.ReplacementCount < 0 {
+			lines = append(lines, "  фильтр проекта не прочитан")
+		} else if project.ReplacementCount > 0 {
+			lines = append(lines, "  замен в фильтре: "+strconv.Itoa(project.ReplacementCount))
+		}
 		if project.SyncRequired {
 			lines = append(lines, "  настройка изменена: выдача выключена до синхронизации")
 		}
@@ -268,6 +274,16 @@ func (call gitProjectsCall) manage(ctx context.Context, target string, arguments
 		return nil, errors.New(reason)
 	}
 	return nil, errors.New("каталог Git-проектов отказал")
+}
+
+func (call gitProjectsCall) replace(ctx context.Context, alias, before, after string) error {
+	body, err := json.Marshal(map[string]string{"from": before, "to": after})
+	if err != nil {
+		return err
+	}
+	defer clear(body)
+	_, err = call.manage(ctx, "vm-git-projects", []string{"rules", alias, "replace"}, nil, body, nil)
+	return err
 }
 
 func (call gitProjectsCall) list(ctx context.Context) (gitProjectList, error) {
