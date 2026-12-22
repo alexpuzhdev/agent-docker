@@ -364,6 +364,9 @@ func gitScreen(root string, vm VM, console streams) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if pressed.key == keyGitProjects {
+			return "git-projects", nil
+		}
 		view.notice, view.outcome = "", nil
 		if view.published {
 			switch decodeKey(data) {
@@ -667,7 +670,7 @@ func renderGitScreen(view gitView, width, height int) string {
 	}
 	body = append(body, truncate(view.notice, width))
 	header := []string{truncate(colors.accent("atrice "+version+" — "+view.vm.Name+": Git-шлюз"), width), "",
-		truncate(colors.accent("Сейчас"), width)}
+		truncate(colors.accent("Сейчас    Ctrl+P проекты и ветки"), width)}
 	room := height - len(header) - len(body) - 1
 	status := view.status
 	if room < 1 {

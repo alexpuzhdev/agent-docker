@@ -266,7 +266,7 @@ func parseConsole(rest []string, target, command string) (action, error) {
 func parseGit(rest []string) (action, error) {
 	if len(rest) > 0 {
 		switch rest[0] {
-		case "audit", "host-sync", "host-writer", "host-activate", "host-disable":
+		case "audit", "host-sync", "host-writer", "host-background", "host-background-stop", "host-activate", "host-disable":
 			return simple(rest[1:], "vm-git-"+rest[0], "git "+rest[0])
 		}
 	}
