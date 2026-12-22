@@ -7,7 +7,7 @@
   исполнение — берёт подтверждённое и доставляет в гостя (taskd.dispatcher).
 
 Модель только предлагает. Сервис проверяет права (ВМ, проект, принципал),
-занятость сессии, лимиты сессий и доработок, идемпотентность по request_id
+занятость сессии, лимит доработок, идемпотентность по request_id
 и не пропускает в поручение адрес и учётные данные модели. Ни одно
 назначение не уходит в гостя без approve оператора — и доработка тоже.
 
@@ -24,12 +24,17 @@
 
 import hashlib
 import json
+import sqlite3
 import time
+from collections.abc import Callable
+from typing import Any
 
 from pilot.contract import SchemaViolation
 from pilot.service import SensitiveText
 
 from . import contract
+from .policy import Grant
+from .protocols import GrantReader
 from .store import Conflict, TaskStore
 
 ACTIVE = ('awaiting_approval', 'approved', 'dispatching', 'running', 'cancelling', 'needs_attention')
@@ -61,8 +66,12 @@ class ContentDigest:
 
 
 class TaskService:
-    def __init__(self, store: TaskStore, principals, sensitive=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, store: TaskStore, principals: GrantReader,
+                 sensitive: SensitiveText | None = None, clock: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep, *,
+                 catalog_factory: Callable[[dict[str, Any]], contract.ToolCatalog] = contract.ToolCatalog) -> None:
         self.store = store
+        self.submit_catalog = catalog_factory(contract.SUBMIT_SCHEMAS)
         self.principals = principals
         self.sensitive = sensitive or SensitiveText([])
         self.clock = clock
@@ -84,10 +93,25 @@ class TaskService:
         except SchemaViolation as violation:
             return {'ok': False, 'error': 'bad-arguments', 'message': str(violation)}
         except Refusal as refusal:
-            with self.store.transaction() as connection:
-                self.store.audit(connection, principal, name, self.audit_detail(name, arguments),
-                                 {'refused': refusal.code})
-            return refusal.result()
+            return self.audit_refusal(principal, name, arguments, refusal)
+
+    def submit_task(self, principal: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Назначить задачу через хостовый API с автоматическим выбором сессии."""
+        try:
+            self.submit_catalog.check_call('submit_task', arguments)
+            return self._register(principal, arguments, 'submit_task')
+        except SchemaViolation as violation:
+            return {'ok': False, 'error': 'bad-arguments', 'message': str(violation)}
+        except Refusal as refusal:
+            return self.audit_refusal(principal, 'submit_task', arguments, refusal)
+
+    submit = submit_task
+
+    def audit_refusal(self, principal: str, name: str, arguments: dict[str, Any], refusal: Refusal) -> dict[str, Any]:
+        with self.store.transaction() as connection:
+            self.store.audit(connection, principal, name, self.audit_detail(name, arguments),
+                             {'refused': refusal.code})
+        return refusal.result()
 
     @staticmethod
     def audit_detail(name, arguments):
@@ -116,8 +140,7 @@ class TaskService:
                 rows = [row for row in rows if row['project'] in vm_grant.projects]
                 for row in rows:
                     sessions.append(self.session_view(row, connection))
-                places.append({'vm': name, 'projects': sorted(vm_grant.projects),
-                               'can_create': max(vm_grant.max_sessions - len(rows), 0)})
+                places.append({'vm': name, 'projects': sorted(vm_grant.projects)})
         with self.store.transaction() as connection:
             self.store.audit(connection, principal, 'list_sessions', {'vm': vm}, {'count': len(sessions)})
         return {'ok': True, 'sessions': sessions, 'vms': places}
@@ -138,49 +161,68 @@ class TaskService:
             view['checked_seconds_ago'] = int(max(self.clock() - row['checked_at'], 0))
         return view
 
-    def start_task(self, principal, arguments):
+    def start_task(self, principal: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self._register(principal, arguments, 'start_task')
+
+    def check_instructions(self, instructions: str) -> None:
+        conflicts = (
+            (not instructions.strip(), 'пустое поручение'),
+            (not contract.TextPolicy.acceptable_instructions(instructions),
+             'в поручении управляющие или невидимые символы'),
+            (self.sensitive.found_in(instructions), 'в поручении адрес или учётные данные модели'),
+        )
+        for rejected, message in conflicts:
+            if rejected:
+                raise Refusal('instructions-rejected', message)
+
+    def _register(self, principal: str, arguments: dict[str, Any], operation: str) -> dict[str, Any]:
         grant = self.grant(principal)
         instructions = arguments['instructions']
-        if not instructions.strip():
-            raise Refusal('instructions-rejected', 'пустое поручение')
-        if not contract.TextPolicy.acceptable_instructions(instructions):
-            raise Refusal('instructions-rejected', 'в поручении управляющие или невидимые символы')
-        if self.sensitive.found_in(instructions):
-            raise Refusal('instructions-rejected', 'в поручении адрес или учётные данные модели')
-        body_sha = ContentDigest.of(arguments)
+        self.check_instructions(instructions)
+        automatic = operation == 'submit_task'
+        body_sha = ContentDigest.of({'operation': operation, 'arguments': arguments} if automatic else arguments)
+        request_id = arguments['request_id']
         with self.store.transaction() as connection:
-            known = self.store.request(principal, arguments['request_id'], connection)
+            known = self.store.request(principal, request_id, connection)
+            if known and known['body_sha'] != body_sha:
+                raise Refusal('request-conflict', 'этот request_id уже использован для другого назначения')
             if known:
-                if known['body_sha'] != body_sha:
-                    raise Refusal('request-conflict', 'этот request_id уже использован для другого назначения')
                 task = self.store.task(known['task_id'], connection)
-                self.store.audit(connection, principal, 'start_task', self.audit_detail('start_task', arguments),
-                                 {'duplicate': task['task_id']})
-                return dict(self.task_view(task, connection), ok=True, duplicate=True)
-            session, creates, revision_of, root_id = self.target(grant, arguments, connection)
-            instructions_sha = ContentDigest.of(instructions)
+                duplicate = True
+            else:
+                task, duplicate = self._assign(grant, arguments, connection, automatic)
+                self.store.add_request(connection, principal, request_id, body_sha, task['task_id'])
+            outcome = {'duplicate': task['task_id']} if duplicate else {
+                'task_id': task['task_id'], 'session_id': task['session_id'],
+                'creates_session': bool(task['creates_session']),
+            }
+            self.store.audit(connection, principal, operation, self.audit_detail(operation, arguments), outcome)
+            return dict(self.task_view(task, connection), ok=True, duplicate=duplicate)
+
+    def _assign(self, grant: Grant, arguments: dict[str, Any],
+                connection: sqlite3.Connection, automatic: bool) -> tuple[dict[str, Any], bool]:
+        """Вернуть задачу и признак повтора в рамках открытой транзакции."""
+        session, creates, revision_of, root_id = self.target(grant, arguments, connection, automatic=automatic)
+        principal = grant.principal
+        instructions_sha = ContentDigest.of(arguments['instructions'])
+        if not automatic:
             same = self.store.same_active_task(principal, session['session_id'], instructions_sha, revision_of,
                                                ACTIVE, connection)
             if same:
-                self.store.add_request(connection, principal, arguments['request_id'], body_sha, same['task_id'])
-                self.store.audit(connection, principal, 'start_task', self.audit_detail('start_task', arguments),
-                                 {'duplicate': same['task_id']})
-                return dict(self.task_view(same, connection), ok=True, duplicate=True)
-            if creates:
-                self.store.add_session(connection, session, principal, 'reserved', self.clock())
-            task_id = contract.Identifiers.new_task_id(self.clock())
-            now = self.clock()
-            self.store.add_task(connection, task_id, principal, arguments['request_id'], session['session_id'],
-                                creates, revision_of, root_id or task_id, instructions, instructions_sha,
-                                'awaiting_approval',
-                                arguments.get('deadline_minutes', contract.DEFAULT_DEADLINE_MINUTES), now)
-            self.store.add_transition(connection, task_id, now, 'awaiting_approval', principal, None)
-            self.store.add_request(connection, principal, arguments['request_id'], body_sha, task_id)
-            self.store.audit(connection, principal, 'start_task', self.audit_detail('start_task', arguments),
-                             {'task_id': task_id, 'session_id': session['session_id'], 'creates_session': creates})
-            return dict(self.task_view(self.store.task(task_id, connection), connection), ok=True, duplicate=False)
+                return same, True
+        if creates:
+            self.store.add_session(connection, session, principal, 'reserved', self.clock())
+        task_id = contract.Identifiers.new_task_id(self.clock())
+        now = self.clock()
+        self.store.add_task(connection, task_id, principal, arguments['request_id'], session['session_id'],
+                            creates, revision_of, root_id or task_id, arguments['instructions'], instructions_sha,
+                            'awaiting_approval',
+                            arguments.get('deadline_minutes', contract.DEFAULT_DEADLINE_MINUTES), now)
+        self.store.add_transition(connection, task_id, now, 'awaiting_approval', principal, None)
+        return self.store.task(task_id, connection), False
 
-    def target(self, grant, arguments, connection):
+    def target(self, grant: Grant, arguments: dict[str, Any], connection: sqlite3.Connection,
+               *, automatic: bool = False) -> tuple[dict[str, Any], bool, str | None, str | None]:
         """Сессия назначения: (сессия, создаётся ли, revision_of, root_id)."""
         revision_of = arguments.get('revision_of')
         existing = arguments.get('session_id')
@@ -220,9 +262,11 @@ class TaskService:
             project = next(iter(vm_grant.projects))
         if project not in vm_grant.projects:
             raise Refusal('forbidden', 'этот проект в этой ВМ не разрешён')
+        if automatic:
+            session = self.store.free_session(connection, grant.principal, vm, project, label, ACTIVE)
+            if session:
+                return session, False, None, None
         rows = self.own_sessions(grant.principal, vm, connection)
-        if len([row for row in rows if row['project'] in vm_grant.projects]) >= vm_grant.max_sessions:
-            raise Refusal('session-limit', 'в этой ВМ уже максимум управляемых сессий')
         if any(row['label'] == label for row in rows):
             raise Refusal('label-taken', 'сессия с таким label уже есть')
         name = contract.Identifiers.new_session_name()
@@ -230,7 +274,7 @@ class TaskService:
                  'conversation': contract.Identifiers.new_conversation_id()}, True, None, None)
 
     def own_sessions(self, principal, vm, connection):
-        """Сессии принципала в ВМ, занимающие место: чужие не видны и не считаются."""
+        """Управляемые сессии принципала в ВМ."""
         return self.store.principal_sessions(principal, vm, LIVE_SESSION, connection)
 
     def usable_session(self, grant, session_id, connection):
@@ -367,7 +411,7 @@ class TaskService:
                            session_status=session_status)
 
     def release_session(self, operator, session_id):
-        """Оператор освобождает место сессии (сам убедившись, что в госте её нет или она не нужна)."""
+        """Оператор исключает сессию из назначений, оставляя её в госте."""
         with self.store.transaction() as connection:
             session = self.store.session(session_id, connection)
             if not session:

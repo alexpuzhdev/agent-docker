@@ -15,6 +15,7 @@ mkdir -p "$work/state/vm-03"
 cat > "$work/bin/docker" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [[ $1 = run ]]; then cat >/dev/null; exit 0; fi
 case "$1 ${2:-}" in
     'info --format') exit 0 ;;
     'compose version') exit 0 ;;
@@ -26,6 +27,7 @@ rest=${all#*compose.yaml }
 set -- $rest
 case ${1:-} in
     ps)
+        if [[ -n ${FAKE_PS_FAIL:-} ]]; then exit 1; fi
         if [[ $* = *vm* ]]; then printf '%s' "${FAKE_RUNNING:-}"; fi
         ;;
     exec)
@@ -51,6 +53,32 @@ check() { "$@" || { printf 'Провал (строка %s): %s\nКод: %s\nВы
 has() { grep -qF -- "$1" <<<"$output"; }
 called() { grep -qF -- "$1" "$FAKE_DOCKER_LOG"; }
 lacks_call() { ! called "$1"; }
+
+target vm-update-services
+check test "$status" -ne 0
+check lacks_call 'volume inspect'
+target vm-update-services VM=vm-02 FAKE_RUNNING=container-id
+check test "$status" -ne 0
+check has 'Сначала штатно остановите'
+check lacks_call 'volume inspect'
+check lacks_call 'poweroff.py'
+target vm-update-services VM=vm-02 FAKE_PS_FAIL=1
+check test "$status" -ne 0
+check lacks_call 'volume inspect'
+(
+    flock 8
+    target vm-update-services VM=vm-02
+    check test "$status" -ne 0
+    check lacks_call 'volume inspect'
+) 8>"$work/state/vm-02/services.lock"
+target vm-update-services VM=vm-02 V2_PROJECT_PREFIX=lab V2_BASE_VOLUME=lab-base
+check test "$status" -eq 0
+check called 'volume inspect lab-vm-02_guest lab-base'
+check called '--network none --cap-drop ALL'
+check called 'source=lab-vm-02_guest,target=/guest'
+check called 'source=lab-base,target=/images,readonly'
+check lacks_call 'up -d'
+check lacks_call '--privileged'
 
 # Журналы: по умолчанию последние 50 строк обоих сервисов, без слежения.
 target vm-logs VM=vm-02

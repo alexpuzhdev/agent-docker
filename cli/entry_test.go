@@ -591,3 +591,18 @@ func TestDirectPathOpensSessionsWithBusySerial(t *testing.T) {
 		t.Fatalf("после входа в сессию запомнено %+v", readSession(dir))
 	}
 }
+
+func TestUpdateServicesRequiresExplicitGuest(t *testing.T) {
+	root, log := fakeProject(t, 0)
+	console, _, errorsOutput := quietStreams("")
+	if code := execute([]string{"--root", root, "update-services"}, console); code != 2 {
+		t.Fatalf("без ВМ получен код %d", code)
+	}
+	if code := execute([]string{"--root", root, "update-services", "vm-05"}, console); code != 0 {
+		t.Fatalf("код %d, ошибки %s", code, errorsOutput)
+	}
+	recorded, err := os.ReadFile(log)
+	if err != nil || string(recorded) != "target=vm-update-services\nVM=vm-05\n" || !strings.Contains(helpText, "update-services <VM>") {
+		t.Fatalf("маршрут обновления %q, ошибка %v", recorded, err)
+	}
+}

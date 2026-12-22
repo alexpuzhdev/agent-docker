@@ -41,6 +41,8 @@ func execute(args []string, console streams) int {
 		return 2
 	}
 	switch act.kind {
+	case kindSubmit:
+		return runSubmission(root, act.submission, console)
 	case kindList:
 		return showList(root, console)
 	case kindStatus:

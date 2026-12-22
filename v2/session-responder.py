@@ -939,7 +939,8 @@ DATA_WAIT = 5
 TASK_ROWS, TASK_COLS = 50, 160
 TASK_PANE_FIELDS = ('session_id', 'session_name', 'pane_id', 'pane_pid', 'pane_tty', 'pane_in_mode',
                     'pane_dead', 'window_panes')
-TASK_PANE_FORMAT = '\t'.join('#{%s}' % name for name in TASK_PANE_FIELDS)
+TASK_PANE_SEPARATOR = '|@|'
+TASK_PANE_FORMAT = TASK_PANE_SEPARATOR.join(f'#{{{name}}}' for name in TASK_PANE_FIELDS)
 TMUX_PANE_ID = re.compile(r'%[0-9]+')
 TMUX_SESSION_ID = re.compile(r'\$[0-9]+')
 # Сколько предков процесса Claude проверять, поднимаясь к процессу панели.
@@ -1230,12 +1231,13 @@ class TaskTmux:
             gone = any(mark in problem for mark in TMUX_ABSENT + ("can't find", 'not found'))
             return [] if gone else None
         lines = result.stdout.splitlines()
-        if TMUX_PANE_ID.fullmatch(target) and (not lines or lines[0].split('\t')[2:3] != [target]):
+        if TMUX_PANE_ID.fullmatch(target) and (
+                not lines or lines[0].split(TASK_PANE_SEPARATOR)[2:3] != [target]):
             # display-message по исчезнувшему %id отвечает кодом 0 и пустыми полями.
             return []
         panes = []
         for line in lines:
-            values = line.split('\t')
+            values = line.split(TASK_PANE_SEPARATOR)
             if len(values) != len(TASK_PANE_FIELDS):
                 return None
             pane = dict(zip(TASK_PANE_FIELDS, values))

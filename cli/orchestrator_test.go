@@ -357,7 +357,7 @@ func TestOrchestratorScreenSavesWithHiddenKey(t *testing.T) {
 	root, store := orchestratorRoot(t)
 	fake := newFakeLiteLLM(t, fixtureKey)
 	typeInput(t, fake.url("/litellm/v1"), "\r", fixtureModel, "\r", fake.caFile, "\r", fixtureKey, "\r",
-		"\t", "\t", "\t", "\r", "\x1b")
+		"\t", "\t", "\r", "\x1b")
 	output := &strings.Builder{}
 	if err := orchestratorScreen(root, streams{output: output, errors: io.Discard}); err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestOrchestratorScreenCancelKeepsSettings(t *testing.T) {
 	}
 	// Кнопка «Отмена» — то же самое (последняя, после «Проекты в ВМ»).
 	typeInput(t, "\x1b[A", "\x1b[A", "\x1b[A", "\x15", "https://other.example.com", "\t", "\t", "\t", "\t",
-		"\t", "\t", "\t", "\t", "\t", "\t", "\r")
+		"\t", "\t", "\t", "\t", "\t", "\r")
 	if err := orchestratorScreen(root, streams{output: io.Discard, errors: io.Discard}); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestOrchestratorScreenInvalidSaveKeepsSettings(t *testing.T) {
 	profile := orchestratorProfile{BaseURL: "https://litellm.example.com/v1", Model: fixtureModel}
 	store.save(profile, fixtureKey)
 	before := readFile(t, store.profilePath())
-	typeInput(t, "\x1b[A", "\x1b[A", "\x1b[A", "\x15", "http://plain.example.com", "\t", "\t", "\t", "\t", "\t", "\t", "\t", "\r", "\x1b")
+	typeInput(t, "\x1b[A", "\x1b[A", "\x1b[A", "\x15", "http://plain.example.com", "\t", "\t", "\t", "\t", "\t", "\t", "\r", "\x1b")
 	output := &strings.Builder{}
 	orchestratorScreen(root, streams{output: output, errors: io.Discard})
 	if readFile(t, store.profilePath()) != before || !strings.Contains(output.String(), "только https://") ||
@@ -428,15 +428,15 @@ func TestOrchestratorScreenClearKeyNeedsConfirmation(t *testing.T) {
 	root, store := orchestratorRoot(t)
 	store.save(orchestratorProfile{BaseURL: "https://litellm.example.com/v1", Model: fixtureModel}, fixtureKey)
 	profileBefore := readFile(t, store.profilePath())
-	// Фокус на ключе; три Tab — к «Удалить ключ».
-	typeInput(t, "\t", "\t", "\t", "\t", "\t", "\r", "n", "\x1b")
+	// От поля ключа до удаления четыре нажатия Tab.
+	typeInput(t, "\t", "\t", "\t", "\t", "\r", "n", "\x1b")
 	output := &strings.Builder{}
 	orchestratorScreen(root, streams{output: output, errors: io.Discard})
 	if !store.keyPresent() || !strings.Contains(output.String(), "Удалить сохранённый ключ?") ||
 		!strings.Contains(output.String(), "Ключ оставлен.") {
 		t.Fatal("без подтверждения ключ должен остаться")
 	}
-	typeInput(t, "\t", "\t", "\t", "\t", "\t", "\r", "y", "\x1b")
+	typeInput(t, "\t", "\t", "\t", "\t", "\r", "y", "\x1b")
 	output.Reset()
 	orchestratorScreen(root, streams{output: output, errors: io.Discard})
 	if store.keyPresent() || !strings.Contains(output.String(), "Ключ удалён.") {

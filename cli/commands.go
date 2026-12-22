@@ -16,6 +16,7 @@ var decimal = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})$`)
 // Виды действий CLI. Всё, что меняет состояние гостя, выполняет manage.sh:
 // CLI не дублирует его проверки, а только собирает для него окружение.
 const (
+	kindSubmit  = "submit"
 	kindManage  = "manage"
 	kindList    = "list"
 	kindStatus  = "status"
@@ -29,6 +30,7 @@ const (
 // action — разобранная команда. Чистый результат разбора, пригодный для тестов.
 type action struct {
 	kind        string
+	submission  map[string]any
 	vm          string
 	target      string
 	environment map[string]string
@@ -65,12 +67,16 @@ func parseArgs(args []string) (action, error) {
 		return parseSetup(rest)
 	case "up", "start":
 		return parseUp(rest)
+	case "update-services":
+		return simple(rest, "vm-update-services", name)
 	case "stop":
 		return simple(rest, "vm-stop", name)
 	case "proxy":
 		return simple(rest, "vm-proxy", name)
 	case "profile":
 		return simple(rest, "vm-profile", name)
+	case "task":
+		return parseSubmission(rest)
 	case "sessions":
 		// Команда перечислена в справке, и разбор обязан её знать: без этой
 		// ветви чистая сборка отвечала «неизвестная команда sessions».

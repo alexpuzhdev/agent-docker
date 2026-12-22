@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// Управление сессиями Claude из чата /orchestrator. Модель видит три
-// инструмента сервиса задач (list_sessions, start_task, get_task) и их
+// Управление сессиями Claude из чата главного экрана. Модель видит
+// инструменты сервиса задач и их
 // результаты; исполняет их хост. Решения принимает человек в этом же чате:
 // каждое назначение показывается карточкой (ВМ, проект и каталог, сессия,
 // поручение) и уходит в ВМ только после «y». Сервис задач — taskd на Python
@@ -222,10 +222,9 @@ func (tools *chatTools) setGrants(grants []taskGrant) {
 
 // taskGrant — разрешённый чату проект в ВМ.
 type taskGrant struct {
-	VM          string `json:"vm"`
-	Project     string `json:"project"`
-	Folder      string `json:"folder"`
-	MaxSessions int    `json:"max_sessions"`
+	VM      string `json:"vm"`
+	Project string `json:"project"`
+	Folder  string `json:"folder"`
 }
 
 // openChatTools запускает мост и получает схемы инструментов. Ошибка — не
