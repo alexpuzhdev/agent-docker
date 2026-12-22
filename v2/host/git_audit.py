@@ -704,6 +704,8 @@ class AuditRules:
 
 
 class MirrorAudit:
+    PROJECT_CONTACT = re.compile(r"[\w.+-]@[\w.-]{1,253}\.[a-zA-Z]{2,63}(?=[\s>\"',;)]|$)")
+
     def __init__(self, git: AuditRepository, rules: AuditRules,
                  approvals: frozenset[tuple[str, str, str, str]] = frozenset()) -> None:
         self.git = git
@@ -732,11 +734,15 @@ class MirrorAudit:
         with closing(self.git.blobs([oid for oid, paths in visible.items() if paths])) as blobs:
             for oid, data, reason, inspection in blobs:
                 line_matches: list[tuple[int, str, dict[str, str]]] = []
+                contact_lines: list[int] = []
                 skips: list[dict[str, str]] = []
                 kind = ''
                 if data is not None:
+                    check_contacts = any(Path(item.path).name == 'pyproject.toml' for item in visible[oid])
                     for number, line in enumerate(data.decode('utf8', errors='replace').splitlines(), 1):
                         line_matches.extend((number, rule, {}) for rule in self.rules.matches(line))
+                        if check_contacts and self.PROJECT_CONTACT.search(line):
+                            contact_lines.append(number)
                 elif inspection is not None:
                     kind = str(inspection.get('kind', ''))
                     for text in inspection['texts']:
@@ -757,6 +763,9 @@ class MirrorAudit:
                 for revision in visible[oid]:
                     path = self.rules.safe_label(revision.path)
                     position = {'path': path, 'commit': revision.commit}
+                    if contact_lines and Path(revision.path).name == 'pyproject.toml':
+                        findings.extend({**position, 'line': number, 'rule': 'pyproject-contact'}
+                                        for number in contact_lines)
                     path_rules = self.rules.matches(revision.path)
                     findings.extend({**position, 'line': 0, 'rule': rule} for rule in path_rules)
                     approvable = machine_clean and not AuditRules.blocking(path_rules) and path == revision.path

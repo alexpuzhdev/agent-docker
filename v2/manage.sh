@@ -1512,9 +1512,12 @@ if [[ $target = vm-git-projects ]]; then
     shift
     case ${1:-} in
         list) if git_writer_running; then set -- "$@" --writer-running; fi ;;
+        review)
+            test "$#" -eq 3 || fail 'Укажите алиас и гостевую ветку.'
+            exec python3 "$root/v2/host/git_review.py" "$VM_STATE" "$2" "$3" ;;
         add|update|remove|rules|ca|status|rollback|visual) ;;
         migrate) git_projects_migration_ready ;;
-        *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit, ca ALIAS set|clear, visual ALIAS list|approve|revoke|extract, status, migrate, rollback.' ;;
+        *) fail 'Команды: list, add, update ALIAS, remove ALIAS, rules ALIAS filter|audit|replace, review ALIAS BRANCH, ca ALIAS set|clear, visual ALIAS list|approve|revoke|extract, status, migrate, rollback.' ;;
     esac
     if [[ ( $1 = add || $1 = update ) && -n ${GIT_TOKEN_FD:-} ]]; then
         git_projects "$@" --token-fd 3 3< <(printf '%s\n' "$git_token")

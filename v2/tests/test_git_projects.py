@@ -235,7 +235,8 @@ class ProjectsStand(unittest.TestCase):
         manifest = json.loads((self.public / 'projects.json').read_text())
         self.assertEqual(set(manifest), {'version', 'projects'})
         for entry in manifest['projects'].values():
-            self.assertEqual(set(entry), {'store', 'write'})
+            self.assertEqual(set(entry), {'store', 'write', 'access'})
+            self.assertEqual(set(entry['access']), {'base', 'read', 'write', 'workspace', 'taskBranch'})
         return manifest['projects']
 
     def listing(self) -> dict[str, dict[str, object]]:
@@ -1387,6 +1388,56 @@ class BaseBranchTest(ProjectsStand):
         self.assertEqual(self.upstream_file(self.served('back'), 'main', 'app.txt'), 'master\n')
         self.assertEqual(self.upstream_file(self.served('front'), 'main', 'app.txt'), 'test\n')
 
+    def test_project_contacts_in_history_block_publication(self) -> None:
+        contact = 'Fixture Person <fixture@private.invalid>'
+        original = f'# authors = ["{contact}"]\n'
+        self.owner_commit('test', {'pyproject.toml': original})
+        self.owner_commit('test', {'pyproject.toml': 'authors = []\n'})
+        self.add_pilot('hist', {'release': 'release/1.0'})
+        blocked = self.sync('hist', check=False)
+        self.assertNotEqual(blocked.returncode, 0, 'контакт в старой версии попал в зеркало')
+        self.assertIn('аудит публикации не пройден', blocked.stderr)
+        self.assertNotIn('hist', self.manifest())
+        self.assertNotIn(contact, blocked.stdout + blocked.stderr)
+        report = next((self.private / 'projects').glob('*/audit-candidate.json')).read_text()
+        self.assertIn('pyproject-contact', report)
+        self.assertNotIn(contact, report)
+        self.settings('rules', 'hist', 'replace', request={'from': contact, 'to': 'Contributor'})
+        self.sync('hist')
+        guest = self.guest_clone('hist')
+        history = self.git('-C', str(guest), 'log', '--all', '-p', '--', 'pyproject.toml')
+        self.assertIn('Contributor', history)
+        self.assertNotIn('Fixture Person', history)
+        self.assertNotIn('fixture@', history)
+        self.assertEqual(self.upstream_file(self.pilot, 'test~1', 'pyproject.toml'), original)
+
+    def test_project_replacement_preserves_filter_and_upstream(self) -> None:
+        contact = 'email = "fixture@private.invalid"'
+        original = f'authors = [{{ {contact} }}]\n'
+        self.owner_commit('test', {'pyproject.toml': original})
+        self.add_pilot('hist', {'release': 'release/1.0'})
+        self.settings('rules', 'hist', 'filter', request={'exclude': ['test-only.txt']})
+        self.assertNotEqual(self.sync('hist', check=False).returncode, 0)
+        for value in ('name = "Placeholder"', 'name = "Contributor"'):
+            self.settings('rules', 'hist', 'replace', request={'from': contact, 'to': value})
+        self.assertEqual(self.listing()['hist']['replacementCount'], 1)
+        self.assertNotIn('fixture@', self.settings('list').stdout)
+        self.sync('hist')
+        view = self.served('hist')
+        rejected = self.settings('rules', 'hist', 'replace', request={'from': contact, 'to': contact}, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertNotIn('fixture@', rejected.stderr)
+        self.assertEqual(self.served('hist'), view)
+        self.sync('hist')
+        guest = self.guest_clone('hist')
+        self.assertFalse((guest / 'test-only.txt').exists())
+        self.assertEqual((guest / 'pyproject.toml').read_text(), original.replace(contact, 'name = "Contributor"'))
+        self.commit(guest, 'app.txt', 'работает\n')
+        pushed = self.guest_push('hist', guest, self.start_writer())
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertEqual(self.upstream_file(self.pilot, self.PILOT_BRANCH, 'pyproject.toml'), original)
+        self.assertEqual(self.upstream_file(self.pilot, self.PILOT_BRANCH, 'app.txt'), 'работает\n')
+
     def test_history_audit_covers_base(self) -> None:
         marker = 'https://git.corp-synth.test/x'
         rules = {'domains': ['corp-synth.test']}
@@ -1467,6 +1518,20 @@ class WriteClaimTest(ProjectsStand):
 
 class RulesTest(ProjectsStand):
     """Правила фильтрации и аудита действуют только в своём проекте."""
+
+    def test_replacement_does_not_restore_missing_filter_or_change_another_project(self) -> None:
+        self.add_two_projects()
+        self.settings('rules', 'p1', 'replace', request={'from': 'альфа', 'to': 'проект'})
+        self.sync()
+        self.assertEqual(self.listing()['p2']['replacementCount'], 0)
+        private = self.private / 'projects' / str(self.manifest()['p1']['store'])
+        policy = private / 'filter-rules.json'
+        policy.unlink()
+        rejected = self.settings('rules', 'p1', 'replace', request={'from': 'проект', 'to': 'пример'}, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(policy.exists())
+        self.assertEqual(self.listing()['p1']['replacementCount'], -1)
+        self.assertEqual(self.upstream_file(self.served('p2'), 'main', 'beta.txt'), 'бета\n')
 
     def test_filter_and_audit_rules_are_per_project(self) -> None:
         self.upstream_commit(self.alpha, {'secret.txt': 'внутреннее\n', 'config.txt': 'host=intra.corp.example\n'},
