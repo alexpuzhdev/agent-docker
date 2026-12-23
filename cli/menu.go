@@ -348,7 +348,8 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 		}
 		action := navigation(key)
 		target := ""
-		enter := key == keyEnter
+		workspace := request == nil && key == keyTab || request != nil && request.command.name == "/chats"
+		enter := key == keyEnter || workspace
 		if request != nil {
 			action, target, enter = actionNone, commandTarget(request.command.name), false
 			switch request.command.name {
@@ -369,7 +370,7 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 				action = actionHelp
 			case "/orchestrator":
 				action = actionOrchestrator
-			case "/sessions":
+			case "/sessions", "/chats":
 				enter = true
 			}
 			if len(request.args) == 1 {
@@ -464,10 +465,27 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 			// ни агента Enter сам не запускает и оболочку не открывает —
 			// вслепую запущенный агент получал отказ занятой оболочки, и
 			// вход срывался именно так.
-			choice, err := sessionsScreenChoice(root, selected.Name, console, quiet)
+			panel := dialogPanel{guest: selected.Name}
+			if workspace {
+				panel.names = vmNames(vms)
+			}
+			choice, err := panel.run(root, console, quiet)
+			chosen = panel.guest
+			cursor = selectVM(vms, chosen, cursor)
+			selected = vms[cursor]
+			if errors.Is(err, io.EOF) {
+				return 0
+			}
 			if err != nil {
 				fmt.Fprintln(console.errors, err)
 				return 1
+			}
+			if panel.orchestrator {
+				chat.focus()
+				if chat.problem != "" {
+					notice = chat.problem
+				}
+				continue
 			}
 			if choice.target == "" {
 				continue
@@ -530,6 +548,15 @@ func (choice sessionChoice) environment() map[string]string {
 // идентификатором разговора, поэтому одинаковые имена не путаются, а
 // закрытая сессия остаётся под курсором завершённым разговором.
 func sessionsScreenChoice(root, name string, console, quiet streams) (sessionChoice, error) {
+	panel := dialogPanel{guest: name}
+	return panel.run(root, console, quiet)
+}
+
+func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoice, error) {
+	name := panel.guest
+	positions := make(map[string]dialogPosition)
+	var pages []string
+	var instance os.FileInfo
 	cursor := 0
 	chosen := ""
 	notice := ""
@@ -539,6 +566,9 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 	var nextProbe time.Time
 	idle := false
 	feed := newKeyFeed(runeKeys)
+	if panel.active() {
+		feed = newKeyFeed(byteKeys)
+	}
 	// probe перечитывает гостя с индикатором. Опрос канала — до трёх целей
 	// manage.sh и история, и раньше экран всё это время стоял без движения и
 	// без ответа на клавиши. Теперь Esc прерывает опрос и возвращает в
@@ -556,9 +586,19 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 		}, true, phrases, func(ctx context.Context) error {
 			fresh, found = namedVMContext(ctx, root, name, quiet)
 			if found && fresh.Running() && ctx.Err() == nil {
-				fresh.History = historyReport(ctx, root, name)
+				mark := ""
+				if len(pages) > 0 {
+					mark = pages[len(pages)-1]
+				}
+				fresh.History = readHistoryPage(ctx, root, name, mark)
+				fresh.History.Number = len(pages) + 1
 			}
 			if found {
+				current, err := os.Stat(fresh.Dir)
+				if err != nil || instance != nil && !os.SameFile(instance, current) {
+					return errors.New("экземпляр ВМ изменился")
+				}
+				instance = current
 				fresh.Labels = adoptLabels(fresh)
 			}
 			return nil
@@ -584,8 +624,13 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 			refresh = false
 		}
 		height, width := terminalSize()
-		fmt.Fprint(console.output, "\x1b[2J\x1b[H"+
-			renderSessions(vm, cursor, notice, width, height, time.Now()))
+		var frame string
+		if panel.active() {
+			frame = panel.frame(vm, cursor, notice, width, height)
+		} else {
+			frame = renderSessions(vm, cursor, notice, width, height, time.Now())
+		}
+		fmt.Fprint(console.output, clearFrame+frame)
 		if autoRefresh && vm.Running() && len(feed.queue) == 0 {
 			for time.Now().Before(nextProbe) && !inputReady(time.Until(nextProbe)) {
 			}
@@ -601,9 +646,59 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 		}
 		notice = ""
 		action := ""
+		if panel.active() {
+			switch key {
+			case keyTab:
+				positions[name] = dialogPosition{pages, instance, chosen, cursor}
+				name = panel.next()
+				position := positions[name]
+				pages, instance, chosen, cursor = position.pages, position.instance, position.chosen, position.cursor
+				vm, refresh = VM{}, true
+				continue
+			case keyEnter:
+				item, ok := selectedItem(items, cursor)
+				if !ok || item.itemID() == "" {
+					notice = "Для черновика нужен диалог с известным ID"
+					continue
+				}
+				notice, err = editDraft(vm, item, cursor, feed, console, instance)
+				if err != nil {
+					return sessionChoice{}, err
+				}
+				refresh = true
+				continue
+			case selectAgentKey:
+				index, err := choiceScreen{title: "Выбор агента", items: []choiceItem{
+					{"Claude Code · " + name, "История и запуски в выбранной ВМ", "claude"},
+					{"Оркестратор · хост", "Чат с настроенной моделью на хосте", "orchestrator"},
+				}}.choose(feed, console)
+				if err != nil {
+					return sessionChoice{}, err
+				}
+				if index == 1 {
+					panel.orchestrator = true
+					return sessionChoice{}, nil
+				}
+				continue
+			case openAgentKey:
+				key = keyEnter
+			case newAgentKey:
+				action = sessionCreate
+			}
+		}
 		// Букв здесь нет: набранное случайно слово, в том числе в русской
 		// раскладке, не закрывает экран и не двигает курсор.
 		switch key {
+		case keyRight:
+			if vm.History != nil && vm.History.Next != "" {
+				pages = append(pages, vm.History.Next)
+				cursor, chosen, refresh = 0, "", true
+			}
+		case keyLeft:
+			if len(pages) > 0 {
+				pages = pages[:len(pages)-1]
+				cursor, chosen, refresh = 0, "", true
+			}
 		case keyEscape, keyDetach, keyInterrupt, keyEndOfStream:
 			return sessionChoice{}, nil
 		case keyUp, keyDown:
@@ -629,6 +724,10 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 				action = actions[index].target
 			}
 		case keyEnter:
+			if len(pages) > 0 && (vm.History == nil || !vm.History.Paged) {
+				notice = "Не удалось проверить страницу. Вернитесь влево или обновите список."
+				continue
+			}
 			if _, ok := selectedItem(items, cursor); !ok {
 				notice = "сессий нет: / — новая сессия или обычная консоль"
 				continue
