@@ -298,6 +298,11 @@ func (store orchestratorStore) save(profile orchestratorProfile, newKey string) 
 		return err
 	}
 	defer release()
+	if newKey == "" && store.keyPresent() {
+		if err := store.checkKeyTarget(profile); err != nil {
+			return err
+		}
+	}
 	store.removeLeftovers(false)
 	// Если вернуть прежний ключ не удалось, его резервная копия — единственная:
 	// она остаётся до следующего сохранения или удаления ключа.
