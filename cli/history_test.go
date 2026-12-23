@@ -327,3 +327,26 @@ func TestInventoryDoesNotReadHistory(t *testing.T) {
 		t.Fatal("список гостей прочитал историю")
 	}
 }
+
+func TestSessionEnterIgnoresCachedEmptyReport(t *testing.T) {
+	root := twoAudits(t)
+	channelCache.remember(root, "vm-01", &Live{State: liveEmpty}, time.Now())
+	choice, screen := screenChoice(t, root, "\r")
+	if choice.session != "20261123T0915-9f3c" || strings.Contains(screen, "вне tmux") {
+		t.Fatalf("ожидалось подключение к живой сессии, получено %+v", choice)
+	}
+}
+
+func TestSessionHistoryDoesNotDuplicateLiveID(t *testing.T) {
+	for _, name := range []string{"resume-" + firstAudit, "claude-test"} {
+		vm := VM{Live: &Live{State: liveLive, Sessions: []LiveSession{{Name: name}}},
+			History: &History{Entries: []Conversation{{ID: firstAudit, Dir: auditDir, Status: conversationFinished}}}}
+		if name == "claude-test" {
+			vm.Labels = map[string]sessionLabel{firstAudit: {Session: name}}
+		}
+		rows := sessionRows(vm, time.Now())
+		if len(rows) != 1 || rows[0][0] != statusOnline || rows[0][3] != shortID(firstAudit) || rows[0][2] != "~/projects/atrice" {
+			t.Errorf("%s: %v", name, rows)
+		}
+	}
+}

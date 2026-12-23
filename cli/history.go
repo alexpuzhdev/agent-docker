@@ -211,12 +211,14 @@ func (item sessionItem) status() string {
 // затем разговоры истории, которые ни в одной из них не идут.
 func sessionItems(vm VM) []sessionItem {
 	byID := map[string]bool{}
+	byConversation := map[string]*Conversation{}
 	bySession := map[string]*Conversation{}
 	var entries []Conversation
 	if vm.History != nil {
 		entries = vm.History.Entries
 	}
 	for index := range entries {
+		byConversation[entries[index].ID] = &entries[index]
 		if entries[index].Status == conversationLive && entries[index].Session != "" {
 			bySession[entries[index].Session] = &entries[index]
 		}
@@ -234,8 +236,16 @@ func sessionItems(vm VM) []sessionItem {
 		if conversation, found := bySession[live[index].Name]; found {
 			item.conversation = conversation
 			byID[conversation.ID] = true
-		} else if id, found := byLabel[live[index].Name]; found {
-			item.labelID = id
+		} else {
+			id := byLabel[live[index].Name]
+			if suffix, reserved := strings.CutPrefix(live[index].Name, "resume-"); reserved && conversationID.MatchString(suffix) {
+				id = suffix
+			}
+			entry := byConversation[id]
+			if id != "" && !byID[id] && (entry == nil || entry.Status != conversationLive || entry.Session == "") {
+				item.labelID, item.conversation = id, entry
+				byID[id] = true
+			}
 		}
 		items = append(items, item)
 	}

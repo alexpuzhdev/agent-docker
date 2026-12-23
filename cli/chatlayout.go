@@ -63,7 +63,7 @@ func (view *chatView) editor(prompt string, width, height int) []string {
 	limit := max(1, min(6, height/4))
 	start := windowStart(view.cursorLine, limit, len(rows))
 	rows = rows[start:min(start+limit, len(rows))]
-	view.cursorLine = height - 1 - len(rows) + view.cursorLine - start
+	view.cursorLine = height - 2 - len(rows) + view.cursorLine - start
 	return rows
 }
 
@@ -144,7 +144,11 @@ func (view *chatView) render(width, height int) string {
 	if view.notice != "" && height >= 7 {
 		footer = append(footer, truncate(view.notice, width))
 	}
-	footer = append(footer, chatRule(width, "Оркестратор"))
+	label := "Чат выбран · Оркестратор"
+	if width < chatWidth(label)+6 {
+		label = "Чат выбран"
+	}
+	footer = append(footer, chatRule(width, label))
 	footer = append(footer, input...)
 	model := plainText(view.model)
 	if view.session.tools != nil && !view.session.tools.available() {
