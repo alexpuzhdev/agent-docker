@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+trap 'echo AGENT_DOCKER_PREPARE_FAILED >&2' ERR
 
 expected=/var/lib/agent-docker/ready
 mkdir -p "$(dirname "$expected")"
@@ -40,14 +41,26 @@ cat "$scratch/allowed-hosts" >> /etc/hosts
 printf '# end agent-docker domains\n' >> /etc/hosts
 umount "$scratch"
 
-packages=(claude-code git tmux)
-if command -v claude >/dev/null && test -f "$expected"; then
-    if command -v tmux >/dev/null; then
-        printf 'AGENT_DOCKER_READY %s\n' "$(claude --version)"
-        exit
-    fi
-    packages=(tmux)
+packages=()
+if ! command -v claude >/dev/null || ! test -s "$expected"; then
+    packages+=(claude-code git tmux)
+else
+    command -v git >/dev/null || packages+=(git)
+    command -v tmux >/dev/null || packages+=(tmux)
 fi
+if ! command -v go >/dev/null || ! command -v gofmt >/dev/null; then
+    packages+=(golang-go)
+fi
+command -v make >/dev/null || packages+=(make)
+command -v gcc >/dev/null || packages+=(gcc)
+test -r /usr/include/stdlib.h || packages+=(libc6-dev)
+command -v node >/dev/null || packages+=(nodejs)
+if (( ${#packages[@]} == 0 )); then
+    version=$(claude --version)
+    printf 'AGENT_DOCKER_READY %s\n' "$version"
+    exit
+fi
+echo AGENT_DOCKER_INSTALLING
 python3 - <<'PY'
 import socket
 import time

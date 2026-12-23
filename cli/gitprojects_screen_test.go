@@ -287,7 +287,8 @@ func TestGitProjectRulesShowAccessOnlyWithWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Join(gitProjectLines(list), "\n")
-	for _, want := range []string{"только чтение", "профиль team", "база test", "запись feat/*, fix/*", "чтение release/*"} {
+	for _, want := range []string{"только чтение", "профиль team", "база test", "запись feat/*, fix/*", "чтение release/*",
+		"Ветки записи видны и при отключённом push"} {
 		if !strings.Contains(lines, want) {
 			t.Fatalf("нет %q в %s", want, lines)
 		}

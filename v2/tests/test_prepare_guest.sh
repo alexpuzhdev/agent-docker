@@ -83,11 +83,23 @@ run() {
     : > "$FAKE_UDEV_LOG"
     script=$work/prepare-guest.sh
     sed -e "s|/var/lib/agent-docker|$work/root/var/lib/agent-docker|g" \
+        -e "s|/usr/include/stdlib.h|$work/stdlib.h|g" \
         -e "s|/etc/hosts|$work/root/etc/hosts|g" \
         -e "s|/dev/disk/by-label|$work/dev/by-label|g" "$script_source" > "$script"
     output=$(bash "$script" 2>&1)
     status=$?
 }
+
+touch "$work/stdlib.h"
+command() {
+    case "$*" in
+        '-v tmux') [[ ${FAKE_NO_TMUX:-} != 1 ]] ;;
+        '-v go'|'-v gofmt'|'-v make'|'-v gcc') [[ ${FAKE_NO_TOOLS:-} != 1 ]] ;;
+        '-v node'|'-v git') return 0 ;;
+        *) builtin command "$@" ;;
+    esac
+}
+export -f command
 
 # Ссылка udev важнее blkid: на минимальном корне blkid может не быть.
 ln -sfn "$work/dev/vdc" "$work/dev/by-label/cidata"
@@ -108,16 +120,16 @@ named 'блок доменов не дублируется' test "$(grep -c 'hos
 named 'пакеты не ставятся повторно' test ! -s "$FAKE_APT_LOG"
 
 # Первичная подготовка устанавливает инструменты для управляемых сессий.
-command() {
-    if [[ $* = '-v tmux' && ${FAKE_NO_TMUX:-} = 1 ]]; then return 1; fi
-    builtin command "$@"
-}
-export -f command
 FAKE_NO_TMUX=1 run
 named 'существующая ВМ без tmux получает только tmux' grep -Eq 'install .* tmux$' "$FAKE_APT_LOG"
+rm "$work/stdlib.h"
+FAKE_NO_TOOLS=1 run
+named 'готовый гость получает недостающие средства сборки' grep -Eq 'install .* golang-go make gcc libc6-dev$' "$FAKE_APT_LOG"
+named 'установленный Claude не переустанавливается' test "$(grep -c 'claude-code' "$FAKE_APT_LOG")" -eq 0
 rm -f "$work/root/var/lib/agent-docker/ready"
-FAKE_NO_TMUX=1 run
-named 'новая ВМ получает Claude Code, Git и tmux' grep -Eq 'install .* claude-code git tmux$' "$FAKE_APT_LOG"
+FAKE_NO_TOOLS=1 FAKE_NO_TMUX=1 run
+named 'новый гость получает Claude, Git, tmux и средства сборки' grep -Eq 'install .* claude-code git tmux golang-go make gcc libc6-dev' "$FAKE_APT_LOG"
+touch "$work/stdlib.h"
 
 # Без blkid подготовка продолжается по ссылке udev: его отсутствие само по
 # себе не повод останавливать гостя.

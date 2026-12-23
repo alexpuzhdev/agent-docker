@@ -14,7 +14,8 @@ bin=$work/bin
 apt_log=$work/apt.log
 apt_list=$work/agent-docker.list
 mkdir -p "$project/v2" "$bin"
-cp "$source_root/v2/guest-dev-tools.sh" "$project/v2/"
+sed "s|/usr/include/stdlib.h|$bin/stdlib.h|g" "$source_root/v2/guest-dev-tools.sh" > "$project/v2/guest-dev-tools.sh"
+touch "$bin/stdlib.h"
 printf 'module agent-docker\n\ngo 1.21\n' > "$project/go.mod"
 printf 'deb https://deb.debian.org/debian trixie main\n' > "$apt_list"
 
@@ -58,6 +59,7 @@ for word in "$@"; do
         nodejs) "$STUB" node 'v20.19.2' ;;
         make) "$STUB" make 'GNU Make 4.4.1' ;;
         gcc) "$STUB" gcc 'gcc (Debian 14.2.0-19) 14.2.0' ;;
+        libc6-dev) : > "$BIN/stdlib.h" ;;
     esac
 done
 exit 0
@@ -150,6 +152,14 @@ run --install
 named 'повторная установка не нужна' test "$status" -eq 0
 named 'apt не вызывался повторно' test ! -s "$apt_log"
 named 'сказано, что набор полный' has "$output" 'Набор полный'
+
+rm "$bin/stdlib.h"
+run --check
+named 'компилятор без заголовков C недостаточен' test "$status" -eq 1
+named 'назван пакет заголовков' has "$output" 'libc6-dev'
+run --install
+named 'заголовки установлены отдельно' grep -Eq 'install .* libc6-dev$' "$apt_log"
+named 'после установки снова полный набор' test "$status" -eq 0
 
 echo '=== Нет списка источников ==='
 rm -f "$bin/node" "$apt_list"

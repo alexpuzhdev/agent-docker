@@ -174,6 +174,7 @@ func gitProjectLines(list gitProjectList) []string {
 	}
 	if list.WriterRunning != nil && !*list.WriterRunning {
 		lines = append(lines, "Обработчик push выключен. Для запуска откройте действия по Tab.")
+		lines = append(lines, "Ветки записи видны и при отключённом push в доступных гостю проектах.")
 	}
 	for _, project := range list.Projects {
 		if list.WriterRunning != nil && !*list.WriterRunning {

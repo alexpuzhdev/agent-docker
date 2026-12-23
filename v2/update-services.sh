@@ -5,6 +5,7 @@ image=$1 guest=$2 base=$3
 docker volume inspect "$guest" "$base" >/dev/null
 # В контейнер передаётся только набор установщика, без каталога состояния.
 tar -cf - v2/{install-sessions-guest.sh,session-responder.py,sessions-responder.py,task-hook.py,task-settings.json} \
+    v2/{guest-workspace.py,prepare-guest.sh} \
     v2/atrice-{session,sessions,tmux-server}.service v2/atrice-{control,session}.rules \
     v2/atrice-{sessions,tasks}.tmpfiles.conf v2/atrice-tmux-profile.sh |
 docker run --rm -i --pull never --network none --cap-drop ALL --security-opt no-new-privileges \
@@ -24,8 +25,8 @@ cd /run
 tar -xf /dev/vdd
 mkdir target
 mount -t ext4 -o nodev,nosuid,noexec /dev/vdb1 target
-bash v2/install-sessions-guest.sh --install --root /run/target --with-tasks
-bash v2/install-sessions-guest.sh --check --root /run/target --with-tasks
+bash v2/install-sessions-guest.sh --install --root /run/target --with-tasks --with-workspace
+bash v2/install-sessions-guest.sh --check --root /run/target --with-tasks --with-workspace
 umount target
 echo ATRICE_SERVICES_CHECKED
 exit 0

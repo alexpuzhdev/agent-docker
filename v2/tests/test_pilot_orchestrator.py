@@ -6,6 +6,7 @@ Endpoint Ollama подставной (pilot.fake_ollama), рабочие сес�
 """
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -413,6 +414,7 @@ class PilotScenarioTest(unittest.TestCase):
 
     def test_operator_approval_lets_scenario_finish(self):
         fixture = ServiceFixture(tempfile.mkdtemp(), preapproved=False)
+        self.addCleanup(fixture.workers.close)
         approved = []
         console = run_pilot.OperatorConsole(fixture.service, 'operator',
                                             decide=lambda task: approved.append(task['task_id']) or True).start()
@@ -622,10 +624,11 @@ class McpRobustnessTest(unittest.TestCase):
         self.client = McpToolClient(self.server.url, 'good-token')
         self.client.initialize()
 
-    def connection(self):
-        import http.client
+    def connection(self) -> http.client.HTTPConnection:
         host, port = self.server.server.server_address[:2]
-        return http.client.HTTPConnection(host, port, timeout=5)
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        self.addCleanup(connection.close)
+        return connection
 
     def exchange(self, connection, body, headers):
         merged = {'Content-Type': 'application/json', 'Accept': 'application/json',

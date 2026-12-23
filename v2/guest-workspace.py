@@ -39,9 +39,12 @@ class GuestProject:
         if not allowed or not self.BRANCH.fullmatch(branch) or '..' in branch or len(branch) > 120:
             raise ValueError(f'{self.alias}: ветка задачи вне разрешённых правил записи.')
 
+    def visible(self) -> list[str]:
+        return list(dict.fromkeys([self.base, *self.read, *self.write]))
+
     def describe(self) -> str:
         status = 'доступен' if self.push else 'закрыт'
-        return (f'{self.alias}  база {self.base}  чтение {", ".join(self.read) or "-"}  '
+        return (f'{self.alias}  база {self.base}  видны {", ".join(self.visible())}  '
                 f'запись {", ".join(self.write) or "-"}  push {status}  '
                 f'папка {self.workspace or "-"}  задача {self.task_branch or "-"}')
 
@@ -146,14 +149,20 @@ class Workspace:
     def run(self) -> None:
         parser = argparse.ArgumentParser(prog='atrice')
         commands = parser.add_subparsers(dest='command', required=True)
-        commands.add_parser('capabilities').add_argument('--json', action='store_true')
+        capabilities = commands.add_parser(
+            'capabilities', help='права на ветки и готовность публикации',
+            description='Для чтения видны ветки из base, read и write, включая ветки записи при push=false. '
+                        'Правило задаёт точное имя или префикс, например feat/*. '
+                        'Для отправки нужны совпадение с write и push=true. Окончательное решение принимает хост.',
+        )
+        capabilities.add_argument('--json', action='store_true', help='JSON с общим списком правил видимости visible')
         prepare = commands.add_parser('workspace')
         prepare.add_argument('aliases', nargs='*', help='алиасы проектов, по умолчанию все')
         prepare.add_argument('--task', help='ветка задачи вместо настроенной в меню')
         args = parser.parse_args()
         projects = self.gateway.catalog()
         if args.command == 'capabilities':
-            rows = [vars(p).copy() for p in projects]
+            rows = [dict(vars(p), visible=p.visible()) for p in projects]
             for row in rows:
                 row['taskBranch'] = row.pop('task_branch')
             print(json.dumps({'version': 1, 'projects': rows}) if args.json else
