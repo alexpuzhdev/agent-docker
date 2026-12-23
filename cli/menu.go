@@ -7,9 +7,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -230,6 +233,9 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 	var pending <-chan menuInventory
 	var input <-chan menuKey
 	var prompt commandPrompt
+	resize := make(chan os.Signal, 1)
+	signal.Notify(resize, syscall.SIGWINCH)
+	defer signal.Stop(resize)
 	var chat menuChat
 	chat.load(root)
 	defer chat.close()
@@ -276,6 +282,8 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 		var key rune
 		var data []byte
 		select {
+		case <-resize:
+			continue
 		case <-tick:
 			onlyRepaint = true
 			continue
@@ -348,6 +356,13 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 				action = actionQuit
 			case "/refresh":
 				action = actionRefresh
+			case "/import":
+				if err := screen.outside(console, "vm-import", func() bool { return portableTarget(root, "", console) }); err != nil {
+					fmt.Fprintln(console.errors, err)
+					return 1
+				}
+				refresh = true
+				continue
 			case "/new":
 				action = actionCreate
 			case "/help":
@@ -520,6 +535,9 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 	notice := ""
 	var vm VM
 	var items []sessionItem
+	autoRefresh := runtime.GOOS == "linux" && interactive()
+	var nextProbe time.Time
+	idle := false
 	feed := newKeyFeed(runeKeys)
 	// probe перечитывает гостя с индикатором. Опрос канала — до трёх целей
 	// manage.sh и история, и раньше экран всё это время стоял без движения и
@@ -528,7 +546,11 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 	probe := func(phrases ...string) (VM, bool, error) {
 		var fresh VM
 		found := false
-		err := runActivity(feed, console.output, func(line string) string {
+		output := console.output
+		if idle {
+			output = io.Discard
+		}
+		err := runActivity(feed, output, func(line string) string {
 			height, width := terminalSize()
 			return renderSessionsProbe(vm, name, line, cursor, width, height)
 		}, true, phrases, func(ctx context.Context) error {
@@ -552,6 +574,8 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 				return sessionChoice{}, nil
 			}
 			vm = fresh
+			idle = false
+			nextProbe = time.Now().Add(liveTTL)
 			items = sessionItems(vm)
 			cursor = selectItem(items, chosen, cursor)
 			if item, ok := selectedItem(items, cursor); ok {
@@ -562,6 +586,14 @@ func sessionsScreenChoice(root, name string, console, quiet streams) (sessionCho
 		height, width := terminalSize()
 		fmt.Fprint(console.output, "\x1b[2J\x1b[H"+
 			renderSessions(vm, cursor, notice, width, height, time.Now()))
+		if autoRefresh && vm.Running() && len(feed.queue) == 0 {
+			for time.Now().Before(nextProbe) && !inputReady(time.Until(nextProbe)) {
+			}
+			if !time.Now().Before(nextProbe) && !inputReady(0) {
+				idle, refresh = true, true
+				continue
+			}
+		}
 		event := feed.next()
 		key, err := event.key, event.err
 		if err != nil {
@@ -821,8 +853,11 @@ func menuVMContext(ctx context.Context, root, name string, quiet streams, probe 
 			continue
 		}
 		now := time.Now()
-		if probe {
-			applyLiveContext(ctx, root, vms[index:index+1], channelCache, now)
+		if probe && vm.Running() {
+			vm.Live = liveReport(ctx, root, name)
+			if ctx.Err() == nil {
+				channelCache.remember(root, name, vm.Live, time.Now())
+			}
 		} else if vm.Running() {
 			vm.Live, _ = channelCache.lookup(root, name, now)
 		}
@@ -897,6 +932,8 @@ func menuTargetWith(root, target string, vm VM, project, session string, extra m
 		if vm.Configured() {
 			target = "vm-proxy"
 		}
+	case "vm-export":
+		return portableTarget(root, vm.Name, console)
 	case "vm-logs":
 		environment["LOG_TAIL"] = "50"
 		environment["LOG_SERVICE"] = ""
@@ -989,4 +1026,29 @@ func createVM(root string, console streams) {
 	if setupErr != nil {
 		fmt.Fprintln(console.errors, setupErr)
 	}
+}
+
+func portableTarget(root, name string, console streams) bool {
+	command := "export"
+	if name == "" {
+		command = "import"
+		fmt.Fprint(console.output, "Свободный ID ВМ, например vm-02: ")
+		line, err := console.input.ReadString('\n')
+		if err != nil {
+			return false
+		}
+		name = strings.TrimSpace(line)
+	}
+	fmt.Fprintln(console.output, "Архив содержит переписку и авторизацию гостя. Используйте только свои архивы.")
+	fmt.Fprint(console.output, "Абсолютный путь к архиву: ")
+	line, err := console.input.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	act, err := parseArgs([]string{command, name, strings.TrimSpace(line)})
+	if err != nil {
+		fmt.Fprintln(console.errors, err)
+		return false
+	}
+	return performManage(root, act, console) == 0
 }

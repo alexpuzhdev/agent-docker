@@ -1605,6 +1605,10 @@ case "$target" in
             done
         fi
         ;;
+    vm-export|vm-import)
+        source v2/portable.sh
+        portable_vm
+        ;;
     vm-update-services)
         test -n "${VM:-}" || fail "Укажите ВМ явно."
         configured

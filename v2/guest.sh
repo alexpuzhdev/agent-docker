@@ -1,6 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 test -f /images/.ready
+boot=/images
+if [[ -f /guest/portable-id ]]; then
+    boot=/guest
+    read -r VM_NAME </guest/portable-id
+    [[ $VM_NAME =~ ^vm-[0-9]{2,3}$ ]] || exit 1
+    export VM_NAME
+fi
 profile_args=(/guest/profile.json "$VM_NAME" "$VCPU" "$RAM_MB" "$DISK_GB")
 existing=0
 if test -e /guest/disk.qcow2; then
@@ -76,7 +83,7 @@ exec qemu-system-x86_64 \
     -device virtio-serial-pci,id=atrice-ses,addr=0x1c \
     -chardev socket,id=session,path=/guest/session.sock,server=on,wait=off \
     -device virtserialport,bus=atrice-ses.0,chardev=session,name=atrice.session \
-    -kernel /images/vmlinuz -initrd /images/initrd.img \
+    -kernel "$boot/vmlinuz" -initrd "$boot/initrd.img" \
     -append 'root=/dev/vda1 ro console=ttyS0,115200' \
     "${disk[@]}" "${seed[@]}" \
     -netdev user,id=guest-net,ipv6=off -device "$network_device"
