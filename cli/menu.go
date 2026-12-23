@@ -356,6 +356,13 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 				action = actionQuit
 			case "/refresh":
 				action = actionRefresh
+			case "/import":
+				if err := screen.outside(console, "vm-import", func() bool { return portableTarget(root, "", console) }); err != nil {
+					fmt.Fprintln(console.errors, err)
+					return 1
+				}
+				refresh = true
+				continue
 			case "/new":
 				action = actionCreate
 			case "/help":
@@ -925,6 +932,8 @@ func menuTargetWith(root, target string, vm VM, project, session string, extra m
 		if vm.Configured() {
 			target = "vm-proxy"
 		}
+	case "vm-export":
+		return portableTarget(root, vm.Name, console)
 	case "vm-logs":
 		environment["LOG_TAIL"] = "50"
 		environment["LOG_SERVICE"] = ""
@@ -1017,4 +1026,29 @@ func createVM(root string, console streams) {
 	if setupErr != nil {
 		fmt.Fprintln(console.errors, setupErr)
 	}
+}
+
+func portableTarget(root, name string, console streams) bool {
+	command := "export"
+	if name == "" {
+		command = "import"
+		fmt.Fprint(console.output, "Свободный ID ВМ, например vm-02: ")
+		line, err := console.input.ReadString('\n')
+		if err != nil {
+			return false
+		}
+		name = strings.TrimSpace(line)
+	}
+	fmt.Fprintln(console.output, "Архив содержит переписку и авторизацию гостя. Используйте только свои архивы.")
+	fmt.Fprint(console.output, "Абсолютный путь к архиву: ")
+	line, err := console.input.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	act, err := parseArgs([]string{command, name, strings.TrimSpace(line)})
+	if err != nil {
+		fmt.Fprintln(console.errors, err)
+		return false
+	}
+	return performManage(root, act, console) == 0
 }

@@ -57,6 +57,10 @@ func (launcher menuLauncher) launch(vm VM, target, session string, extra map[str
 // возвращает пустую строку.
 func launchTrouble(vm VM, target string) string {
 	switch target {
+	case "vm-export":
+		if vm.Running() {
+			return "для экспорта сначала остановите ВМ через /settings"
+		}
 	case "claude-auth":
 		if !vm.Configured() {
 			return "Сначала настройте ВМ: /settings, пункт «Настроить»."

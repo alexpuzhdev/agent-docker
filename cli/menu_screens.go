@@ -52,6 +52,7 @@ func vmActions(vm VM) []choiceItem {
 		choiceItem{"Логи", "последние 50 строк журналов ВМ и шлюза", "vm-logs"},
 		choiceItem{"Профиль", "идентификаторы запущенной ВМ", "vm-profile"},
 		choiceItem{"Kaiten", "общий профиль хоста и предпросмотр карточки", "tracker"},
+		choiceItem{"Экспорт ВМ", "зашифрованный архив выключенной ВМ с историей и входом Claude", "vm-export"},
 		choiceItem{"Убрать из списка", "контейнеры удаляются, диск и настройки остаются", "vm-remove"},
 	)
 	if vm.Running() {
