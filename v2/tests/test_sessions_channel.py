@@ -1202,6 +1202,24 @@ class HistoryReaderTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return json.loads(run.stdout)
 
+    def test_reader_relays_cursor_and_rejects_repeated_pages(self) -> None:
+        cursor = '0000000000000002000:aaaaaaaa-1111-4111-8111-111111111111'
+        next_cursor = cursor.replace('2000:', '1000:')
+        self.guest = FakeGuest(self.directory, {'api': 1, 'ok': True, 'history': [], 'cursor': cursor,
+                                               'nextCursor': next_cursor, 'truncated': 1, 'skipped': 50})
+        command = [sys.executable, '-I', str(READER), 'history', cursor]
+        env = dict(os.environ, AGENT_DOCKER_CONTROL_SOCK=self.guest.path)
+        result = json.loads(subprocess.check_output(command, env=env, timeout=5))
+        self.assertEqual(json.loads(self.guest.requests[0]), {'op': 'history', 'cursor': cursor})
+        self.assertEqual(result['nextCursor'], next_cursor)
+        for invalid in (cursor, '../path', True, cursor.replace('2000:', '3000:')):
+            self.guest.reply['nextCursor'] = invalid
+            result = json.loads(subprocess.check_output(command, env=env, timeout=5))
+            self.assertEqual(result['state'], 'broken')
+        self.guest.reply = {'api': 1, 'ok': True, 'history': []}
+        result = json.loads(subprocess.check_output(command, env=env, timeout=5))
+        self.assertEqual(result['state'], 'unsupported')
+
     def test_old_guest_service_is_unsupported(self):
         report = self.report({'ok': False, 'api': 1, 'error': 'unknown-op'})
         self.assertEqual(report['state'], 'unsupported')
@@ -1243,6 +1261,38 @@ class HistoryReviewTest(HistoryResponderTest):
         thread.join(seconds)
         self.assertFalse(thread.is_alive(), 'служба зависла на специальном файле')
         return result
+
+    def test_cursor_survives_equal_times_insert_and_delete(self) -> None:
+        ids = [f'{n:08d}-1111-4111-8111-111111111111' for n in range(57)]
+        for conversation in ids:
+            self.transcript(conversation, '/w', 1000)
+        first = self.responder.answer({'op': 'history'})
+        self.assertEqual(first.get('truncated'), 7)
+        self.assertEqual([item['id'] for item in first['history']], ids[:6:-1])
+        self.transcript(self.FIRST, '/w', 2000)
+        (self.claude / 'projects' / '-w' / (ids[7] + '.jsonl')).unlink()
+        request = {'op': 'history', 'cursor': first['nextCursor']}
+        last = self.responder.answer(request)
+        self.assertEqual([item['id'] for item in last['history']], ids[6::-1])
+        self.assertNotIn('nextCursor', last)
+        self.assertEqual(self.responder.answer(request), last)
+        self.assertNotIn('СЕКРЕТ', json.dumps(last, ensure_ascii=False))
+
+    def test_invalid_cursor_refused(self) -> None:
+        for value in (True, '1', '../x', None, '0' * 200):
+            self.assertFalse(self.responder.answer({'op': 'history', 'cursor': value})['ok'])
+
+    def test_skipped_page_advances(self) -> None:
+        for n in range(50):
+            self.transcript(f'{n:08d}-1111-4111-8111-111111111111', '/w', 2000)
+        for file in (self.claude / 'projects' / '-w').iterdir():
+            file.write_text('broken')
+        self.transcript(self.FIRST, '/w', 1000)
+        first = self.responder.answer({'op': 'history'})
+        self.assertEqual(first['skipped'], 50)
+        self.assertEqual(first['history'], [])
+        last = self.responder.answer({'op': 'history', 'cursor': first['nextCursor']})
+        self.assertEqual([item['id'] for item in last['history']], [self.FIRST])
 
     def test_links_out_of_storage_are_not_followed(self):
         outside = self.directory / 'outside'
@@ -1325,6 +1375,10 @@ class HistoryReviewTest(HistoryResponderTest):
         encoded = json.dumps(reply, ensure_ascii=False).encode()
         self.assertLessEqual(len(encoded), self.responder.REPLY_BUDGET)
         self.assertGreater(reply.get('truncated', 0), 0)
+        tail = self.responder.answer({'op': 'history', 'cursor': reply['nextCursor']})
+        ids = [item['id'] for item in reply['history'] + tail['history']]
+        self.assertEqual(len(ids), 50)
+        self.assertEqual(len(set(ids)), 50)
         self.assertNotIn(self.FIRST, [entry['id'] for entry in reply['history']])
         self.assertGreaterEqual(reply['skipped'], 1)
 

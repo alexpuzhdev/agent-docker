@@ -32,7 +32,7 @@ type streams struct {
 // managed — переменные, которыми CLI управляет при вызове manage.sh. Те, что
 // команда не задаёт, передаются пустыми: экспортированная в оболочке VM или
 // VCPU иначе незаметно изменила бы поведение цели.
-var managed = []string{"VM", "ARCHIVE", "ARCHIVE_KEY_FD", "VCPU", "RAM_MB", "DISK_GB", "REPO", "GIT_PROVIDER", "GIT_URL",
+var managed = []string{"VM", "HISTORY_CURSOR", "ARCHIVE", "ARCHIVE_KEY_FD", "VCPU", "RAM_MB", "DISK_GB", "REPO", "GIT_PROVIDER", "GIT_URL",
 	"GIT_WRITE", "GIT_WRITE_BRANCH", "GIT_READ_BRANCHES", "PROJECT", "RESUME", "LOG_TAIL", "LOG_SERVICE",
 	"LOG_FOLLOW", "DISK_KEEP", "GATEWAY_SNI_LOG", "GIT_TOKEN_FD", "PROXY_URL_FD", "CONVERSATION", "CONVERSATION_DIR", "SESSION_ID", "SESSION_TITLE"}
 

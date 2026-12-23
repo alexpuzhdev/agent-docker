@@ -27,6 +27,7 @@ var menuCommands = []menuCommand{
 	{name: "/sessions", summary: "сессии ВМ — то же, что Enter", vm: true},
 	{name: "/shell", summary: "обычная консоль ВМ", vm: true},
 	{name: "/claude", summary: "запустить Claude в ВМ", vm: true},
+	{name: "/chats", summary: "диалоги и черновики на всех ВМ (Tab)"},
 	{name: "/auth", summary: "вход Claude Code в ВМ", vm: true},
 	{name: "/orchestrator", summary: "профиль LiteLLM на хосте для всех ВМ"},
 	{name: "/new", summary: "создать ВМ"},
