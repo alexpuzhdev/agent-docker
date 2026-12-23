@@ -42,6 +42,8 @@ type teamJob struct {
 type teamState struct {
 	Members []worker
 	Jobs    []teamJob
+	Plans   []scenario
+	Active  *scenarioRun
 }
 
 type team struct {
@@ -114,6 +116,8 @@ func (ui teamUI) withTeam(action int) error {
 		return t.delegate()
 	case 3:
 		return t.history()
+	case 4:
+		return t.scenarios()
 	}
 	return errors.New("неизвестное действие команды")
 }
@@ -278,6 +282,10 @@ func (t *team) register(a assignment, id string) (map[string]any, error) {
 }
 
 func (t *team) dispatch(a assignment, id string) (teamJob, error) {
+	return t.startStage(a, id, nil)
+}
+
+func (t *team) startStage(a assignment, id string, run *scenarioRun) (teamJob, error) {
 	card, err := t.register(a, id)
 	if err != nil {
 		return teamJob{}, err
@@ -285,9 +293,14 @@ func (t *team) dispatch(a assignment, id string) (teamJob, error) {
 	job := teamJob{a.Worker, text(card, "task_id")}
 	ref := map[string]any{"task_id": job.Task}
 	pending := card["state"] == "awaiting_approval"
-	if !slices.Contains(t.state.Jobs, job) {
+	if !slices.Contains(t.state.Jobs, job) || run != nil {
 		next := t.state
-		next.Jobs = append([]teamJob{job}, next.Jobs[:min(len(next.Jobs), 99)]...)
+		if !slices.Contains(next.Jobs, job) {
+			next.Jobs = append([]teamJob{job}, next.Jobs[:min(len(next.Jobs), 99)]...)
+		}
+		if run != nil {
+			next.Active = run.record(job)
+		}
 		if err = t.save(next); err != nil {
 			if pending {
 				t.request(context.Background(), "reject", ref)
@@ -298,9 +311,22 @@ func (t *team) dispatch(a assignment, id string) (teamJob, error) {
 	if !pending {
 		return job, nil
 	}
-	err = t.confirm("Запустить? "+a.Worker.Name, fullCard(card))
+	rows := fullCard(card)
+	if run != nil && run.Work == "" {
+		rows = append(rows, run.Plan.summary(a.Instructions)...)
+	}
+	if run == nil || !run.automatic(a) {
+		err = t.confirm("Запустить? "+a.Worker.Name, rows)
+	}
 	if err == nil {
 		err = t.check(a)
+	}
+	if err == nil && run != nil && run.Work == "" && !run.Plan.Checkpoint {
+		next := t.state
+		confirmed := *next.Active
+		confirmed.Consent = confirmed.reviewConsent(reviewPrompt(a.Instructions))
+		next.Active = &confirmed
+		err = t.save(next)
 	}
 	if err != nil {
 		if _, rejectErr := t.request(context.Background(), "reject", ref); rejectErr != nil {
@@ -408,7 +434,8 @@ func (t *team) wait(ctx context.Context, jobs []teamJob) ([]map[string]any, erro
 				return nil, err
 			}
 			states[i] = status
-			if status["final"] != true && status["state"] != "needs_attention" && status["state"] != "awaiting_approval" && text(status, "attention") == "" {
+			if status["final"] != true && status["state"] != "needs_attention" &&
+				status["state"] != "awaiting_approval" && text(status, "attention") == "" {
 				done = false
 			}
 		}
@@ -424,26 +451,31 @@ func (t *team) wait(ctx context.Context, jobs []teamJob) ([]map[string]any, erro
 }
 
 func (t *team) watch(jobs []teamJob) error {
+	states, err := t.waitScreen(jobs)
+	if err != nil {
+		return err
+	}
+	var lines []string
+	for _, status := range states {
+		lines = append(lines, displayText(statusCard(status, true))...)
+	}
+	return t.pages("Результаты поручений", lines, false)
+}
+
+func (t *team) waitScreen(jobs []teamJob) ([]map[string]any, error) {
 	var lines []string
 	for _, job := range jobs {
 		lines = append(lines, job.Worker.Name+" / "+job.Task)
 	}
 	var states []map[string]any
 	err := runActivity(t.feed, t.console.output, func(line string) string {
-		return strings.Join(lines, "\r\n") + "\r\n" + line + "\r\nEsc выйти из ожидания. Продолжение в последних поручениях."
+		return strings.Join(lines, "\r\n") + "\r\n" + line + "\r\nEsc выйти из ожидания и сохранить этап."
 	}, true, []string{"Ожидание отчётов"}, func(ctx context.Context) error {
 		var err error
 		states, err = t.wait(ctx, jobs)
 		return err
 	})
-	if err != nil {
-		return err
-	}
-	lines = nil
-	for _, status := range states {
-		lines = append(lines, displayText(statusCard(status, true))...)
-	}
-	return t.pages("Результаты поручений", lines, false)
+	return states, err
 }
 
 func (t *team) history() error {
