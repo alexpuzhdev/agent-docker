@@ -19,7 +19,18 @@ if test -f "$FAKE_GIT_CONFIG"; then git=yes; fi
 printf 'git=%s %s\n' "$git" "$*" >> "$FAKE_DOCKER_LOG"
 case " $* " in
     *' ps -q '*|*' ps -a -q '*) echo fake-container ;;
-    *' exec '*) [[ $* == *AGENT_DOCKER_READY* ]] ;;
+    *' exec '*poweroff.py*) touch "$work/restarted" ;;
+    *' exec '*'/guest/console.log'*)
+        if [[ -z ${FAKE_FAILURE:-} ]]; then [[ $* == *AGENT_DOCKER_READY* ]]; exit; fi
+        line='Job for agent-docker-prepare.service failed because the control process exited with error code.'
+        if [[ $FAKE_FAILURE = healthy ]]; then line=$'AGENT_DOCKER_READY 2.1\n'"$line"; fi
+        if [[ $FAKE_FAILURE = retry && -e $work/restarted ]]; then line=AGENT_DOCKER_READY; fi
+        if [[ $FAKE_FAILURE = first && ! -e $work/booted ]]; then exit 1; fi
+        if [[ $* == *'tail -35'* ]]; then echo "$line"; exit; fi
+        probe=${!#}
+        printf '%s\n' "$line" | bash -c "${probe% /guest/console.log}"
+        ;;
+    *' up -d '*) touch "$work/booted" ;;
     *' inspect --format {{.Image}} '*) echo sha256:fake-gateway-image ;;
     *' image inspect sha256:fake-gateway-image '*) [[ -z ${FAKE_NO_GATEWAY_IMAGE:-} ]] ;;
     *' --read-branches /probe.json '*)
@@ -80,6 +91,22 @@ lacks() { ! has "$1"; }
 docker_line() { grep -F -- "$1" "$FAKE_DOCKER_LOG" | head -1; }
 token_read=fixture_read_token_0001
 token_write=fixture_write_token_0002
+
+printf '#!/bin/sh\necho waited >> "$work/retries"\n' > "$work/bin/sleep"
+chmod +x "$work/bin/sleep"
+FAKE_FAILURE=first run_no_tty vm-setup VM=vm-02
+check test "$status" -ne 0
+check has 'Подготовка vm-02 не завершилась'
+check test ! -e "$work/retries"
+FAKE_FAILURE=retry run_no_tty vm-setup VM=vm-02
+check test "$status" -eq 0
+check test -f "$work/restarted"
+check has 'vm-02 готов.'
+rm -f "$work/restarted"
+FAKE_FAILURE=healthy run_no_tty vm-setup VM=vm-02
+check test "$status" -eq 0
+check test ! -f "$work/restarted"
+rm -f "$work/bin/sleep"
 
 run_no_tty vm-setup VM=vm-02
 check test "$status" -eq 0
