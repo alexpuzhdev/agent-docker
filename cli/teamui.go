@@ -122,7 +122,7 @@ func (ui teamUI) pages(title string, body []string, confirm bool) error {
 func (ui teamUI) menu() error {
 	title := "Команда и провайдеры"
 	for {
-		choice, err := ui.pick(title, []string{"Провайдеры и модели", "Исполнители и права", "Делегировать", "Последние поручения"})
+		choice, err := ui.pick(title, []string{"Провайдеры и модели", "Исполнители и права", "Делегировать", "Последние поручения", "Сценарии"})
 		if errors.Is(err, errCanceled) {
 			return nil
 		}
