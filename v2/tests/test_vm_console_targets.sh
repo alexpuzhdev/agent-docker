@@ -285,6 +285,11 @@ check 'цель завершилась успешно' "$code" 0
 contains 'история читается через sessions.py' 'sessions.py history' "$work/docker.log"
 missing 'ВМ не поднималась' ' up ' "$work/docker.log"
 missing 'консоль не открывалась' 'console.py' "$work/docker.log"
+cursor=0000000001764000050:aaaaaaaa-1111-4111-8111-111111111111
+code=$(HISTORY_CURSOR="$cursor" target vm-sessions-history 1)
+check 'запрос следующей страницы успешен' "$code" 0
+contains 'отметка дошла до читателя' "sessions.py history $cursor" "$work/docker.log"
+missing 'переход по страницам не запускает гостя' ' up ' "$work/docker.log"
 code=$(target vm-sessions-history 0)
 check 'на остановленной ВМ цель отказала' "$code" 1
 

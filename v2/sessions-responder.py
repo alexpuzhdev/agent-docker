@@ -1,6 +1,6 @@
 """Гостевая служба канала сессий: отвечает списком живых сессий tmux.
 
-Служба намеренно бедна. Она принимает две операции — hello и sessions, —
+Служба принимает hello, sessions и history с необязательной отметкой cursor,
 выполняет только читающие команды tmux с фиксированным списком аргументов и
 никогда не запускает оболочку. Ни send-keys, ни kill-session, ни attach здесь
 нет: канал существует, чтобы смотреть, а не управлять, и работающий агент не
@@ -28,6 +28,7 @@ BufferedRandom, которому нужен seek, и на непозициони
 завершается, а перезапуск оставлен systemd: причина видна в journalctl.
 """
 
+import heapq
 import json
 import os
 import re
@@ -476,6 +477,41 @@ def transcript_name(descriptor, found, conversation, budget):
 
 
 class HistoryPage:
+    """Ограниченная выборка строго старше отметки предыдущей страницы."""
+
+    def __init__(self, cursor: str) -> None:
+        self.cursor = cursor
+        self.rows: list[tuple[int, str, str]] = []
+        self.remaining = 0
+
+    def offer(self, updated: int, conversation: str, folder: str) -> None:
+        if updated < 0 or (self.cursor and f'{updated:019d}:{conversation}' >= self.cursor):
+            return
+        heapq.heappush(self.rows, (updated, conversation, folder))
+        if len(self.rows) > HISTORY_LIMIT:
+            heapq.heappop(self.rows)
+            self.remaining += 1
+
+    @classmethod
+    def reply(cls, request: dict[str, object]) -> dict[str, object]:
+        cursor = request.get('cursor', '')
+        if not isinstance(cursor, str) or (cursor and not (
+            re.fullmatch(r'[0-9]{19}:', cursor[:20]) and CONVERSATION_ID.fullmatch(cursor[20:])
+        )):
+            return {'ok': False, 'api': API, 'error': 'bad-cursor'}
+        page = cls(cursor)
+        result = page.history()
+        if result is None:
+            return {'ok': False, 'api': API, 'error': 'history-unreadable'}
+        listed, skipped, known, truncated = result
+        reply: dict[str, object] = {
+            'ok': True, 'api': API, 'history': listed, 'skipped': skipped, 'liveKnown': known, 'cursor': cursor,
+        }
+        if truncated:
+            updated, conversation, _ = page.rows[len(listed) + skipped - 1]
+            reply.update(truncated=truncated, nextCursor=f'{updated:019d}:{conversation}')
+        return reply
+
     def history(self) -> tuple[list[dict[str, object]], int, bool, int] | None:
         """Метаданные разговоров из обычных файлов без перехода по ссылкам."""
         try:
@@ -484,10 +520,8 @@ class HistoryPage:
             return [], 0, running_conversations() is not None, 0
         except OSError:
             return None
-        found = []
         try:
-            folders = [entry.name for entry in os.scandir(projects)
-                       if entry.is_dir(follow_symlinks=False)]
+            folders = (entry.name for entry in os.scandir(projects) if entry.is_dir(follow_symlinks=False))
             for folder in folders:
                 try:
                     base = os.open(folder, OPEN_DIR, dir_fd=projects)
@@ -496,11 +530,11 @@ class HistoryPage:
                 try:
                     for entry in os.scandir(base):
                         conversation = entry.name[:-6] if entry.name.endswith('.jsonl') else ''
-                        if not CONVERSATION_ID.match(conversation) or \
+                        if not CONVERSATION_ID.fullmatch(conversation) or \
                                 not entry.is_file(follow_symlinks=False):
                             continue
                         updated = int(entry.stat(follow_symlinks=False).st_mtime)
-                        found.append((updated, conversation, folder))
+                        self.offer(updated, conversation, folder)
                 except OSError:
                     pass
                 finally:
@@ -508,15 +542,15 @@ class HistoryPage:
         except OSError:
             os.close(projects)
             return None
-        found.sort(reverse=True)
+        self.rows.sort(reverse=True)
         running = running_conversations()
         listed: list[dict[str, object]] = []
         skipped = 0
-        truncated = 0
-        size = 200
+        truncated = self.remaining
+        size = 384
         budget = [SCAN_BUDGET]
         try:
-            for updated, conversation, folder in found[:HISTORY_LIMIT]:
+            for updated, conversation, folder in self.rows:
                 if size > REPLY_BUDGET:
                     truncated += 1
                     continue
@@ -565,19 +599,7 @@ class HistoryPage:
 def answer(request):
     operation = request.get('op') if isinstance(request, dict) else None
     if operation == 'history':
-        # history — добавка в рамках api 1: служба прежней сборки отвечает на
-        # неё unknown-op, и хост показывает это как старый образ гостя.
-        found = HistoryPage().history()
-        if found is None:
-            return {'ok': False, 'api': API, 'error': 'history-unreadable'}
-        listed, skipped, known, truncated = found
-        reply = {'ok': True, 'api': API, 'history': listed, 'skipped': skipped,
-                 'liveKnown': known}
-        if truncated:
-            # Не уместившиеся в ответ записи считаются отдельно от
-            # пропущенных: они есть, но в этот ответ не вошли.
-            reply['truncated'] = truncated
-        return reply
+        return HistoryPage.reply(request)
     installed = version()
     if installed is None:
         return {'ok': False, 'api': API, 'error': 'no-tmux'}

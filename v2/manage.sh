@@ -1717,7 +1717,7 @@ while True:
         # статус и имя от пользователя, без содержимого. Читающая, как и
         # диагностика: на любом состоянии отвечает одной строкой JSON.
         vm_running || fail "$VM_NAME остановлена: история читается из запущенного гостя."
-        compose exec -T vm python3 /opt/agent-docker/sessions.py history
+        compose exec -T vm python3 /opt/agent-docker/sessions.py history "${HISTORY_CURSOR:-}"
         ;;
     vm-session-resume)
         configured

@@ -58,6 +58,10 @@ type Conversation struct {
 
 // History — отчёт об истории одного гостя.
 type History struct {
+	Cursor    string
+	Next      string
+	Paged     bool
+	Number    int
 	State     string
 	Hint      string
 	Detail    string
@@ -85,13 +89,15 @@ func parseHistory(output []byte) (*History, error) {
 		return nil, errors.New("история не получена: цель ничего не ответила")
 	}
 	var stored struct {
-		API       int    `json:"api"`
-		State     string `json:"state"`
-		Hint      string `json:"hint"`
-		Detail    string `json:"detail"`
-		LiveKnown bool   `json:"liveKnown"`
-		Skipped   int    `json:"skipped"`
-		Truncated int    `json:"truncated"`
+		API       int     `json:"api"`
+		State     string  `json:"state"`
+		Hint      string  `json:"hint"`
+		Detail    string  `json:"detail"`
+		LiveKnown bool    `json:"liveKnown"`
+		Skipped   int     `json:"skipped"`
+		Truncated int     `json:"truncated"`
+		Cursor    *string `json:"cursor"`
+		Next      string  `json:"nextCursor"`
 		History   []struct {
 			ID      string `json:"id"`
 			Cwd     string `json:"cwd"`
@@ -109,6 +115,15 @@ func parseHistory(output []byte) (*History, error) {
 	}
 	report := &History{State: liveField(stored.State), Hint: liveField(stored.Hint),
 		Detail: liveField(stored.Detail), LiveKnown: stored.LiveKnown}
+	if stored.Cursor != nil {
+		report.Cursor, report.Paged = *stored.Cursor, true
+	}
+	if (report.Cursor != "" && !validHistoryCursor(report.Cursor)) ||
+		(stored.Next != "" && (!report.Paged || !validHistoryCursor(stored.Next) ||
+			report.Cursor != "" && stored.Next >= report.Cursor || stored.Truncated <= 0)) {
+		return nil, errors.New("неверная отметка страницы истории")
+	}
+	report.Next = stored.Next
 	if stored.Skipped > 0 {
 		report.Skipped = stored.Skipped
 	}
@@ -143,13 +158,26 @@ func parseHistory(output []byte) (*History, error) {
 	return report, nil
 }
 
-// historyReport читает историю гостя. Отказ не выдаётся за пустую историю:
-// он остаётся своим состоянием, и живые сессии при этом видны как прежде.
-func historyReport(ctx context.Context, root, vm string) *History {
+func validHistoryCursor(s string) bool {
+	if len(s) != 56 || s[19] != ':' || !conversationID.MatchString(s[20:]) {
+		return false
+	}
+	for _, r := range s[:19] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func readHistoryPage(ctx context.Context, root, vm, cursor string) *History {
 	output, err := captureManageContext(ctx, root, "vm-sessions-history",
-		map[string]string{"VM": vm}, liveTimeout)
+		map[string]string{"VM": vm, "HISTORY_CURSOR": cursor}, liveTimeout)
 	report, parseErr := parseHistory(output)
-	if parseErr == nil {
+	if parseErr == nil && err == nil {
+		if (report.State == historyLoaded || report.State == historyEmpty) && report.Cursor != cursor {
+			return &History{State: historyNoReport, Detail: "гость не подтвердил страницу, обновите службу истории"}
+		}
 		return report
 	}
 	trouble := parseErr
@@ -313,11 +341,29 @@ func historyLine(vm VM) string {
 		}
 		text += "пропущено записей истории: " + strconv.Itoa(vm.History.Skipped)
 	}
-	if vm.History.Truncated > 0 {
+	if vm.History.Next != "" || vm.History.Number > 1 {
+		page := "Страница " + strconv.Itoa(max(vm.History.Number, 1))
+		if vm.History.Number > 1 {
+			page += " · влево к новым"
+		}
+		if vm.History.Next != "" {
+			page += " · вправо ещё " + strconv.Itoa(vm.History.Truncated)
+		}
+		if text != "" {
+			page += " · " + text
+		}
+		text = page
+	} else if vm.History.Truncated > 0 {
 		if text != "" {
 			text += "; "
 		}
 		text += "показаны не все: ещё " + strconv.Itoa(vm.History.Truncated) + " не уместились в ответ гостя"
+	}
+	if !vm.History.Paged && (len(vm.History.Entries) >= 50 || vm.History.Truncated > 0) {
+		if text != "" {
+			text += " · "
+		}
+		text += "Для всех страниц обновите службу гостя"
 	}
 	if !vm.History.LiveKnown && vm.History.State == historyLoaded {
 		if text != "" {

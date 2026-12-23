@@ -9,8 +9,7 @@
 Контракт канала (версия api = 1):
   запрос  — одна строка JSON, перевод строки в конце;
   ответ   — одна строка JSON, перевод строки в конце;
-  запросы — только {"op": "hello"} и {"op": "sessions"}, произвольных
-            команд в канале нет;
+  доступны hello, sessions и history с необязательной отметкой cursor.
   hello   — {"ok": true, "api": 1, "tmux": "3.5a" | null};
   sessions— {"ok": true, "api": 1, "sessions": [
               {"name": str, "created": int, "attached": bool, "command": str}]};
@@ -60,6 +59,7 @@ import re
 import socket
 import sys
 import time
+from typing import ClassVar, Protocol
 
 CONTROL_SOCKET = os.environ.get('AGENT_DOCKER_CONTROL_SOCK', '/guest/control.sock')
 # Пределы намеренно малы: список сессий одного гостя короткий, а всё, что
@@ -125,9 +125,20 @@ def expired(received):
     fail(6, 'Служба сессий не ответила: она не запущена или не смогла открыть порт.')
 
 
-class SessionChannel:
+class SessionTransport(Protocol):
     @staticmethod
-    def ask(operation: str) -> object:
+    def ask(operation: str | dict[str, str]) -> object: ...
+
+
+class SessionChannel(SessionTransport):
+    INCOMPLETE: ClassVar[dict[tuple[bool, bool], tuple[int, str]]] = {
+        (False, False): (6, 'Служба сессий не ответила: она не запущена или не смогла открыть порт.'),
+        (False, True): (5, 'Служба сессий ответила пустой строкой.'),
+        (True, False): (5, 'Ответ канала сессий оборвался без перевода строки.'),
+    }
+
+    @staticmethod
+    def ask(operation: str | dict[str, str]) -> object:
         """Один запрос и ответ с общим монотонным сроком для всех фрагментов."""
         if not os.path.exists(CONTROL_SOCKET):
             fail(3, 'Канал сессий не настроен: гость запущен без него. '
@@ -138,7 +149,8 @@ class SessionChannel:
             try:
                 channel.settimeout(max(deadline_at - time.monotonic(), 0.001))
                 channel.connect(CONTROL_SOCKET)
-                channel.sendall((json.dumps({'op': operation}) + '\n').encode())
+                request = {'op': operation} if isinstance(operation, str) else operation
+                channel.sendall((json.dumps(request) + '\n').encode())
                 while b'\n' not in chunks:
                     left = deadline_at - time.monotonic()
                     if left <= 0:
@@ -155,12 +167,9 @@ class SessionChannel:
             except OSError as error:
                 fail(3, f'Канал сессий недоступен: {error}')
         line, terminator, _ = bytes(chunks).partition(b'\n')
-        if not line.strip():
-            if not terminator:
-                fail(6, 'Служба сессий не ответила: она не запущена или не смогла открыть порт.')
-            fail(5, 'Служба сессий ответила пустой строкой.')
-        if not terminator:
-            fail(5, 'Ответ канала сессий оборвался без перевода строки.')
+        problem = SessionChannel.INCOMPLETE.get((bool(line.strip()), bool(terminator)))
+        if problem:
+            fail(*problem)
         try:
             return json.loads(line.decode('utf-8', 'strict'))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -346,6 +355,33 @@ def checked_history(entries):
 
 
 class HistoryRequest:
+    """Отсекает повтор первой страницы и некорректные отметки недоверенного гостя."""
+
+    def __init__(self, cursor: str, channel: SessionTransport) -> None:
+        self.channel = channel
+        if cursor and not self.valid(cursor):
+            fail(2, 'Некорректная отметка истории.')
+        self.cursor = cursor
+
+    @staticmethod
+    def valid(value: object) -> bool:
+        return isinstance(value, str) and bool(
+            re.fullmatch(r'[0-9]{19}:', value[:20]) and CONVERSATION_ID.fullmatch(value[20:])
+        )
+
+    def payload(self) -> dict[str, str]:
+        return {'op': 'history', 'cursor': self.cursor} if self.cursor else {'op': 'history'}
+
+    def pagination(self, reply: dict[str, object]) -> dict[str, str]:
+        if 'cursor' not in reply and self.cursor:
+            return {'state': 'unsupported', 'hint': 'Обновите службу истории в госте.'}
+        following = reply.get('nextCursor', '')
+        backward = isinstance(following, str) and (not self.cursor or following < self.cursor)
+        if reply.get('cursor', '') != self.cursor or (following != '' and not (self.valid(following) and backward)):
+            fail(5, 'Ответ не соответствует запрошенной странице истории.')
+        return {key: value for key, value in reply.items()
+                if key in ('cursor', 'nextCursor') and isinstance(value, str)}
+
     def history_report(self) -> dict[str, object]:
         """Возвращает состояние истории в том числе при отказе канала."""
         collected: dict[str, object] = {'api': API, 'history': [], 'liveKnown': False}
@@ -354,7 +390,7 @@ class HistoryRequest:
             collected['hint'] = HINTS['old-image']
             return collected
         try:
-            reply = SessionChannel.ask('history')
+            reply = self.channel.ask(self.payload())
         except Failure as failure:
             state = CODE_STATES.get(failure.code, 'broken')
             collected.update(state=state, hint=HINTS.get(state, ''), detail=failure.message)
@@ -369,7 +405,11 @@ class HistoryRequest:
             collected.update(state=state, hint=HISTORY_HINTS.get(state) or HINTS['broken'])
             return collected
         try:
+            paging = self.pagination(reply)
+            if 'state' in paging:
+                return {**collected, **paging}
             listed, dropped = checked_history(reply.get('history'))
+            collected.update(paging)
         except Failure as failure:
             collected.update(state='broken', hint=HINTS['broken'], detail=failure.message)
             return collected
@@ -383,7 +423,7 @@ class HistoryRequest:
             collected['truncated'] = truncated
         if dropped:
             collected['skipped'] = dropped
-        state = 'history' if listed else 'no-history'
+        state = 'history' if listed or collected.get('nextCursor') else 'no-history'
         collected.update(state=state, hint=HISTORY_HINTS[state])
         return collected
 
@@ -394,7 +434,8 @@ def main():
         fail(2, 'Канал принимает только sessions, hello, diagnose и history.')
     if operation == 'history':
         # Как и диагноз, отчёт об истории — успех при любом состоянии.
-        print(json.dumps(HistoryRequest().history_report(), ensure_ascii=False))
+        page = HistoryRequest(sys.argv[2] if len(sys.argv) > 2 else '', SessionChannel())
+        print(json.dumps(page.history_report(), ensure_ascii=False))
         return
     if operation == 'diagnose':
         # Диагноз поставлен — это успех, каким бы ни было состояние: показать
