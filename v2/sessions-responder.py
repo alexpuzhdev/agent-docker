@@ -475,97 +475,91 @@ def transcript_name(descriptor, found, conversation, budget):
     return recent or title
 
 
-def history():
-    """Последние разговоры гостя с явным статусом, без содержимого.
-
-    Возвращает (записи, пропущено, живость известна, не уместилось) или None,
-    если хранилище есть, но читать его нельзя (нет прав, ссылка вместо
-    каталога). Отсутствие каталога — это пустая история, а не отказ.
-    Читаются только обычные файлы в обычных каталогах хранилища: ссылки,
-    FIFO и устройства пропускаются и не блокируют службу.
-    """
-    try:
-        projects = storage('projects')
-    except Missing:
-        return [], 0, running_conversations() is not None, 0
-    except OSError:
-        return None
-    found = []
-    try:
-        folders = [entry.name for entry in os.scandir(projects)
-                   if entry.is_dir(follow_symlinks=False)]
-        for folder in folders:
-            try:
-                base = os.open(folder, OPEN_DIR, dir_fd=projects)
-            except OSError:
-                continue
-            try:
-                for entry in os.scandir(base):
-                    conversation = entry.name[:-6] if entry.name.endswith('.jsonl') else ''
-                    if not CONVERSATION_ID.match(conversation) or \
-                            not entry.is_file(follow_symlinks=False):
-                        continue
-                    updated = int(entry.stat(follow_symlinks=False).st_mtime)
-                    found.append((updated, conversation, folder))
-            except OSError:
-                pass
-            finally:
-                os.close(base)
-    except OSError:
-        os.close(projects)
-        return None
-    found.sort(reverse=True)
-    running = running_conversations()
-    listed = []
-    skipped = 0
-    truncated = 0
-    size = 200
-    budget = [SCAN_BUDGET]
-    try:
-        for updated, conversation, folder in found[:HISTORY_LIMIT]:
-            if size > REPLY_BUDGET:
-                truncated += 1
-                continue
-            try:
-                base = os.open(folder, OPEN_DIR, dir_fd=projects)
-            except OSError:
-                skipped += 1
-                continue
-            try:
-                opened = open_regular(base, conversation + '.jsonl')
-            finally:
-                os.close(base)
-            if opened is None:
-                skipped += 1
-                continue
-            descriptor, stat_result = opened
-            try:
-                cwd = transcript_cwd(descriptor, conversation)
-                name = transcript_name(descriptor, stat_result, conversation, budget) if cwd else ''
-            finally:
-                os.close(descriptor)
-            if cwd is None or len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT or \
-                    CONTROL_BYTES.search(cwd):
-                skipped += 1
-                continue
-            entry = {'id': conversation, 'cwd': cwd, 'updated': updated, 'name': name}
-            if running is not None and conversation in running:
-                entry['status'] = 'live'
-                entry['session'] = running[conversation]
-            elif running is not None:
-                entry['status'] = 'finished'
-            else:
-                entry['status'] = 'unknown'
-            cost = len(json.dumps(entry, ensure_ascii=False).encode()) + 2
-            if size + cost > REPLY_BUDGET:
-                truncated += 1
-                size = REPLY_BUDGET + 1
-                continue
-            size += cost
-            listed.append(entry)
-    finally:
-        os.close(projects)
-    return listed, skipped, running is not None, truncated
+class HistoryPage:
+    def history(self) -> tuple[list[dict[str, object]], int, bool, int] | None:
+        """Метаданные разговоров из обычных файлов без перехода по ссылкам."""
+        try:
+            projects = storage('projects')
+        except Missing:
+            return [], 0, running_conversations() is not None, 0
+        except OSError:
+            return None
+        found = []
+        try:
+            folders = [entry.name for entry in os.scandir(projects)
+                       if entry.is_dir(follow_symlinks=False)]
+            for folder in folders:
+                try:
+                    base = os.open(folder, OPEN_DIR, dir_fd=projects)
+                except OSError:
+                    continue
+                try:
+                    for entry in os.scandir(base):
+                        conversation = entry.name[:-6] if entry.name.endswith('.jsonl') else ''
+                        if not CONVERSATION_ID.match(conversation) or \
+                                not entry.is_file(follow_symlinks=False):
+                            continue
+                        updated = int(entry.stat(follow_symlinks=False).st_mtime)
+                        found.append((updated, conversation, folder))
+                except OSError:
+                    pass
+                finally:
+                    os.close(base)
+        except OSError:
+            os.close(projects)
+            return None
+        found.sort(reverse=True)
+        running = running_conversations()
+        listed: list[dict[str, object]] = []
+        skipped = 0
+        truncated = 0
+        size = 200
+        budget = [SCAN_BUDGET]
+        try:
+            for updated, conversation, folder in found[:HISTORY_LIMIT]:
+                if size > REPLY_BUDGET:
+                    truncated += 1
+                    continue
+                try:
+                    base = os.open(folder, OPEN_DIR, dir_fd=projects)
+                except OSError:
+                    skipped += 1
+                    continue
+                try:
+                    opened = open_regular(base, conversation + '.jsonl')
+                finally:
+                    os.close(base)
+                if opened is None:
+                    skipped += 1
+                    continue
+                descriptor, stat_result = opened
+                try:
+                    cwd = transcript_cwd(descriptor, conversation)
+                    name = transcript_name(descriptor, stat_result, conversation, budget) if cwd else ''
+                finally:
+                    os.close(descriptor)
+                if cwd is None or len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT or \
+                        CONTROL_BYTES.search(cwd):
+                    skipped += 1
+                    continue
+                entry = {'id': conversation, 'cwd': cwd, 'updated': updated, 'name': name}
+                if running is not None and conversation in running:
+                    entry['status'] = 'live'
+                    entry['session'] = running[conversation]
+                elif running is not None:
+                    entry['status'] = 'finished'
+                else:
+                    entry['status'] = 'unknown'
+                cost = len(json.dumps(entry, ensure_ascii=False).encode()) + 2
+                if size + cost > REPLY_BUDGET:
+                    truncated += 1
+                    size = REPLY_BUDGET + 1
+                    continue
+                size += cost
+                listed.append(entry)
+        finally:
+            os.close(projects)
+        return listed, skipped, running is not None, truncated
 
 
 def answer(request):
@@ -573,7 +567,7 @@ def answer(request):
     if operation == 'history':
         # history — добавка в рамках api 1: служба прежней сборки отвечает на
         # неё unknown-op, и хост показывает это как старый образ гостя.
-        found = history()
+        found = HistoryPage().history()
         if found is None:
             return {'ok': False, 'api': API, 'error': 'history-unreadable'}
         listed, skipped, known, truncated = found
