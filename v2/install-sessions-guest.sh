@@ -2,7 +2,8 @@
 # Узкая идемпотентная установка канала сессий на уже созданного гостя.
 #
 #   bash v2/install-sessions-guest.sh --check [--root DIR] [--with-direct]
-#   bash v2/install-sessions-guest.sh --install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks]
+#   bash v2/install-sessions-guest.sh --install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks] [--with-workspace]
+# --with-workspace обновляет гостевой клиент и подготовку инструментов при следующей загрузке.
 #
 # Ставит ровно пять файлов и больше ничего:
 #   /usr/local/lib/atrice/sessions-responder.py
@@ -69,8 +70,9 @@ root_given=''
 with_tmux=''
 with_direct=''
 with_tasks=''
+with_workspace=''
 usage() {
-    printf 'Использование: %s --check|--install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks]\n' \
+    printf 'Использование: %s --check|--install [--root DIR] [--with-tmux] [--with-direct] [--with-tasks] [--with-workspace]\n' \
         "${0##*/}" >&2
     exit 2
 }
@@ -82,6 +84,7 @@ while test $# -gt 0; do
         --with-tmux) with_tmux=1 ;;
         --with-direct) with_direct=1 ;;
         --with-tasks) with_tasks=1; with_direct=1 ;;
+        --with-workspace) with_workspace=1 ;;
         *) usage ;;
     esac
     shift
@@ -138,6 +141,12 @@ if test -n "$with_tasks"; then
         "$source_root/v2/task-hook.py|/usr/local/lib/atrice/task-hook.py|0755"
         "$source_root/v2/task-settings.json|/usr/local/lib/atrice/task-settings.json|0644"
         "$source_root/v2/atrice-tasks.tmpfiles.conf|/usr/lib/tmpfiles.d/atrice-tasks.conf|0644"
+    )
+fi
+if test -n "$with_workspace"; then
+    payload+=(
+        "$source_root/v2/guest-workspace.py|/usr/local/bin/atrice|0755"
+        "$source_root/v2/prepare-guest.sh|/usr/local/sbin/agent-docker-prepare|0755"
     )
 fi
 tmpfiles_config=/usr/lib/tmpfiles.d/atrice-sessions.conf

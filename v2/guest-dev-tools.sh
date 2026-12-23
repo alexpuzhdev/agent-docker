@@ -87,6 +87,10 @@ inspect() {
         done
         test -n "$known" || needed+=("$package")
     done
+    if ! test -r /usr/include/stdlib.h; then
+        printf 'нет      stdlib.h пакет libc6-dev\n'
+        needed+=(libc6-dev)
+    fi
 }
 
 inspect
