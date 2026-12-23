@@ -293,8 +293,16 @@ class FourProjectsEndToEnd(stand.ProjectsStand):
         rejected = self.settings('update', 'alpha', request={'taskBranch': 'master'}, check=False)
         self.assertNotEqual(rejected.returncode, 0)
         base = self.start_gateway()
+        help_text = self.workspace(base, 'capabilities', '--help').stdout
+        self.assertIn('feat/*', help_text)
+        self.assertIn('push=false', help_text)
+        summary = self.workspace(base, 'capabilities').stdout
+        self.assertIn('видны master, release/*, feat/*', summary)
+        self.assertIn('запись feat/*', summary)
+        self.assertIn('push закрыт', summary)
         raw = self.workspace(base, 'capabilities', '--json').stdout
         rows = json.loads(raw)['projects']
+        self.assertEqual(rows[0]['visible'], ['master', 'release/*', 'feat/*'])
         self.assertEqual([row['alias'] for row in rows], ['alpha', 'bravo'])
         self.assertEqual(rows[0]['taskBranch'], 'feat/demo')
         self.assertFalse(rows[0]['push'])

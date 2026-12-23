@@ -413,6 +413,7 @@ class Bridge:
 
 class DirectSessionTest(unittest.TestCase):
     def setUp(self):
+        self.terminals: set[int] = set()
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
@@ -486,21 +487,28 @@ class DirectSessionTest(unittest.TestCase):
             stub.chmod(0o755)
         return stub
 
-    def open_session(self, name, token='', *, mouse='app', resume=(), extra=None):
+    def open_session(
+        self, name: str, token: str = '', *, mouse: str = 'app', resume: tuple[str, ...] = (),
+        extra: dict[str, str] | None = None,
+    ) -> tuple[subprocess.Popen[bytes], int]:
         """Запускает хостовую половину на своём pty."""
         terminal, child = pty.openpty()
+        self.terminals.add(terminal)
+        self.addCleanup(self.close_terminal, terminal)
         self.resize(terminal, 40, 120)
         values = self.environment()
         values.update(extra or {})
         values['AGENT_DOCKER_CONSOLE_MOUSE'] = mouse
         if token:
             values['AGENT_DOCKER_SESSION_TOKEN'] = token
-        process = subprocess.Popen(
-            [sys.executable, '-E', '-s', str(HOST), 'open', '', name, *resume],
-            stdin=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=values)
-        os.close(child)
-        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        with os.fdopen(child, 'rb', buffering=0) as slave:
+            process = subprocess.Popen(
+                [sys.executable, '-E', '-s', str(HOST), 'open', '', name, *resume],
+                stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=values,
+            )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, timeout=5)
+        self.addCleanup(process.kill)
         return process, terminal
 
     def release(self, token):
@@ -580,11 +588,10 @@ class DirectSessionTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             return None
 
-    def close_terminal(self, terminal):
-        try:
+    def close_terminal(self, terminal: int) -> None:
+        if terminal in self.terminals:
+            self.terminals.remove(terminal)
             os.close(terminal)
-        except OSError:
-            pass
 
     def sessions(self):
         registry = self.state / 'sessions'
@@ -686,7 +693,6 @@ class DirectSessionTest(unittest.TestCase):
         ):
             with self.subTest(mouse=mouse):
                 process, terminal = self.open_session('claude-1111222233334444', mouse=mouse)
-                self.addCleanup(self.close_terminal, terminal)
                 try:
                     self.read_until(process, b'claude-1111222233334444]')
                     os.write(terminal, b'MOUSE')
@@ -1375,13 +1381,12 @@ class DirectSessionTest(unittest.TestCase):
         self.start_guest(timeout='30')
         name = 'claude-0111222233334444'
         process, terminal = self.open_session(name)
-        self.addCleanup(process.stdout.close)
         try:
             self.read_until(process, ('[создана %s]' % name).encode())
             process.kill()
             process.wait(timeout=5)
         finally:
-            os.close(terminal)
+            self.close_terminal(terminal)
 
         response = self.ask(request or {'api': 1, 'op': 'ping'}, timeout=6, preceding=preceding)
         self.assertIs(response.get('ok'), True, response)
@@ -1447,7 +1452,7 @@ class DirectSessionTest(unittest.TestCase):
         # Хостовый терминал закрыт без Ctrl+]: keepalive прекращается.
         process.kill()
         process.wait(timeout=10)
-        os.close(terminal)
+        self.close_terminal(terminal)
         self.assertTrue(self.wait_gone(
             lambda: 'hup %s' % name in (self.state / 'client.log').read_text(), 15))
         self.assertEqual(self.sessions(), [name])

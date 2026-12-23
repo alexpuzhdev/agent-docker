@@ -1383,18 +1383,27 @@ open_console() {
         -e AGENT_DOCKER_CONSOLE_MOUSE="${MOUSE:-app}" vm \
         python3 /opt/agent-docker/console.py "$1" "${PROJECT:-}" "${RESUME:-}"
 }
+preparation_ready() {
+    compose exec -T vm sh -c 'grep -aFq AGENT_DOCKER_READY /guest/console.log' >/dev/null 2>&1
+}
+preparation_failed() {
+    compose exec -T vm sh -c 'grep -aEq "установка отменена|agent-docker-prepare[.]service: Failed|Job for agent-docker-prepare[.]service failed|AGENT_DOCKER_PREPARE_FAILED" /guest/console.log' >/dev/null 2>&1
+}
 wait_ready() {
     local attempt
-    for attempt in $(seq 1 150); do
+    for attempt in $(seq 1 600); do
         if test -z "$(compose ps -q vm)"; then
             compose logs --tail 25 vm >&2 || true
             fail "$VM_NAME остановилась при загрузке."
         fi
-        if compose exec -T vm sh -c 'grep -aFq AGENT_DOCKER_READY /guest/console.log' >/dev/null 2>&1; then
+        if preparation_ready; then
             printf '%s готов.\n' "$VM_NAME"
             return
         fi
-        if compose exec -T vm sh -c 'grep -aEq "установка отменена|agent-docker-prepare.service: Failed" /guest/console.log' >/dev/null 2>&1; then
+        if preparation_failed; then
+            break
+        fi
+        if (( attempt == 150 )) && ! compose exec -T vm grep -aFq AGENT_DOCKER_INSTALLING /guest/console.log; then
             break
         fi
         sleep 2
@@ -1430,7 +1439,7 @@ setup() {
     build_image
     if test -n "${REPO:-}"; then setup_git; fi
     prepare_base
-    if vm_running && compose exec -T vm sh -c 'grep -aFq "agent-docker-prepare.service: Failed" /guest/console.log'; then
+    if vm_running && ! preparation_ready && preparation_failed; then
         stop_guest
     fi
     start_guest

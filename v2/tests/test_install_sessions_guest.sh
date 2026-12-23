@@ -291,6 +291,12 @@ run_direct --check --root "$tasks" --with-tasks
 named 'проверка с поручениями довольна' test "$status" -eq 0
 run_direct --check --root "$with" --with-tasks
 named 'без поручений проверка с флагом отказывает' test "$status" -eq 1
+run_direct --install --root "$tasks" --with-tasks --with-workspace
+named 'обновление рабочего окружения прошло' test "$status" -eq 0
+named 'клиент проектов совпадает с релизом' cmp "$source_root/v2/guest-workspace.py" "$tasks/usr/local/bin/atrice"
+named 'подготовка инструментов обновлена' cmp "$source_root/v2/prepare-guest.sh" "$tasks/usr/local/sbin/agent-docker-prepare"
+run_direct --check --root "$tasks" --with-tasks --with-workspace
+named 'проверка рабочего окружения после обновления' test "$status" -eq 0
 
 printf '=== Итог: неудачных проверок %s ===\n' "$failures"
 test "$failures" -eq 0
