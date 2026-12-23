@@ -6,7 +6,7 @@ import "errors"
 var errFlagRoot = errors.New("--root требует путь к каталогу agent-docker")
 
 // version печатается по atrice version и попадает в заголовок меню.
-const version = "0.1.6"
+const version = "0.1.7"
 
 // helpText — единственная справка CLI: она же показывается при ошибке разбора.
 const helpText = `atrice — управление изолированными окружениями agent-docker.
