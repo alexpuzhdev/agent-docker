@@ -25,11 +25,12 @@ const (
 	// orchestratorProjects — проекты в ВМ, разрешённые чату.
 	orchestratorProjects
 	orchestratorCancel
+	orchestratorTeam
 )
 
 var orchestratorFields = []orchestratorField{orchestratorURL, orchestratorModel, orchestratorCA, orchestratorKey,
 	orchestratorCheck, orchestratorProbe, orchestratorSave, orchestratorClear, orchestratorProjects,
-	orchestratorCancel}
+	orchestratorCancel, orchestratorTeam}
 
 // formProbe — кнопка «Пробный запрос». События формы Git общие; новое
 // объявлено здесь, чтобы не менять файлы чужих форм.
@@ -37,6 +38,7 @@ const formProbe = formClear + 1
 
 // formProjects — кнопка «Проекты в ВМ».
 const formProjects = formClear + 2
+const formTeam = formClear + 3
 
 // orchestratorForm — форма профиля. Новый ключ живёт только здесь и только
 // до сохранения или проверки; на экран выводится лишь признак, что он введён.
@@ -157,6 +159,8 @@ func (form orchestratorForm) confirm() (orchestratorForm, formEvent) {
 		return form, formClear
 	case orchestratorProjects:
 		return form, formProjects
+	case orchestratorTeam:
+		return form, formTeam
 	case orchestratorCancel:
 		return form, formCancel
 	}
@@ -263,6 +267,21 @@ func orchestratorScreen(root string, console streams) error {
 			if err := projectsScreen(root, view.feed, console); err != nil {
 				return err
 			}
+		case formTeam:
+			if view.form.key.text() != "" || view.form.profile(view.saved) != view.saved {
+				view.notice = colors.bad("Сохраните изменения профиля или отмените их перед входом в команду.")
+				continue
+			}
+			ui := teamUI{root: root, store: view.store, feed: view.feed, console: console}
+			if err := ui.menu(); err != nil {
+				return err
+			}
+			view.saved, view.keyState, err = view.store.load()
+			if err != nil {
+				view.notice = colors.bad(clean(err.Error()))
+			}
+			view.form = newOrchestratorForm(view.saved)
+			view.form.focus = orchestratorTeam
 		case formClear:
 			if view.keyState == keyMissing {
 				view.notice = "Сохранённого ключа нет."
@@ -338,7 +357,7 @@ func checkOrchestrator(view orchestratorView, console streams, probe bool) orche
 			view.notice = colors.bad("Нет ключа: введите ключ LiteLLM для проверки.")
 			return view
 		}
-		saved, err := view.store.readKey()
+		saved, err := view.store.keyFor(form.profile(view.saved))
 		if err != nil {
 			view.notice = colors.bad("Сохранённый ключ не прочитан: " + clean(err.Error()))
 			return view
@@ -418,7 +437,7 @@ func orchestratorHint(view orchestratorView, field orchestratorField) string {
 		return "необязательно: путь на хосте к PEM корпоративного CA; TLS проверяется всегда"
 	case orchestratorKey:
 		if view.keyState != keyMissing {
-			return "ввод скрыт; пусто — оставить сохранённый ключ, новый — заменить его"
+			return "ввод скрыт. Для другого адреса или CA введите новый ключ"
 		}
 		return "ввод скрыт; ключ хранится только на хосте в файле с правами 0600"
 	}
@@ -499,7 +518,8 @@ func renderOrchestratorScreen(view orchestratorView, width, height int) string {
 		field orchestratorField
 		label string
 	}{{orchestratorCheck, "Проверить ключ и модель"}, {orchestratorProbe, "Пробный запрос"}, {orchestratorSave, "Сохранить"},
-		{orchestratorClear, "Удалить ключ"}, {orchestratorProjects, "Проекты в ВМ"}, {orchestratorCancel, "Отмена"}}
+		{orchestratorClear, "Удалить ключ"}, {orchestratorProjects, "Проекты в ВМ"}, {orchestratorCancel, "Отмена"},
+		{orchestratorTeam, "Команда и провайдеры"}}
 	// Кнопки двумя рядами — действия с моделью и действия с профилем, а в
 	// узком окне по одной в строке: кнопка в фокусе не уходит за край.
 	var rows []string
@@ -513,7 +533,7 @@ func renderOrchestratorScreen(view orchestratorView, width, height int) string {
 			rows = append(rows, truncate(text, width))
 			continue
 		}
-		if button.field == orchestratorSave && row != "" {
+		if row != "" && (button.field == orchestratorSave || visibleWidth(row)+visibleWidth(text) > width) {
 			rows = append(rows, truncate(row, width))
 			row = ""
 		}
