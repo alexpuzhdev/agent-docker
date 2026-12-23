@@ -27,7 +27,7 @@ func (chat *menuChat) load(root string) {
 	profile, state, err := store.load()
 	problem := chatProfileProblem(profile, state, err)
 	if problem == "" && chat.view.session != nil && profile == chat.profile {
-		if key, err := store.readKey(); err == nil && key == chat.view.session.connection.key {
+		if key, err := store.keyFor(profile); err == nil && key == chat.view.session.connection.key {
 			if tools := chat.view.session.tools; tools.available() {
 				go func() {
 					reply, err := tools.bridge.request(context.Background(), "grants", nil)
@@ -48,7 +48,7 @@ func (chat *menuChat) focus() {
 		return
 	}
 	if chat.view.session == nil {
-		key, err := newOrchestratorStore(chat.root).readKey()
+		key, err := newOrchestratorStore(chat.root).keyFor(chat.profile)
 		if err != nil {
 			chat.problem = "Не удалось прочитать ключ. Откройте /orchestrator."
 			return
