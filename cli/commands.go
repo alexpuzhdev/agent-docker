@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -67,6 +68,11 @@ func parseArgs(args []string) (action, error) {
 		return parseSetup(rest)
 	case "up", "start":
 		return parseUp(rest)
+	case "export", "import":
+		if len(rest) != 2 || !validName(rest[0]) || !filepath.IsAbs(rest[1]) {
+			return action{}, errors.New("укажите VM и абсолютный путь к архиву")
+		}
+		return action{kind: kindManage, vm: rest[0], target: "vm-" + name, environment: map[string]string{"VM": rest[0], "ARCHIVE": rest[1]}}, nil
 	case "update-services":
 		return simple(rest, "vm-update-services", name)
 	case "stop":

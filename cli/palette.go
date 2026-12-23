@@ -30,6 +30,7 @@ var menuCommands = []menuCommand{
 	{name: "/auth", summary: "вход Claude Code в ВМ", vm: true},
 	{name: "/orchestrator", summary: "профиль LiteLLM на хосте для всех ВМ"},
 	{name: "/new", summary: "создать ВМ"},
+	{name: "/import", summary: "восстановить ВМ из зашифрованного архива"},
 	{name: "/refresh", summary: "обновить статусы"},
 	{name: "/help", summary: "клавиши и команды"},
 	{name: "/quit", summary: "выйти"},
