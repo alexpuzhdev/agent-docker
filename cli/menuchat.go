@@ -127,14 +127,14 @@ func (chat *menuChat) frame(vms []VM, cursor, width, height int, notice string, 
 		if chat.problem != "" {
 			return menu(height-1) + "\r\n" + truncate(colors.muted(chat.problem), width)
 		}
-		title := "Чат · " + plainText(chat.profile.Model)
-		hint := "Вниз с последней ВМ для перехода в чат"
+		title := "  Чат · " + plainText(chat.profile.Model)
+		hint := "Вниз с последней ВМ: выбрать чат"
 		if len(vms) == 0 {
-			hint = "Вниз для перехода в чат"
+			hint = "Вниз: выбрать чат"
 		}
-		preview := "› Введите поручение"
+		preview := ""
 		if draft := chat.view.input.text(); draft != "" {
-			preview = "› " + plainText(draft)
+			preview = "Черновик: " + plainText(draft)
 		}
 		switch {
 		case chat.done != nil || chat.submitOnOpen:
@@ -155,7 +155,12 @@ func (chat *menuChat) frame(vms []VM, cursor, width, height int, notice string, 
 		if height < 10 {
 			return menu(height-1) + "\r\n" + truncate(colors.muted("Чат · "+hint), width)
 		}
-		heading := truncate(colors.accent(title)+"   "+colors.muted(hint), width)
+		heading := truncate(colors.muted(title), width)
+		if preview == "" {
+			preview = "  " + hint
+		} else {
+			heading = truncate(colors.muted("  Вниз: выбрать чат · "+plainText(chat.profile.Model)), width)
+		}
 		return strings.Join([]string{menu(height - 3), "", heading, truncate(colors.muted(preview), width)}, "\r\n")
 	}
 	view := &chat.view

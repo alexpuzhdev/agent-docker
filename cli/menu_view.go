@@ -342,6 +342,9 @@ func renderSessionsFrame(vm VM, cursor int, highlight bool, notice string, width
 	}
 	bottom = append(bottom, "")
 	for _, hint := range sessionHints {
+		if item, ok := selectedItem(sessionItems(vm), cursor); ok && item.status() == statusOffline && vm.Live.directWorks() {
+			hint = "Enter возобновить разговор в новой сессии   / действия   Esc назад"
+		}
 		bottom = append(bottom, truncate(colors.muted(hint), width))
 	}
 	bottom = append(bottom, truncate(notice, width))

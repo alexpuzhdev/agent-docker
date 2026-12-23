@@ -174,7 +174,7 @@ func control(symbol rune) bool {
 	return symbol < 0x20 || symbol == 0x7f || (symbol >= 0x80 && symbol <= 0x9f) || symbol == 0xfeff
 }
 
-// visibleWidth считает ширину строки в символах, пропуская управляющие
+// visibleWidth считает ширину строки в ячейках, пропуская управляющие
 // последовательности: от них на экране ничего не видно.
 func visibleWidth(text string) int {
 	width, escape := 0, false
@@ -187,7 +187,7 @@ func visibleWidth(text string) int {
 		case symbol == 27:
 			escape = true
 		default:
-			width++
+			width += cellWidth(symbol)
 		}
 	}
 	return width
@@ -214,11 +214,11 @@ func truncate(text string, width int) string {
 			builder.WriteRune(symbol)
 			continue
 		}
-		if visible >= width-1 {
+		if visible+cellWidth(symbol) > width-1 {
 			break
 		}
 		builder.WriteRune(symbol)
-		visible++
+		visible += cellWidth(symbol)
 	}
 	if width > 0 {
 		builder.WriteString("…")

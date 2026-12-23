@@ -96,7 +96,7 @@ func TestConsoleChatEditorAndHistory(t *testing.T) {
 		t.Fatal(screen)
 	}
 	rows := strings.Split(screen, "\r\n")
-	if len(rows) != 18 || !strings.Contains(rows[14], "первая строка") || !strings.Contains(rows[15], "вторая строка") || !strings.Contains(rows[17], "test-model") || chat.view.cursorLine != 16 {
+	if len(rows) != 18 || !strings.Contains(rows[14], "первая строка") || !strings.Contains(rows[15], "вторая строка") || !strings.Contains(rows[17], "test-model") || chat.view.cursorLine != 15 {
 		t.Fatal(screen, chat.view.cursorLine)
 	}
 	key("\t")
@@ -147,7 +147,32 @@ func TestChatEditorWrapsWordsAndKeepsCursor(t *testing.T) {
 	}
 	view.input.cursor = len([]rune("Нужно проверить "))
 	view.editor("› ", 22, 24)
-	if view.cursorLine != 22 || view.cursorColumn != 2 {
+	if view.cursorLine != 21 || view.cursorColumn != 2 {
 		t.Fatal(view.cursorLine, view.cursorColumn)
+	}
+}
+
+func TestChatFocusAndPhysicalCursor(t *testing.T) {
+	chat := menuChat{view: chatView{model: "test-model", session: newChatSession(modelConnection{}), input: line{}.replace("первая\n末尾")}}
+	preview := chat.frame(nil, 0, 38, 12, "", commandPrompt{})
+	if !strings.Contains(preview, "Вниз") || strings.Contains(preview, "› ") {
+		t.Error("приглашение ввода при выборе ВМ", preview)
+	}
+	chat.focused = true
+	for _, size := range [][2]int{{38, 12}, {80, 24}, {25, 7}} {
+		screen := chat.frame(nil, 0, size[0], size[1], "", commandPrompt{})
+		rows := strings.Split(screen, "\r\n")
+		if !strings.Contains(rows[chat.view.cursorLine], "末尾") || chat.view.cursorColumn != 6 || !strings.Contains(screen, "Чат выбран") {
+			t.Errorf("курсор %q в строке %q, ожидается поле ввода и выбранный чат", chat.view.cursorPosition(), rows[chat.view.cursorLine])
+		}
+	}
+}
+
+func TestChatWideModelFitsScreen(t *testing.T) {
+	view := chatView{model: strings.Repeat("宽", 16), session: newChatSession(modelConnection{})}
+	for _, row := range strings.Split(view.render(23, 10), "\r\n") {
+		if chatWidth(row) > 23 {
+			t.Errorf("перенос за правую границу: %s", row)
+		}
 	}
 }
