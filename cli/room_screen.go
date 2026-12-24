@@ -14,13 +14,11 @@ import (
 
 func (chat *inlineDialog) team(feed *keyFeed, console streams) error {
 	store := orchestratorStore{dir: filepath.Join(stateRoot(chat.root), ".discussions")}
-	release, err := store.lock()
-	if err != nil {
+	if err := store.ensureDir(); err != nil {
 		return err
 	}
-	defer release()
 	screen := roomScreen{teamUI: teamUI{root: chat.root, feed: feed, console: console, store: store}, chat: chat}
-	if err = screen.selectRoom(); err != nil {
+	if err := screen.selectRoom(); err != nil {
 		return err
 	}
 	return screen.menu()
@@ -72,6 +70,11 @@ func (screen *roomScreen) timeline() error {
 }
 
 func (screen *roomScreen) check(indices []int) error {
+	return screen.checkContext(context.Background(), indices)
+}
+
+func (screen *roomScreen) checkContext(parent context.Context, indices []int) error {
+	checked := map[string]bool{}
 	for _, i := range indices {
 		member := screen.room.Members[i]
 		guest, release, err := screen.target(member)
@@ -82,8 +85,9 @@ func (screen *roomScreen) check(indices []int) error {
 		if member.Pending != nil || guest.record.Turn != "" {
 			return errors.New(screen.label(i) + " · сначала завершите ход")
 		}
-		if len(indices) > 1 {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		if len(indices) > 1 && !checked[member.VM] {
+			checked[member.VM] = true
+			ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 			history := readHistoryPage(ctx, screen.root, member.VM, "")
 			cancel()
 			if history == nil || history.State != historyLoaded && history.State != historyEmpty {
