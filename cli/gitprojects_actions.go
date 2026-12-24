@@ -23,7 +23,12 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			choiceItem{"Заменить фрагмент", "скрыть текст во всей истории одного проекта", "replace"},
 			choiceItem{"Рабочая папка", "группа проектов и ветка задачи для worktree", "workspace"},
 			choiceItem{"PR, MR и CI", "проверить открытый запрос и последний запуск для ветки", "review"})
-	} else if view.vm.Git != nil {
+	} else if gitProjectsEnabled(view.vm.Dir) {
+		items = append(items,
+			choiceItem{"Запустить в фоне", "подключить зеркало и запустить обмен снимками для всей ВМ", "handoff"},
+			choiceItem{"Остановить фон", "остановить обработчик Git для всей ВМ", "background-stop"})
+	}
+	if len(view.list.Projects) == 0 && view.vm.Git != nil {
 		items = append(items, choiceItem{"Перенести прежнее зеркало", "сохранить адрес project.git и историю", "migrate"})
 	}
 	owner, err := gitChatOwner(view.vm.Dir)
@@ -54,7 +59,7 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	}
 	switch action.target {
 	case "chat-revoke":
-		return (chatGitMenu{teamUI{root: screen.call.root, feed: feed, console: console}, screen.call, owner}).open(true)
+		return (chatGitMenu{teamUI{root: screen.call.root, feed: feed, console: console}, screen.call, owner}).open(nil)
 	case "workspace":
 		return screen.workspace(feed, project)
 	case "review":
@@ -72,6 +77,9 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	call.limit = 30 * time.Minute
 	return screen.execute(feed, title, func(ctx context.Context) error {
 		switch action.target {
+		case "handoff":
+			_, err := call.manage(ctx, "vm-chat-snapshot", []string{"connect"}, nil, nil, nil)
+			return err
 		case "remove":
 			return call.remove(ctx, project.Alias)
 		case "sync":

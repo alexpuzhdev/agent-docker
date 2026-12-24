@@ -40,6 +40,15 @@ func (chat *inlineDialog) review(feed *keyFeed, console streams) error {
 		return err
 	}
 	ui := teamUI{root: chat.root, feed: feed, console: console}
+	if gitProjectsEnabled(chat.dir) {
+		owner, err := gitChatOwner(chat.dir)
+		if err != nil {
+			return err
+		}
+		if owner == "" {
+			return chat.sharedReview(ui)
+		}
+	}
 	s := forgeScreen{teamUI: ui, chat: chat}
 	if err := s.selectReview(); err != nil {
 		return err
@@ -226,4 +235,33 @@ func (s *forgeScreen) open() error {
 		}
 		return s.send(view, strings.Join(lines, "\n"))
 	}
+}
+
+func (chat *inlineDialog) sharedReview(ui teamUI) error {
+	screen := newGitProjectsScreen(menuLauncher{root: chat.root, console: ui.console}, VM{Name: chat.guest})
+	list, err := screen.call.list(context.Background())
+	if err != nil {
+		return err
+	}
+	var choices []string
+	var projects []gitProject
+	for _, project := range list.Projects {
+		if project.Served {
+			choices = append(choices, project.Alias+" · "+project.Repository)
+			projects = append(projects, project)
+		}
+	}
+	if len(choices) == 0 {
+		return errors.New("нет доступных проектов для проверки PR или MR")
+	}
+	title := "Общий Git · PR, MR и CI · только просмотр"
+	index, err := ui.pick(title, choices)
+	if err != nil {
+		return err
+	}
+	result, err := screen.review(ui.feed, projects[index])
+	if err != nil || result == "" {
+		return err
+	}
+	return ui.pages(title, displayText(result), false)
 }
