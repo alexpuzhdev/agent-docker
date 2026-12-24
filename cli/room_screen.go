@@ -281,6 +281,19 @@ func (screen *roomScreen) control() error {
 				return err
 			}
 		}
+		if pending.Planned {
+			p := screen.room.Plan
+			if p == nil {
+				return errors.New("план не найден")
+			}
+			fresh, err := screen.collect(*p, p.Snapshot != "")
+			if err != nil {
+				return err
+			}
+			if p.Snapshot != "" && p.Base != "text" && fresh[0].Revision != p.Snapshot {
+				return errors.New("снимок устарел")
+			}
+		}
 		return screen.dispatch(targets, "send")
 	}
 	return errors.New("состояние неизвестно. Проверьте ВМ, повторная отправка заблокирована")
@@ -288,7 +301,7 @@ func (screen *roomScreen) control() error {
 
 func (screen *roomScreen) menu() error {
 	for {
-		labels := []string{"Общая лента", "Написать", "Поделиться полями Kaiten", "Проверить все ответы", "Действие для одного участника"}
+		labels := []string{"Общая лента", "Написать", "Поделиться полями Kaiten", "Проверить все ответы", "Действие для одного участника", "План и решения"}
 		for i := range screen.room.Members {
 			labels = append(labels, screen.label(i))
 		}
@@ -307,8 +320,10 @@ func (screen *roomScreen) menu() error {
 			}
 		case 4:
 			err = screen.control()
+		case 5:
+			err = screen.planMenu()
 		default:
-			err = screen.pages(screen.label(i-5), []string{"Диалог " + screen.room.Members[i-5].Conversation, "Черновик", plainText(screen.room.Members[i-5].Draft)}, false)
+			err = screen.pages(screen.label(i-6), []string{"Диалог " + screen.room.Members[i-6].Conversation, "Черновик", plainText(screen.room.Members[i-6].Draft)}, false)
 		}
 		if err != nil && err != errCanceled {
 			return err
