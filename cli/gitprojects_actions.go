@@ -26,6 +26,13 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	} else if view.vm.Git != nil {
 		items = append(items, choiceItem{"Перенести прежнее зеркало", "сохранить адрес project.git и историю", "migrate"})
 	}
+	owner, err := gitChatOwner(view.vm.Dir)
+	if err != nil {
+		return "", err
+	}
+	if owner != "" {
+		items = append(items, choiceItem{"Отозвать доступ чата", shortID(owner) + " · даже на выключенной ВМ", "chat-revoke"})
+	}
 	console := screen.launcher.console
 	index, err := (choiceScreen{title: view.title(), items: items}).choose(feed, console)
 	if err != nil || index < 0 {
@@ -46,6 +53,8 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 		project = view.list.Projects[selected]
 	}
 	switch action.target {
+	case "chat-revoke":
+		return (chatGitMenu{teamUI{root: screen.call.root, feed: feed, console: console}, screen.call, owner}).open(true)
 	case "workspace":
 		return screen.workspace(feed, project)
 	case "review":

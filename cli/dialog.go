@@ -155,6 +155,13 @@ func (chat *inlineDialog) history() {
 func digestPrompt(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
 
 func (chat *inlineDialog) send() error {
+	owner, err := gitChatOwner(chat.dir)
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != chat.id {
+		return errors.New("ВМ закреплена за другим диалогом Git")
+	}
 	text := chat.view.input.text()
 	if strings.TrimSpace(text) == "" {
 		return errors.New("пустое сообщение")

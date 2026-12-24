@@ -64,7 +64,7 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 	}
 	cmd, arg, _ := strings.Cut(text, " ")
 	switch cmd {
-	case "/kaiten", "/help", "/details", "/retry", "/stop", "/search":
+	case "/git", "/kaiten", "/help", "/details", "/retry", "/stop", "/search":
 	default:
 		return errors.New("нет такой команды · /help")
 	}
@@ -72,6 +72,8 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 		return err
 	}
 	switch cmd {
+	case "/git":
+		return chat.git(feed, console)
 	case "/kaiten":
 		return chat.link(feed, console)
 	case "/details":
@@ -98,7 +100,7 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 func (chat *inlineDialog) body(width int) []string {
 	var body []string
 	if chat.help {
-		return wrapText([]string{"Enter или Ctrl+S отправить", "Alt+Enter новая строка", "Вверх и вниз история ввода", "Ctrl+F поиск · Esc закрыть", "Tab или /details детали", "/kaiten карточка", "/retry проверить ответ", "/stop прервать", "/help или Esc закрыть справку"}, width)
+		return wrapText([]string{"Enter или Ctrl+S отправить", "Alt+Enter новая строка", "Вверх и вниз история ввода", "Ctrl+F поиск · Esc закрыть", "Tab или /details детали", "/git репозитории и ветки", "/kaiten карточка", "/retry проверить ответ", "/stop прервать", "/help или Esc закрыть справку"}, width)
 	}
 	for _, msg := range chat.messages {
 		if chat.query != "" && !strings.Contains(strings.ToLower(msg.Text), chat.query) {
