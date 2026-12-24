@@ -40,3 +40,21 @@ func (channel Channel) Exchange(parent context.Context, req Request) Reply {
 	}
 	return reply
 }
+
+func (result Reply) Partial() string {
+	if result.State == "running" {
+		return result.Text
+	}
+	return ""
+}
+
+func (channel Channel) Poll(ctx context.Context, req Request) <-chan Reply {
+	result := make(chan Reply, 1)
+	go func() {
+		defer close(result)
+		req.Action = "status"
+		req.Prompt, req.Ticket = "", ""
+		result <- channel.Exchange(ctx, req)
+	}()
+	return result
+}

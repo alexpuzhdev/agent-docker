@@ -36,6 +36,8 @@ type inlineDialog struct {
 	reply            dialogReply
 	view             chatView
 	scroll           int
+	query            string
+	help, searching  bool
 }
 
 var turnPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -217,10 +219,16 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 		if err := chat.save(""); err != nil {
 			return err
 		}
-		chat.view.input = line{}
+		chat.view.input = chat.view.input.remember(text)
 		chat.messages = append(chat.messages, dialogMessage{Role: "user", Text: text})
 	}
 	if reply.State == "permission" || reply.State == "running" {
+		if chat.record.Digest != "" {
+			// После подтверждения доставки даже совпадающий текст уже относится к следующему ходу.
+			record := chat.record
+			record.Digest = ""
+			return chat.store(record)
+		}
 		return nil
 	}
 	if chat.record.Mode == "new" && reply.State != "failed" {
@@ -242,5 +250,6 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 		chat.notice = "Ход прерван"
 	}
 	chat.scroll = 0
+	chat.blocked = ""
 	return chat.store(dialogRecord{Card: chat.record.Card})
 }

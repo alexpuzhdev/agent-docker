@@ -52,7 +52,7 @@ func TestWorkspaceDraftsStayWithGuestAndConversation(t *testing.T) {
 		return output.String()
 	}
 	down := "\x1b[B"
-	first := run("/", "chats\r", down, "\r", "первый", "\r", "\t", down, "\r", "второй", "\r", "\x1b")
+	first := run("/", "chats\r", down, "\r", "первый", "\x1b", "\t", down, "\r", "второй", "\x1b", "\x1b")
 	if !strings.Contains(first, "vm-02") || !strings.Contains(first, "Черновик сохранён") {
 		t.Fatalf("вторая ВМ не выбрана:\n%s", first)
 	}
