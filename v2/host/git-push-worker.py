@@ -114,6 +114,8 @@ class PushRequest(socketserver.StreamRequestHandler):
     def run_job(self, command: list[str]) -> int:
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
+            # Docker Compose проверяет том под тем же лимитом адресного пространства, что и Git.
+            env={**os.environ, 'MALLOC_ARENA_MAX': '2', 'GOMAXPROCS': '2'},
             preexec_fn=self.limit_job,
         ) as process:
             self.server.track(process.pid, True)
