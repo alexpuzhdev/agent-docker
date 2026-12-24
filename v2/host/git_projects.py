@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict
+from typing import Any, TypedDict
 from urllib.parse import urlsplit
 
 # Соседний модуль аудита. Пакетный импорт (from v2.host import git_projects)
@@ -57,8 +57,12 @@ from urllib.parse import urlsplit
 # git_audit не импортирует каталог проектов.
 try:
     from . import git_audit
+    from .chat_contracts import Catalog, Claims
+    from .chat_grants import ChatGrants
 except ImportError:
     import git_audit
+    from chat_contracts import Catalog, Claims
+    from chat_grants import ChatGrants
 
 V2 = Path(__file__).resolve().parents[1]
 GUEST_BASE = 'http://git.agent-docker.test'
@@ -247,6 +251,8 @@ class Project:
                 raise SettingsRefused('Алиас не должен повторять провайдера, сервер, владельца или имя репозитория.')
 
     def guest_access(self) -> dict[str, object]:
+        if 'chatRefs' in self.settings:
+            return ChatGrants.access(self.settings)
         config = MirrorEngine.module().parse_config(self.settings)
         rules = config['rules']
         read = list(rules.read) if rules else list(config['readBranches'])
@@ -378,7 +384,7 @@ class TrustAnchor:
         return text if text.endswith('\n') else text + '\n'
 
 
-class WriteClaims:
+class WriteClaims(Claims):
     """Ветка upstream открыта для записи не более чем в одном проекте на всём хосте.
 
     Отдельного реестра нет: источник истины — каталоги проектов и прежние
@@ -407,7 +413,7 @@ class WriteClaims:
             legacy = other / 'git' / 'repository.json'
             try:
                 if catalog.is_file():
-                    projects = ProjectCatalog(other).load()
+                    projects = ProjectCatalog(other).active()
                     targets = [target for project in projects for target in project.write_targets()]
                 elif legacy.is_file():
                     targets = Project('0' * 16, Project.LEGACY_ALIAS, json.loads(legacy.read_text())).write_targets()
@@ -544,7 +550,7 @@ class ProjectReplacements:
         return json.dumps(rules, ensure_ascii=False)
 
 
-class ProjectCatalog:
+class ProjectCatalog(Catalog):
     """Проекты одной ВМ: хранение, проверки, хранилища и манифест для шлюза."""
 
     LIMIT = 16
@@ -562,6 +568,7 @@ class ProjectCatalog:
         self.lock_path = self.private / 'projects.lock'
         self.manifest_path = self.public / 'projects.json'
         self.disabled_flag = self.private / 'projects-disabled'
+        self.chat_file = self.private / 'chat.json'
 
     # Хранение.
 
@@ -581,7 +588,52 @@ class ProjectCatalog:
 
     def save(self, projects: list[Project]) -> None:
         self.check(projects)
-        AtomicFile.write_json(self.path, {'version': self.VERSION, **CredentialProfiles.encode(projects)})
+        dedicated = {'dedicated': True} if self.chat_file.exists() else {}
+        AtomicFile.write_json(self.path, {'version': self.VERSION, **dedicated, **CredentialProfiles.encode(projects)})
+
+    def chat(self) -> dict[str, Any]:
+        if not self.chat_file.exists():
+            if self.path.is_file() and json.loads(self.path.read_text()).get('dedicated'):
+                raise SettingsRefused('Не удалось проверить владельца Git. Доступ закрыт.')
+            return {}
+        info = self.vm_state.stat()
+        state = json.loads(self.chat_file.read_text())
+        if state['directory'] != [info.st_dev, info.st_ino]:
+            raise SettingsRefused('Экземпляр ВМ изменился. Настройте доступ на чистой ВМ.')
+        return state
+
+    def fingerprint(self, project: Project) -> str:
+        return ChatGrants.digest([project.saved(), self.content_digest(project.settings, project.store)])
+
+    def active(self, projects: list[Project] | None = None, state: dict[str, Any] | None = None) -> list[Project]:
+        if projects is None:
+            projects = self.load()
+        if state is None:
+            state = self.chat()
+        if not state:
+            return projects
+        assigned = []
+        for project in projects:
+            grant = state['grants'].get(project.store)
+            if grant and grant['profile'] == self.fingerprint(project):
+                settings = ChatGrants.settings(project.settings, grant)
+                self.check_scope(project, grant)
+                assigned.append(Project(project.store, grant['alias'], settings))
+        self.check(assigned)
+        return assigned
+
+    @staticmethod
+    def check_scope(project: Project, grant: dict[str, Any]) -> None:
+        engine = MirrorEngine.module()
+        config = engine.parse_config(project.settings)
+        rules = config['rules'] or engine.BranchRules(tuple(config['readBranches'].values()),
+                                                     (config['branch'],) if config['branch'] else ())
+        for writing, names in ((True, grant['write']), (False, grant['read'])):
+            if not all(rules.allows(name, writing=writing) for name in names):
+                raise SettingsRefused('Ветка не разрешена профилем. Укажите точное имя из доступных веток.')
+        if not ChatGrants.PROJECT.fullmatch(grant['alias']):
+            raise SettingsRefused('Повреждено назначение Git.')
+        MirrorEngine.validate(ChatGrants.settings(project.settings, grant))
 
     def check(self, projects: list[Project]) -> None:
         if len(projects) > self.LIMIT:
@@ -662,7 +714,7 @@ class ProjectCatalog:
             yield projects
             self.check(projects)
             with WriteClaims(self.vm_state).locked():
-                WriteClaims(self.vm_state).check(projects)
+                WriteClaims(self.vm_state).check(self.active(projects))
                 for project in projects:
                     self.store_private(project.store).mkdir(parents=True, exist_ok=True)
                     self.store_public(project.store).mkdir(parents=True, exist_ok=True)
@@ -895,7 +947,9 @@ class ProjectCatalog:
 
     def materialize(self, store: str) -> Path:
         """Записывает настройку хранилища для движка. Вызывается под блокировкой хранилища."""
-        project = self.project_of_store(store)
+        project = next((item for item in self.active() if item.store == store), None)
+        if project is None:
+            raise SettingsRefused('У проекта нет действующего назначения.')
         path = self.store_private(store) / 'repository.json'
         AtomicFile.write_json(path, project.settings)
         return path
@@ -947,9 +1001,9 @@ class ProjectCatalog:
         """Проект, его состояние, выдаётся ли он гостю и разрешена ли запись."""
         rows = []
         enabled = not self.disabled_flag.exists()
-        for project in self.load():
+        for project in self.active():
             status = StoreStatus.load(self.status_path(project.store))
-            served = (status.serves and enabled
+            served = (status.serves and enabled and (status.state == 'ok' or 'chatRefs' not in project.settings)
                       and status.view_digest == self.content_digest(project.settings, project.store)
                       and self.published_view(project.store) is not None)
             rows.append((project, status, served, served and status.state == 'ok' and project.writable))
@@ -973,11 +1027,12 @@ class ProjectCatalog:
         """Вызывается под блокировкой каталога. Манифест заменяется атомарно:
         шлюз видит либо прежний, либо новый набор алиасов целиком."""
         projects: dict[str, dict[str, object]] = {}
-        stores: set[str] = set()
+        stores = {item.store for item in self.load()}
         for project, _, served, writable in self.entries():
-            stores.add(project.store)
             if served:
                 projects[project.alias] = {'store': project.store, 'write': writable, 'access': project.guest_access()}
+                if 'chatRefs' in project.settings:
+                    projects[project.alias]['dedicated'] = True
         AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
         self.collect_garbage(stores)
 
@@ -1021,8 +1076,13 @@ class ProjectCatalog:
 
     def listing(self) -> dict[str, object]:
         rows = []
-        for project, status, served, writable in self.entries():
-            rows.append({**project.summary(), 'state': status.state, 'served': served, 'writeOpen': writable,
+        assigned = {item.store: (item, status, served, writable)
+                    for item, status, served, writable in self.entries()}
+        for profile in self.load():
+            project, status, served, writable = assigned.get(profile.store, (profile, StoreStatus(), False, False))
+            assignment = {'dedicated': True, 'assignment': project.alias if served else ''}
+            rows.append({**profile.summary(), **(assignment if self.chat_file.exists() else {}),
+                         'state': status.state, 'served': served, 'writeOpen': writable,
                          'lastSuccess': status.last_success or None, 'lastAttempt': status.last_attempt or None,
                          'reason': status.reason or None,
                          'replacementCount': ProjectReplacements.count(self.store_private(project.store)),
@@ -1394,7 +1454,7 @@ class ProjectCommand:
         elif command == 'status':
             print(catalog.status_text(arguments.writer_running))
         elif command == 'stores':
-            projects = catalog.load()
+            projects = catalog.active()
             if arguments.alias:
                 projects = [catalog.find(projects, arguments.alias)]
             for project in projects:
@@ -1406,7 +1466,7 @@ class ProjectCommand:
         elif command == 'publish':
             catalog.publish()
         elif command == 'store-of':
-            print(catalog.store_of(arguments.alias))
+            print(catalog.find(catalog.active(), arguments.alias).store)
         elif command == 'authorize-receive':
             catalog.authorize_receive(arguments.store, arguments.alias)
         elif command == 'visual':

@@ -78,7 +78,7 @@ function readManifest(publishedRoot) {
             typeof entry.store !== 'string' || !storePattern.test(entry.store) || typeof entry.write !== 'boolean') {
             throw new Error('Некорректный манифест проектов.');
         }
-        projects.set(alias, { store: entry.store, write: entry.write, access: entry.access });
+        projects.set(alias, { store: entry.store, write: entry.write, access: entry.access, dedicated: entry.dedicated === true });
     }
     return projects;
 }
@@ -92,7 +92,7 @@ function publishedTarget(publishedRoot, alias) {
     }
     const entry = projects.get(alias);
     if (!entry) return undefined;
-    return { root: path.join(publishedRoot, 'projects', entry.store), write: entry.write, project: alias };
+    return { root: path.join(publishedRoot, 'projects', entry.store), write: entry.write, project: alias, dedicated: entry.dedicated };
 }
 
 // Имя ветки upstream: тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
@@ -200,11 +200,11 @@ function publishedGeneration(root) {
     }
 }
 
-async function publishAvailable(socketPath) {
+async function publishAvailable(socketPath, probe = 'ping') {
     if (!socketPath) return false;
     return new Promise(resolve => {
         const client = net.createConnection(socketPath);
-        const timer = setTimeout(() => finish(false), 1000);
+        const timer = setTimeout(() => finish(false), probe === 'ping' ? 1000 : 20000);
         function finish(ready) {
             clearTimeout(timer);
             client.destroy();
@@ -218,7 +218,7 @@ async function publishAvailable(socketPath) {
         });
         client.once('error', () => finish(false));
         client.once('close', () => finish(false));
-        client.once('connect', () => client.write('ping\n'));
+        client.once('connect', () => client.write(probe + '\n'));
     }).catch(() => false);
 }
 
@@ -323,6 +323,18 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
         if (outgoing.destroyed || incoming.socket?.destroyed) return;
         if (!location) return outgoing.writeHead(incoming.method === 'GET' ? 502 : 409).end();
 
+        if (target?.dedicated) {
+            if (!await publishAvailable(publishSocket, 'access ' + target.project + ' ' + location)) {
+                return outgoing.writeHead(403).end();
+            }
+            try {
+                const current = publishedTarget(publishedRoot, route.alias);
+                if (!current?.dedicated || current.root !== storeRoot || (writing && !current.write) ||
+                    publishedGeneration(storeRoot) !== location) return outgoing.writeHead(409).end();
+            } catch {
+                return outgoing.writeHead(503).end();
+            }
+        }
         const view = location;
         let pushHome;
         if (storeRoot && writing && incoming.method === 'POST') {
@@ -405,7 +417,7 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     };
 }
 
-const capabilities = ['--host-publication', '--host-write', '--host-projects', '--host-branches'];
+const capabilities = ['--host-publication', '--host-write', '--host-projects', '--host-branches', '--host-chat'];
 if (require.main === module && !capabilities.includes(process.argv[2])) {
     try {
         const settings = process.argv[2] === '--settings';

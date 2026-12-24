@@ -49,7 +49,8 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sys.argv[-1],
 """)
 
     def request(self, action: str, prompt: str = '', **params: Any) -> dict[str, Any]:
-        message = dict(op='chat', action=action, conversation=self.dialog, turn=self.turn,
+        operation = 'git-isolation' if action in ('git-initial', 'git-check') else 'chat'
+        message = dict(op=operation, action=action, conversation=self.dialog, turn=self.turn,
                        cwd=str(self.guest.project), not_after=time.time() + 12, **params)
         data = prompt.encode()
         if data:
@@ -76,6 +77,15 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sys.argv[-1],
             for owner, text in [(self.dialog, 'история'), (str(uuid4()), 'чужой текст')]
         ]
         (directory / (self.dialog + '.jsonl')).write_text(''.join(json.dumps(item) + '\n' for item in records))
+
+    def test_git_isolation_refuses_existing_clone_and_foreign_history(self) -> None:
+        self.assertEqual(self.request('git-initial'), {'state': 'isolated'})
+        (self.guest.home / '.git').mkdir()
+        self.assertFalse(self.request('git-initial')['ok'])
+        self.assertEqual(self.request('git-check'), {'state': 'isolated'})
+        self.history()
+        self.dialog = str(uuid4())
+        self.assertFalse(self.request('git-check')['ok'])
 
     def test_stream_is_visible_before_final_result(self) -> None:
         self.request('new', 'stream')
