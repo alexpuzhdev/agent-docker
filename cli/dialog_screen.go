@@ -99,11 +99,14 @@ func (chat *inlineDialog) permission(feed *keyFeed, console streams) error {
 func (chat *inlineDialog) link(feed *keyFeed, console streams) error {
 	items := []choiceItem{{"Выбрать карточку", "из разрешённого списка", "choose"}}
 	if chat.record.Card.ID != "" {
-		items = append(items, choiceItem{"Открепить", chat.record.Card.ID, "detach"})
+		items = append(items, choiceItem{"Открепить", chat.record.Card.ID, "detach"}, choiceItem{"Сводка в Kaiten", "Черновик и подтверждение комментария", "summary"})
 	}
 	index, err := choiceScreen{title: "Kaiten · " + chat.guest + " · " + shortID(chat.id), header: []string{"Только на хосте. Агент не получит карточку."}, items: items}.choose(feed, console)
 	if err != nil || index < 0 {
 		return err
+	}
+	if index == 2 {
+		return chat.summary(feed, console)
 	}
 	record := chat.record
 	if index == 1 {
