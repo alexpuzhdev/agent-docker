@@ -22,6 +22,7 @@ type Member struct {
 
 type Delivery struct {
 	Turn, Prompt, Scope, State, Ticket string
+	Planned                            bool
 	CardDigest                         string
 }
 
@@ -32,6 +33,7 @@ type Entry struct {
 }
 
 type Room struct {
+	Plan      *Plan
 	ID, Title string
 	Members   []Member
 	Entries   []Entry
@@ -66,8 +68,20 @@ func (room *Room) append(index int, state, text string) {
 }
 
 func (room *Room) Prepare(targets []int, text, scope string) error {
-	if len(targets) == 0 || strings.TrimSpace(text) == "" || len(text) > 16384 || scope == "" {
-		return errors.New("проверьте получателей и текст сообщения до 16 КиБ")
+	jobs := map[int]string{}
+	for _, i := range targets {
+		jobs[i] = text
+	}
+	return room.prepare(targets, jobs, scope)
+}
+func (room *Room) prepare(targets []int, jobs map[int]string, scope string) error {
+	if len(targets) == 0 || scope == "" {
+		return errors.New("выберите получателей")
+	}
+	for _, text := range jobs {
+		if strings.TrimSpace(text) == "" || len(text) > 16384 {
+			return errors.New("нужно сообщение до 16 КиБ")
+		}
 	}
 	batch := make(map[int]string)
 	for _, i := range targets {
@@ -82,9 +96,9 @@ func (room *Room) Prepare(targets []int, text, scope string) error {
 	}
 	for _, i := range targets {
 		m := &room.Members[i]
-		m.Pending = &Delivery{Turn: batch[i], Prompt: text, Scope: scope, State: "prepared"}
+		m.Pending = &Delivery{Turn: batch[i], Prompt: jobs[i], Scope: scope, State: "prepared"}
 		m.Draft = ""
-		room.append(i, "user", text)
+		room.append(i, "user", jobs[i])
 	}
 	return nil
 }

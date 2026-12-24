@@ -104,17 +104,86 @@ class ChatExchange:
             preview.seek(0)
             return preview.read().decode()
 
-    def decide(self, action: str, token: str, owner: str) -> None:
-        if self.catalog.chat().get('owner') != owner:
-            raise SettingsRefused('Изменился владелец назначения.')
+    def pending_change(self) -> dict[str, Any]:
         request = json.loads(self.pending.read_text())
         if request['alias'] != self.alias:
             raise SettingsRefused('Изменилось назначение.')
-        revision = ChatGrants.digest(request)
+        return request
+
+    def preview(self, detail: str) -> dict[str, Any]:
+        if detail in ('baseline', 'solution'):
+            return self.solution(detail == 'solution')
+        request = self.pending_change()
+        return {'branch': request['branch'], 'diff': request['diff'], 'revision': ChatGrants.digest(request),
+                'commit': request['new']}
+
+    def solution(self, include_patch: bool) -> dict[str, Any]:
+        generation = self.catalog.published_view(self.store)
+        if not generation:
+            raise SettingsRefused('Нет активного зеркала.')
+        settings = self.verify(generation, include_patch)
+        tips = self.upstream(settings)
+        config = self.engine.parse_config(settings)
+        base = settings['baseBranch']
+        identity = [config['provider'], config['origin'], config['repository'], base, tips[base]['upstream']]
+        clean = tips[base]['clean']
+        tree = self.engine.output(self.engine.CLEAN, 'rev-parse', clean + '^{tree}')
+        result: dict[str, Any] = {'base': ChatGrants.digest({'source': identity, 'tree': tree}),
+                  'profile': ChatGrants.digest(settings), 'generation': generation}
+        if include_patch:
+            result.update(self.patch(settings, generation, clean))
+        return result
+
+    def limited_diff(self, repo: Path, limit: int, *args: str) -> bytes:
+        with tempfile.TemporaryFile() as preview:
+            subprocess.run(['git', '-C', str(repo), 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+                            '--no-renames', *args, '--'], stdout=preview, stderr=subprocess.DEVNULL,
+                           timeout=30, check=True, env=self.engine.clean_env())
+            if preview.tell() > limit:
+                raise SettingsRefused('Размер изменений превышает предел передачи.')
+            preview.seek(0)
+            return preview.read(limit)
+
+    def patch(self, settings: dict[str, Any], generation: str, base: str) -> dict[str, Any]:
+        request = self.pending_change()
+        with self.pack.open('rb') as stream:
+            digest = self.digest(stream)
+        if (request['settings'] != ChatGrants.digest(settings)
+                or request['generation'] != generation or request['digest'] != digest):
+            raise SettingsRefused('Пакет или назначение изменилось.')
+        new = request['new']
+        with tempfile.TemporaryDirectory(dir=self.private) as scratch:
+            repo = Path(scratch) / 'solution.git'
+            self.engine.HostPush.import_pack(repo, self.pack)
+            self.engine.git(repo, 'merge-base', '--is-ancestor', base, new)
+            self.engine.HostPush.audit(repo, base, new)
+            changes = self.limited_diff(repo, 32768, '--name-only', '-z', base, new)
+            files = changes.decode().strip('\0').split('\0')
+            if not changes or not all(path.isprintable() for path in files):
+                raise SettingsRefused('Не удалось проверить список файлов.')
+            patch = self.limited_diff(repo, 98304, base, new)
+            if b'Binary files ' in patch:
+                raise SettingsRefused('Для проверки нужен текстовый дифф до 96 КиБ.')
+            rows = [line for line in patch.decode().split('\n') if not line.startswith('index ')]
+            clean = '\n'.join(rows)
+            raw = os.environ.get('GIT_HOST_AUDIT_RULES')
+            rules = self.engine.AuditRules.load(json.loads(Path(raw).read_text()) if raw else {}, settings)
+            exposed = '\n'.join([*files, clean])
+            if (rules.strict().matches(exposed)
+                    or re.search(r'://|[\w.-]+@[\w.-]+|(?:/home|/root|/Users)/|[0-9a-f]{40}', exposed)
+                    or any(name in exposed for name in settings['chatRefs'] if name != 'main')):
+                raise SettingsRefused('Дифф содержит закрытые сведения. Передача запрещена.')
+            return {'revision': ChatGrants.digest(request), 'files': files, 'diff': clean,
+                    'branch': settings['chatRefs'][request['branch']]}
+
+    def decide(self, action: str, token: str, owner: str) -> None:
+        if self.catalog.chat().get('owner') != owner:
+            raise SettingsRefused('Изменился владелец назначения.')
         if action == 'show':
-            print(json.dumps({'branch': request['branch'], 'diff': request['diff'], 'revision': revision,
-                              'commit': request['new']}))
+            print(json.dumps(self.preview(token)))
             return
+        request = self.pending_change()
+        revision = ChatGrants.digest(request)
         if token != revision:
             raise SettingsRefused('Изменился запрос публикации.')
         if action == 'approve':

@@ -1429,7 +1429,7 @@ chat_exchange() (
     private="$VM_STATE/git-host-private/projects/$store"
     exec 9>"$private/publish.lock"
     flock 9
-    if [[ $action != decline && $action != show ]]; then
+    if [[ $action != decline && ( $action != show || -n ${1:-} ) ]]; then
         volume=$(chat_volume) || fail 'ВМ недоступна.'
     fi
     if test -f "$private/filter-rules.json"; then filter="$private/filter-rules.json"; fi
