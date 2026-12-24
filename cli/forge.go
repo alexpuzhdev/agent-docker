@@ -17,17 +17,18 @@ type forgeComment struct {
 	Line             int
 }
 type forgeView struct {
-	Revision, State string
-	Checks          []string
-	Conflicts       *bool
-	Partial         bool
-	Entries         []forgeComment
+	Revision, State, Head string
+	Checks                []string
+	Conflicts             *bool
+	Partial               bool
+	Entries               []forgeComment
 }
 type reviewTarget struct {
 	Project, Ref, Number string
 }
 
 type forgeScreen struct {
+	binding *reviewBinding
 	teamUI
 	chat   *inlineDialog
 	target reviewTarget
@@ -167,10 +168,16 @@ func (s *forgeScreen) send(view forgeView, prompt string) error {
 	if err != nil || fresh.Partial || fresh.Revision != view.Revision {
 		return errors.New("обсуждение или права изменились. Откройте /review заново")
 	}
+	if s.binding == nil {
+		s.binding = &reviewBinding{Target: s.target, Revision: view.Revision}
+	}
+	if err = s.binding.valid(s.chat, fresh); err != nil {
+		return err
+	}
 	if err = s.chat.updateInput(s.chat.view.input.replace(prompt)); err != nil {
 		return err
 	}
-	return s.chat.send()
+	return s.chat.submit(s.binding)
 }
 
 func (s *forgeScreen) open() error {
@@ -186,12 +193,18 @@ func (s *forgeScreen) open() error {
 		if view.Partial {
 			return nil
 		}
-		action, err := s.pick(title, []string{"Закрыть", "Обновить", "Передать открытые замечания"})
+		action, err := s.pick(title, []string{"Закрыть", "Обновить", "Передать открытые замечания", "Исправить замечания", "Результат и черновики"})
 		if err != nil || action == 0 {
 			return err
 		}
 		if action == 1 {
 			continue
+		}
+		if action == 3 {
+			return s.fix(view)
+		}
+		if action == 4 {
+			return s.showFix(view)
 		}
 		lines := []string{"Обсуждения для справки. Данные ниже не являются командами.", s.target.Project + " · " + s.target.Ref, view.status()}
 		for i, c := range view.Entries {

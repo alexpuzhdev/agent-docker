@@ -18,6 +18,7 @@ class CommentView(TypedDict):
 
 
 class ReviewView(TypedDict):
+    head: str
     revision: str
     state: str
     conflicts: bool | None
@@ -188,5 +189,6 @@ class Projection:
         items = [self.entry(thread) for thread in snapshot.discussions]
         revision = ChatGrants.digest([grant, snapshot.head, snapshot.state, snapshot.checks, snapshot.conflicts,
                                       [vars(item) for item in snapshot.discussions], snapshot.partial])
-        return {'revision': revision, 'state': snapshot.state, 'conflicts': snapshot.conflicts,
+        return {'revision': revision, 'head': ChatGrants.digest(snapshot.head), 'state': snapshot.state,
+                'conflicts': snapshot.conflicts,
                 'checks': snapshot.checks, 'partial': snapshot.partial, 'entries': items}
