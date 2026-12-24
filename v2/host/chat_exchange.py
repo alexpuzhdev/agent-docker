@@ -104,17 +104,25 @@ class ChatExchange:
             preview.seek(0)
             return preview.read().decode()
 
-    def decide(self, action: str, token: str, owner: str) -> None:
-        if self.catalog.chat().get('owner') != owner:
-            raise SettingsRefused('Изменился владелец назначения.')
+    def pending_change(self) -> dict[str, Any]:
         request = json.loads(self.pending.read_text())
         if request['alias'] != self.alias:
             raise SettingsRefused('Изменилось назначение.')
-        revision = ChatGrants.digest(request)
+        return request
+
+    def preview(self) -> dict[str, Any]:
+        request = self.pending_change()
+        return {'branch': request['branch'], 'diff': request['diff'], 'revision': ChatGrants.digest(request),
+                'commit': request['new']}
+
+    def decide(self, action: str, token: str, owner: str) -> None:
+        if self.catalog.chat().get('owner') != owner:
+            raise SettingsRefused('Изменился владелец назначения.')
         if action == 'show':
-            print(json.dumps({'branch': request['branch'], 'diff': request['diff'], 'revision': revision,
-                              'commit': request['new']}))
+            print(json.dumps(self.preview()))
             return
+        request = self.pending_change()
+        revision = ChatGrants.digest(request)
         if token != revision:
             raise SettingsRefused('Изменился запрос публикации.')
         if action == 'approve':
