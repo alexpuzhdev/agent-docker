@@ -42,6 +42,9 @@ func (chat *inlineDialog) frame(width, height int) string {
 	footer = append(footer, box...)
 	footer = append(footer, chatRule(width, ""), truncate(help, width))
 	rows := []string{colors.accent(truncate(title, width))}
+	if height >= 12 && width >= 32 {
+		rows = append(rows, colors.muted(truncate("Ctrl+T /team /git /review /kaiten", width)))
+	}
 	room := max(0, height-len(rows)-len(footer))
 	body := chat.body(width)
 	chat.scroll = min(chat.scroll, max(0, len(body)-room))
@@ -213,6 +216,12 @@ func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) 
 		chat.searching = true
 		chat.query = ""
 		return false, nil
+	case chatToolsKey:
+		tool, err := chooseChatTool(chat.guest, feed, console)
+		if err != nil || tool == "" {
+			return false, err
+		}
+		return false, chat.runTool(tool, "", feed, console)
 	case keyTab:
 		chat.view.details = !chat.view.details
 		return false, nil
@@ -244,6 +253,10 @@ func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) 
 }
 
 func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console streams, instance os.FileInfo, fresh bool) (string, error) {
+	return openDialogTool(root, vm, item, feed, console, instance, fresh, "")
+}
+
+func openDialogTool(root string, vm VM, item sessionItem, feed *keyFeed, console streams, instance os.FileInfo, fresh bool, tool string) (string, error) {
 	draft := dialogDraft{vm.Dir, instance, item.itemID()}
 	chat := inlineDialog{dialogDraft: draft, root: root, guest: vm.Name, fresh: fresh}
 	if item.conversation != nil {
@@ -282,6 +295,11 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 		if err != nil || card.Binding != chat.record.Card.Binding {
 			chat.cardUnavailable = true
 			chat.notice = "Карточка недоступна или алиас изменился · привязка сохранена"
+		}
+	}
+	if tool != "" {
+		if err = chat.runTool(tool, "", feed, console); err != nil && !errors.Is(err, errCanceled) {
+			chat.notice = plainText(err.Error())
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -339,7 +357,7 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 			}
 		}
 		exit, err := chat.handle(event, feed, console)
-		if event.key == 11 || event.key == 16 || event.key == keyEnter {
+		if event.key == 11 || event.key == 16 || event.key == keyEnter || event.key == chatToolsKey {
 			last = ""
 		}
 		if exit {

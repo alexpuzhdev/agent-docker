@@ -1075,12 +1075,14 @@ host_git_background() (
     fi
     git_projects_enabled || fail 'Добавьте хотя бы один проект.'
     [[ $interval =~ ^[1-9][0-9]{1,4}$ ]] || fail 'Интервал синхронизации от 10 до 99999 секунд.'
-    if [[ $target = vm-git-host-background ]]; then
+    if [[ $target = vm-git-host-background || $target = vm-git-handoff ]]; then
+        local job=vm-git-background-loop
+        if [[ $target = vm-git-handoff ]]; then job=vm-git-handoff-worker; fi
         if git_writer_running; then fail 'Обработчик публикации этой ВМ уже запущен.'; fi
         systemd-run --user --collect --unit="$unit" --property=Type=exec \
             --setenv=VM="$VM_NAME" --setenv=V2_STATE_DIR="$state_root" --setenv=GIT_HOST_SYNC_INTERVAL="$interval" \
             --setenv=V2_PROJECT_PREFIX="$project_prefix" --setenv=PATH="$PATH" \
-            /bin/bash "$root/v2/manage.sh" vm-git-background-loop
+            /bin/bash "$root/v2/manage.sh" "$job"
         for (( attempt=0; attempt<50; attempt++ )); do
             systemctl --user is-active --quiet "$unit" || break
             git_writer_running && return 0
@@ -1108,7 +1110,7 @@ host_git_worker() (
     if git_projects_enabled; then
         # Один обработчик на ВМ принимает публикации всех проектов: проект
         # указан в запросе, и хост заново проверяет право записи в него.
-        if [[ ${1:-} != background && ! -f $private/chat.json ]]; then git_projects has-writable || exit 1; fi
+        if [[ ${1:-} != background && ! -f $private/chat.json && ! -f $private/snapshots.json ]]; then git_projects has-writable || exit 1; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
         GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" python3 "$root/v2/git-mirror.py" host-check-write
@@ -1143,6 +1145,9 @@ host_git_receive() (
 host_git_receive_project() (
     local generation=$1 old=$2 new=$3 pack=$4 alias=$5 store private public
     git_projects_enabled || fail 'Публикация в проект без каталога проектов не принимается.'
+    if [[ $alias =~ ^snap-[a-f0-9]{16}$ ]]; then
+        exec python3 "$root/v2/host/git_handoff.py" "$VM_STATE" "$alias" "$generation" "$old" "$new" "$pack" "${6:-}"
+    fi
     if test -f "$VM_STATE/git-host-private/chat.json"; then
         chat_exchange stage "$alias" "$generation" "$old" "$new" "$pack" "${6:-work}"
         exit 10
@@ -1562,6 +1567,26 @@ configured() {
     load_config
 }
 
+if [[ $target = vm-chat-snapshot ]]; then
+    set_name "${VM:?}"
+    configured
+    if [[ $2 = connect ]]; then
+        test -f "$VM_STATE/git-host-private/snapshots.json" || fail 'Сначала создайте снимок.'
+        host_git_proxy_active || host_git_activate >&2
+        if ! git_writer_running; then
+            target=vm-git-handoff
+            host_git_background >&2 || fail 'Снимок доступен для чтения. Не удалось запустить локальный обработчик Git.'
+        fi
+        echo '{}'
+        exit
+    fi
+    if [[ $2 = status ]]; then
+        host_git_proxy_active && echo 'Зеркало подключено.' || echo 'Зеркало не подключено.'
+        git_writer_running && echo 'Обработчик запущен.' || echo 'Для обмена запустите обработчик в /settings, Git-шлюз, Проекты, Tab, Запустить в фоне.'
+        exit
+    fi
+    exec python3 "$root/v2/host/git_snapshot.py" "$VM_STATE" "${2:?}"
+fi
 if [[ $target = vm-chat-review ]]; then
     set_name "${VM:?}"
     configured
@@ -1584,6 +1609,9 @@ fi
 
 if [[ $target = vm-git-host-receive ]]; then
     set_name "${VM:?}"
+    if [[ ${ATRICE_HANDOFF_ONLY:-} = 1 && $2 != access && ! ${6:-} =~ ^snap-[a-f0-9]{16}$ ]]; then
+        fail 'Обработчик обмена не принимает публикации в upstream.'
+    fi
     if [[ $# = 4 && $2 = access ]]; then
         chat_exchange access "$3" "$4"
     elif [[ $# = 6 || $# = 7 ]]; then
@@ -1628,6 +1656,7 @@ case "$target" in
     vm-git) configure_git ;;
     vm-git-host-sync|vm-git-projects-sync) host_git_sync ;;
     vm-git-host-writer) host_git_worker ;;
+    vm-git-handoff-worker) export ATRICE_HANDOFF_ONLY=1; host_git_worker background ;;
     vm-git-host-background|vm-git-host-background-stop|vm-git-background-loop) host_git_background ;;
     vm-git-host-rebuild|vm-git-host-rebuild-rollback)
         test -n "${VM:-}" || fail 'Укажите ВМ явно.'

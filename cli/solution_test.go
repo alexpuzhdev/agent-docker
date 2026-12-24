@@ -13,6 +13,9 @@ func TestSolutionMenuAndReview(t *testing.T) {
 	for _, name := range []string{"vm-01", "vm-02"} {
 		t.Run(name, func(t *testing.T) {
 			root, vm, info := dialogFixture(t)
+			if name == vm.Name {
+				sharedFixture(t, vm)
+			}
 			t.Setenv("V2_STATE_DIR", root)
 			if name != vm.Name {
 				if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {

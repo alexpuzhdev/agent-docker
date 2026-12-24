@@ -163,7 +163,7 @@ func (screen *roomScreen) access(m dialog.Member) (string, error) {
 	}
 	if owner == "" {
 		if gitProjectsEnabled(dir) {
-			return "", errors.New("у ВМ общий каталог Git. Выберите ВМ без проектов или с назначением /git")
+			return sharedScope(dir)
 		}
 		if _, err := os.Lstat(filepath.Join(dir, "git", "repository.json")); !os.IsNotExist(err) {
 			return "", errors.New("не подтверждены границы доступа Git")
@@ -196,8 +196,8 @@ func (screen *roomScreen) access(m dialog.Member) (string, error) {
 
 func (screen *roomScreen) stamp(m dialog.Member, rights string) (string, error) {
 	data, err := readRegular(filepath.Join(stateRoot(screen.root), m.VM, "git-host-private", "chat.json"), 1024*1024, true)
-	if os.IsNotExist(err) && rights == "empty" {
-		return "empty", nil
+	if os.IsNotExist(err) && textPlan(rights) {
+		return rights, nil
 	}
 	if err != nil {
 		return "", err

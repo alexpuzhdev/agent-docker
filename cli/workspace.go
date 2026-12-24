@@ -2,12 +2,9 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
-	"time"
 )
 
 const (
@@ -35,47 +32,6 @@ func (panel dialogPanel) active() bool { return len(panel.names) > 0 }
 func (panel *dialogPanel) next() string {
 	panel.guest = panel.names[(slices.Index(panel.names, panel.guest)+1)%len(panel.names)]
 	return panel.guest
-}
-
-func (panel dialogPanel) frame(vm VM, cursor int, notice string, width, height int) string {
-	width = max(width, 20)
-	heading := "atrice " + version + " · Чаты · " + vm.Name
-	if len(panel.names) > 1 {
-		heading += fmt.Sprintf(" (%d/%d) · Tab сменить ВМ", slices.Index(panel.names, vm.Name)+1, len(panel.names))
-	}
-	rows := []string{colors.accent(truncate(heading, width))}
-	status := liveStateLine(vm)
-	if !vm.Running() {
-		status = "ВМ выключена · для чтения истории запустите её через /settings"
-		if !vm.StatusKnown {
-			status = "Состояние ВМ неизвестно"
-		}
-	}
-	rows = append(rows, truncate(status, width))
-	if h := historyLine(vm); h != "" {
-		rows = append(rows, truncate(h, width))
-	}
-	footer := []string{chatRule(width, ""), "Выберите диалог или создайте новый"}
-	if item, ok := selectedItem(sessionItems(vm), cursor); ok {
-		name, _ := item.itemName(vm.Labels)
-		if name == "" {
-			name = "Без имени"
-		}
-		agent := "Claude · " + shortID(item.itemID())
-		if item.itemID() == "" && item.live != nil {
-			agent = "tmux · " + item.live.Name
-		}
-		footer[1] = agent + " · " + item.status() + " · " + name
-	}
-	footer = append(footer, "Enter чат   Ctrl+O открыть   Ctrl+N новый чат", "Ctrl+A агент   Влево / вправо страницы   / действия   Esc назад")
-	if notice != "" {
-		footer = append(footer, notice)
-	}
-	rows = append(rows, sessionTable(vm, cursor, true, width, max(2, height-len(rows)-len(footer)), time.Now())...)
-	for _, row := range footer {
-		rows = append(rows, truncate(row, width))
-	}
-	return strings.Join(rows, "\r\n")
 }
 
 const draftLimit = 16 * 1024

@@ -57,11 +57,11 @@ from urllib.parse import urlsplit
 # git_audit не импортирует каталог проектов.
 try:
     from . import git_audit
-    from .chat_contracts import Catalog, Claims
+    from .chat_contracts import Claims, SnapshotCatalog, SnapshotRecord
     from .chat_grants import ChatGrants
 except ImportError:
     import git_audit
-    from chat_contracts import Catalog, Claims
+    from chat_contracts import Claims, SnapshotCatalog, SnapshotRecord
     from chat_grants import ChatGrants
 
 V2 = Path(__file__).resolve().parents[1]
@@ -550,7 +550,7 @@ class ProjectReplacements:
         return json.dumps(rules, ensure_ascii=False)
 
 
-class ProjectCatalog(Catalog):
+class ProjectCatalog(SnapshotCatalog):
     """Проекты одной ВМ: хранение, проверки, хранилища и манифест для шлюза."""
 
     LIMIT = 16
@@ -635,11 +635,24 @@ class ProjectCatalog(Catalog):
             raise SettingsRefused('Повреждено назначение Git.')
         MirrorEngine.validate(ChatGrants.settings(project.settings, grant))
 
+    def snapshots(self) -> dict[str, SnapshotRecord]:
+        path = self.private / 'snapshots.json'
+        if not path.exists():
+            return {}
+        items = json.loads(path.read_text())
+        for alias, item in items.items():
+            if (not re.fullmatch(r'snap-[a-f0-9]{16}', alias) or not Project.STORE.fullmatch(item['store'])
+                    or not re.fullmatch(r'vm-[0-9]{2,3}', item['origin']['vm'])
+                    or not Project.STORE.fullmatch(item['origin']['store'])):
+                raise SettingsRefused('Не удалось проверить сохранённые снимки Git.')
+        return items
+
     def check(self, projects: list[Project]) -> None:
-        if len(projects) > self.LIMIT:
+        snapshots = self.snapshots()
+        if len(projects) + len(snapshots) > self.LIMIT:
             raise SettingsRefused(f'Можно подключить не больше {self.LIMIT} проектов.')
-        aliases: set[str] = set()
-        stores: set[str] = set()
+        aliases = set(snapshots)
+        stores = {item['store'] for item in snapshots.values()}
         targets: set[tuple[str, str, str, str]] = set()
         for project in projects:
             project.check_alias()
@@ -1033,6 +1046,11 @@ class ProjectCatalog(Catalog):
                 projects[project.alias] = {'store': project.store, 'write': writable, 'access': project.guest_access()}
                 if 'chatRefs' in project.settings:
                     projects[project.alias]['dedicated'] = True
+        for alias, snapshot in self.snapshots().items():
+            store = snapshot['store']
+            stores.add(store)
+            if not self.disabled_flag.exists() and self.published_view(store):
+                projects[alias] = {'store': store, 'write': True, 'access': snapshot['access']}
         AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
         self.collect_garbage(stores)
 

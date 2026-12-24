@@ -22,6 +22,7 @@ const (
 	kindList    = "list"
 	kindStatus  = "status"
 	kindShell   = "shell"
+	kindChats   = "chats"
 	kindMenu    = "menu"
 	kindResume  = "resume"
 	kindHelp    = "help"
@@ -40,10 +41,9 @@ type action struct {
 
 // parseArgs превращает аргументы командной строки в действие.
 func parseArgs(args []string) (action, error) {
-	// Без аргументов открывается список гостей: это основной экран. Строка
-	// команд со слешем осталась отдельным режимом agd cmd.
+	// Без аргументов открываются чаты, отдельный вход в список ВМ сохранён.
 	if len(args) == 0 {
-		return action{kind: kindMenu}, nil
+		return action{kind: kindChats}, nil
 	}
 	name := args[0]
 	rest := args[1:]
