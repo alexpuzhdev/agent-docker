@@ -224,16 +224,26 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 	if err != nil {
 		notice = err.Error()
 	}
+	var starting <-chan menuInventory
 	if chats && len(vms) > 0 {
-		fmt.Fprint(console.output, clearFrame, "atrice "+version+" · Чаты · загрузка ВМ")
-		if available, problem := inventoryStates(root, quiet); problem == nil && len(available) > 0 {
-			vms = available
-			for i, vm := range vms {
-				if vm.Running() {
-					cursor = i
-					break
+		starting = consoleInventory(root, quiet)
+		var deadline <-chan time.Time
+		if interactive() {
+			deadline = time.After(120 * time.Millisecond)
+		}
+		select {
+		case list := <-starting:
+			starting = nil
+			if len(list.vms) > 0 {
+				vms = list.vms
+				for i, vm := range vms {
+					if vm.Running() {
+						cursor = i
+						break
+					}
 				}
 			}
+		case <-deadline:
 		}
 	}
 	chosen = selectedName(vms, cursor)
@@ -256,7 +266,7 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 	defer ticker.Stop()
 	if chats && chosen != "" {
 		panel := dialogPanel{guest: chosen, names: vmNames(vms)}
-		choice, err := panel.run(root, console, quiet)
+		choice, err := panel.consoleHome(root, vms[cursor], console, quiet, starting)
 		if errors.Is(err, io.EOF) {
 			return 0
 		}
@@ -266,6 +276,15 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 		}
 		chosen = panel.guest
 		cursor = selectVM(vms, chosen, cursor)
+		if panel.settings {
+			notice, err = settings.open(chosen, nil)
+			if errors.Is(err, io.EOF) {
+				return 0
+			}
+			if err != nil {
+				notice = plainText(err.Error())
+			}
+		}
 		if panel.orchestrator {
 			chat.focus()
 			notice = chat.problem
@@ -501,10 +520,13 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 			// вслепую запущенный агент получал отказ занятой оболочки, и
 			// вход срывался именно так.
 			panel := dialogPanel{guest: selected.Name}
+			var choice sessionChoice
 			if workspace {
 				panel.names = vmNames(vms)
+				choice, err = panel.chooseConsole(root, console, quiet)
+			} else {
+				choice, err = panel.run(root, console, quiet)
 			}
-			choice, err := panel.run(root, console, quiet)
 			chosen = panel.guest
 			cursor = selectVM(vms, chosen, cursor)
 			selected = vms[cursor]
@@ -514,6 +536,16 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 			if err != nil {
 				fmt.Fprintln(console.errors, err)
 				return 1
+			}
+			if panel.settings {
+				notice, err = settings.open(chosen, nil)
+				if errors.Is(err, io.EOF) {
+					return 0
+				}
+				if err != nil {
+					notice = plainText(err.Error())
+				}
+				continue
 			}
 			if panel.orchestrator {
 				chat.focus()
@@ -594,10 +626,11 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 	var instance os.FileInfo
 	cursor := 0
 	chosen := ""
-	notice := ""
+	notice := panel.notice
+	panel.notice = ""
 	var vm VM
 	var items []sessionItem
-	autoRefresh := runtime.GOOS == "linux" && interactive()
+	autoRefresh := !panel.picking && runtime.GOOS == "linux" && interactive()
 	var nextProbe time.Time
 	idle := false
 	feed := newKeyFeed(runeKeys)
@@ -708,6 +741,10 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 					notice = "Выберите диалог с ID или нажмите Ctrl+N для нового чата"
 					continue
 				}
+				if panel.picking {
+					panel.selected = &consoleSelection{vm, item, instance, false, tool}
+					return sessionChoice{}, nil
+				}
 				notice, err = openDialogTool(root, vm, item, feed, console, instance, false, tool)
 				if err != nil {
 					return sessionChoice{}, err
@@ -745,6 +782,10 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 					if err != nil {
 						notice = plainText(err.Error())
 						continue
+					}
+					if panel.picking {
+						panel.selected = &consoleSelection{vm, sessionItem{labelID: id}, instance, true, ""}
+						return sessionChoice{}, nil
 					}
 					notice, err = editDialog(root, vm, sessionItem{labelID: id}, feed, console, instance, true)
 					if err != nil {

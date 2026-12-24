@@ -62,6 +62,9 @@ func (panel dialogPanel) homeFooter(width int) []string {
 func (panel dialogPanel) frame(vm VM, cursor int, notice string, width, height int) string {
 	width, height = max(20, width), max(1, height)
 	header := "Чаты · " + vm.Name
+	if panel.picking {
+		header = "Выбор чата · " + vm.Name
+	}
 	if width >= 40 {
 		header = "atrice " + version + " · " + header
 	}
@@ -70,6 +73,9 @@ func (panel dialogPanel) frame(vm VM, cursor int, notice string, width, height i
 	}
 	rows := []string{colors.accent(truncate(header, width))}
 	keys := panel.homeFooter(width)
+	if panel.picking {
+		keys = []string{"Enter открыть   Esc назад   Tab сменить ВМ", "Ctrl+N новый   Ctrl+O терминал   Ctrl+A агент", "Ctrl+T инструменты   / действия сессии"}
+	}
 	if height < 10 {
 		keys = []string{"Ctrl+N чат   Esc ВМ", "Ctrl+T инструменты"}
 	}
@@ -87,7 +93,7 @@ func (panel dialogPanel) frame(vm VM, cursor int, notice string, width, height i
 	if notice != "" {
 		footer = append(footer, notice)
 	}
-	if height >= 11 {
+	if height >= 11 && !panel.picking {
 		footer = append(footer, chatRule(width, "Инструменты чата"))
 		for _, row := range toolHints(width) {
 			footer = append(footer, colors.accent(row))

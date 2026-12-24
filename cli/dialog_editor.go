@@ -16,7 +16,11 @@ func draftText(text string) string {
 
 func (chat *inlineDialog) updateInput(next line) error {
 	if next.text() != chat.view.input.text() {
-		if err := chat.save(next.text()); err != nil {
+		save := chat.save
+		if chat.editSave != nil {
+			save = chat.editSave
+		}
+		if err := save(next.text()); err != nil {
 			return err
 		}
 	}
@@ -28,8 +32,11 @@ func (chat *inlineDialog) paste(raw string, feed *keyFeed) error {
 	content := strings.TrimPrefix(raw, pasteBegin)
 	overflow := false
 	for {
-		before, _, done := strings.Cut(content, pasteEnd)
+		before, tail, done := strings.Cut(content, pasteEnd)
 		if done {
+			if tail != "" {
+				feed.queue = append([]menuKey{{key: decodeKey([]byte(tail)), data: []byte(tail)}}, feed.queue...)
+			}
 			if overflow || len(before) > draftLimit {
 				return errors.New("вставка больше 16 КиБ")
 			}
