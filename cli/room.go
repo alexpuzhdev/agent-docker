@@ -21,8 +21,9 @@ var roomName = regexp.MustCompile("^team-[a-f0-9]{32}$")
 
 type roomScreen struct {
 	teamUI
-	chat *inlineDialog
-	room dialog.Room
+	chat     *inlineDialog
+	room     dialog.Room
+	revision string
 }
 
 func (chat *inlineDialog) address() dialog.Address {
@@ -42,12 +43,29 @@ func (screen *roomScreen) save() error {
 	if len(data) >= roomSize || !roomName.MatchString(screen.room.ID) {
 		return errors.New("проверьте размер и адрес задачи")
 	}
+	release, err := screen.store.lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := filepath.Join(screen.store.dir, screen.room.ID+".json")
+	current, err := readRegular(path, roomSize, true)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && digestPrompt(string(current)) != screen.revision || err != nil && screen.revision != "" {
+		return errors.New("задача изменилась в другом окне · откройте /team заново")
+	}
 	tmp, err := screen.store.writeTemporary(".discussion-*", data)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	return os.Rename(tmp, filepath.Join(screen.store.dir, screen.room.ID+".json"))
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	screen.revision = digestPrompt(string(data))
+	return nil
 }
 
 func (screen *roomScreen) rooms() ([]dialog.Room, error) {
@@ -104,6 +122,11 @@ func (screen *roomScreen) selectRoom() error {
 		screen.room = dialog.Room{ID: id, Title: title}
 	} else {
 		screen.room = rooms[choice-1]
+		data, err := json.Marshal(screen.room)
+		if err != nil {
+			return err
+		}
+		screen.revision = digestPrompt(string(data))
 	}
 	if i := screen.room.Find(current); i >= 0 {
 		if !screen.chat.fresh {
@@ -262,7 +285,7 @@ func (screen *roomScreen) exchange(ctx context.Context, m dialog.Member, req dia
 }
 
 func (screen *roomScreen) dispatch(indices []int, action string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	results, err := screen.room.Dispatch(ctx, indices, action, screen.exchange)
 	if err != nil {

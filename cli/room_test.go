@@ -92,3 +92,28 @@ func TestRoomRejectsReissuedGrant(t *testing.T) {
 		t.Fatal(err, screen.room.Entries)
 	}
 }
+
+func TestRoomRejectsStaleWrite(t *testing.T) {
+	dir := t.TempDir()
+	id, err := newTeamID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := roomScreen{teamUI: teamUI{store: orchestratorStore{dir: dir}}, room: dialog.Room{ID: id, Title: "Первая"}}
+	if err = s.save(); err != nil {
+		t.Fatal(err)
+	}
+	stale := s
+	s.room.Title = "Вторая"
+	if err = s.save(); err != nil {
+		t.Fatal(err)
+	}
+	stale.room.Title = "Затёртая"
+	if err = stale.save(); err == nil {
+		t.Fatal("устаревшая запись заменила задачу")
+	}
+	rooms, err := s.rooms()
+	if err != nil || len(rooms) != 1 || rooms[0].Title != "Вторая" {
+		t.Fatal(rooms, err)
+	}
+}

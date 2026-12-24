@@ -22,9 +22,12 @@ type dialogPosition struct {
 
 // Пустой список ВМ сохраняет привычный экран /sessions.
 type dialogPanel struct {
-	guest        string
-	names        []string
-	orchestrator bool
+	notice            string
+	guest             string
+	names             []string
+	orchestrator      bool
+	settings, picking bool
+	selected          *consoleSelection
 }
 
 func (panel dialogPanel) active() bool { return len(panel.names) > 0 }

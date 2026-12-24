@@ -20,12 +20,15 @@ type dialogMessage = dialog.Message
 
 type cardLink struct{ ID, Binding string }
 type dialogRecord struct {
+	Outbox                  string `json:",omitempty"`
 	Review                  *reviewBinding
 	Card                    cardLink
 	Turn, Digest, Mode, Dir string
 }
 
 type inlineDialog struct {
+	enqueue  func() error
+	editSave func(string) error
 	dialogDraft
 	record           dialogRecord
 	blocked          string
@@ -40,6 +43,8 @@ type inlineDialog struct {
 	query            string
 	help, searching  bool
 }
+
+var errChatBusy = errors.New("чат уже открыт в другом окне")
 
 var turnPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var cardPattern = regexp.MustCompile(`^task-[a-z0-9-]{1,48}$`)
@@ -76,9 +81,9 @@ func (chat *inlineDialog) open() (*os.File, error) {
 	}
 	failed := func(e error) (*os.File, error) { lock.Close(); return nil, e }
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return failed(errors.New("чат уже открыт в другом окне"))
+		return failed(errChatBusy)
 	}
-	data, err := readRegular(path+".json", 16384, true)
+	data, err := readRegular(path+".json", 128<<10, true)
 	if err == nil {
 		if json.Unmarshal(data, &chat.record) != nil || (chat.record.Turn != "" && !turnPattern.MatchString(chat.record.Turn)) || (chat.record.Card.ID != "" && !cardPattern.MatchString(chat.record.Card.ID)) {
 			return failed(errors.New("повреждена запись чата"))
@@ -183,6 +188,9 @@ func (chat *inlineDialog) submit(binding *reviewBinding) error {
 		}
 		record.Review = binding
 		record.Turn, record.Digest, record.Dir = strings.ReplaceAll(id, "-", ""), digestPrompt(text), chat.cwd
+		if chat.enqueue != nil {
+			record.Outbox = text
+		}
 		record.Mode = "resume"
 		if chat.fresh {
 			record.Mode = "new"
@@ -205,6 +213,12 @@ func (chat *inlineDialog) submit(binding *reviewBinding) error {
 			}
 			return errors.New("повтор отменён, откройте /review заново")
 		}
+	}
+	if chat.enqueue != nil {
+		if err := chat.updateInput(chat.view.input.remember(text)); err != nil {
+			return err
+		}
+		return chat.enqueue()
 	}
 	result := chat.request(record.Mode, text)
 	if result.State == "refused" {
@@ -239,7 +253,9 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 		return errors.New("некорректный запрос разрешения")
 	}
 	text := chat.view.input.text()
-	if digestPrompt(text) == chat.record.Digest && text != "" && reply.State != "failed" {
+	if chat.record.Outbox != "" {
+		chat.messages = append(chat.messages, dialogMessage{Role: "user", Text: chat.record.Outbox})
+	} else if digestPrompt(text) == chat.record.Digest && text != "" && reply.State != "failed" {
 		if err := chat.save(""); err != nil {
 			return err
 		}
@@ -251,6 +267,7 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 			// После подтверждения доставки даже совпадающий текст уже относится к следующему ходу.
 			record := chat.record
 			record.Digest = ""
+			record.Outbox = ""
 			return chat.store(record)
 		}
 		return nil
