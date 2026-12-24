@@ -28,7 +28,8 @@ type reviewTarget struct {
 }
 
 type forgeScreen struct {
-	binding *reviewBinding
+	destination string
+	binding     *reviewBinding
 	teamUI
 	chat   *inlineDialog
 	target reviewTarget
@@ -86,6 +87,7 @@ func (s *forgeScreen) selectReview() error {
 	if err != nil || n <= 0 {
 		return errors.New("нужен положительный номер")
 	}
+	s.destination = labels[i]
 	s.target = targets[i]
 	s.target.Number = strconv.FormatInt(n, 10)
 	return nil
@@ -193,12 +195,18 @@ func (s *forgeScreen) open() error {
 		if view.Partial {
 			return nil
 		}
-		action, err := s.pick(title, []string{"Закрыть", "Обновить", "Передать открытые замечания", "Исправить замечания", "Результат и черновики"})
+		action, err := s.pick(title, []string{"Закрыть", "Обновить", "Передать открытые замечания", "Исправить замечания", "Результат и черновики", "Опубликовать ответ", "Закрыть обсуждение", "Наблюдать за CI и обсуждениями"})
 		if err != nil || action == 0 {
 			return err
 		}
 		if action == 1 {
 			continue
+		}
+		if action == 5 || action == 6 {
+			return s.publish(view, action == 6)
+		}
+		if action == 7 {
+			return s.watch(view, 20*time.Second)
 		}
 		if action == 3 {
 			return s.fix(view)

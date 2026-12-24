@@ -39,7 +39,7 @@ class HTTPSProvider(ProviderAPI):
         with closing(http.client.HTTPSConnection(origin.netloc, timeout=8, context=context)) as client:
             client.request(method, origin.path + path, body=data, headers=headers)
             reply = client.getresponse()
-            if reply.status != 200:
+            if reply.status != 200 and not (method == 'POST' and reply.status == 201):
                 raise SettingsRefused(f'API вернул HTTP {reply.status}. Проверьте права профиля и сервер.')
             body = reply.read(self.LIMIT + 1)
         if len(body) > self.LIMIT:
