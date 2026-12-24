@@ -43,7 +43,7 @@ class PushRequest(socketserver.StreamRequestHandler):
     # ничего не записано или исход неизвестен.
     PROBE = 256
     REPLIES: ClassVar[dict[int, bytes]] = {
-        0: b'ok\n', 5: b'partial\n', 7: b'work\n', 8: b'branch\n', PROBE: b'ready\n',
+        0: b'ok\n', 10: b'queued\n', 5: b'partial\n', 7: b'work\n', 8: b'branch\n', PROBE: b'ready\n',
     }
 
     def publish(self) -> bytes:
@@ -64,6 +64,15 @@ class PushRequest(socketserver.StreamRequestHandler):
             return -1
         if line == b'ping':
             return self.PROBE
+        probe = re.fullmatch(rb'access (repo-[0-9]{2,9}) (view-[a-zA-Z0-9]{10})', line)
+        if probe:
+            if not self.server.slots.acquire(timeout=3):
+                return -1
+            try:
+                status = self.run_job([*self.server.command, 'access', *(value.decode() for value in probe.groups())])
+                return self.PROBE if status == 0 else -1
+            finally:
+                self.server.slots.release()
         header = json.loads(line)
         base = {'generation', 'old', 'new', 'size'}
         if not isinstance(header, dict) or set(header) not in (base, base | {'project'}, base | {'project', 'branch'}):

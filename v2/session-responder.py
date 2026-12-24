@@ -2041,6 +2041,34 @@ class ChatChannel:
         port.send_report(reply, label, data)
 
 
+class ChatIsolation(ChatChannel):
+    """Условия выдачи Git. Проверка не меняет ни одного файла в госте."""
+
+    @staticmethod
+    def unreadable(error: OSError) -> None:
+        raise TaskRefused('unreadable', 'Не удалось проверить рабочие каталоги.') from error
+
+    @classmethod
+    def check(cls, conversation: str, initial: bool) -> dict[str, str]:
+        if tmux_names() != set():
+            raise TaskRefused('occupied', 'ВМ занята или нет подтверждения tmux.')
+        projects = os.path.join(CLAUDE_DIR, 'projects')
+        if os.path.lexists(projects):
+            for _, _, files in os.walk(projects, onerror=cls.unreadable):
+                if any(name.endswith('.jsonl') and name != conversation + '.jsonl' for name in files):
+                    raise TaskRefused('occupied', 'В ВМ есть другие диалоги. Нужна отдельная ВМ.')
+        if initial:
+            for _, folders, files in os.walk(TASK_HOME, onerror=cls.unreadable):
+                if '.git' in folders or '.git' in files or {'objects', 'refs'} <= set(folders):
+                    raise TaskRefused('copies', 'Обнаружена прежняя копия Git. Нужна чистая ВМ.')
+        return {'state': 'isolated'}
+
+    def handle(self, port: Port, message: dict[str, Any]) -> dict[str, Any]:
+        conversation, = TaskRequest.fields(message, 'conversation')
+        TaskRequest.check_fresh(message)
+        return self.check(conversation, message.get('action') == 'git-initial')
+
+
 class HookStateLock:
     """Блокировка .lock каталога состояний: та же, что у task-hook.py.
 
@@ -2246,6 +2274,7 @@ class SessionApplication:
         routes: dict[str, SessionHandler] = dict.fromkeys(TASK_OPERATIONS, TaskOperations.serve)
         routes['ping'] = SessionService.ping
         routes['chat'] = ChatChannel(TurnFiles).serve
+        routes['git-isolation'] = ChatIsolation(TurnFiles).serve
         SessionRouter(routes, SessionService.open).dispatch(port)
 
 

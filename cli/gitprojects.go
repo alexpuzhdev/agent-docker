@@ -31,6 +31,8 @@ type branchRules struct {
 
 // gitProject содержит данные ответа list без токена.
 type gitProject struct {
+	Dedicated        bool
+	Assignment       string
 	Workspace        string            `json:"workspace"`
 	TaskBranch       string            `json:"taskBranch"`
 	ReplacementCount int               `json:"replacementCount"`
@@ -123,6 +125,8 @@ func gitProjectsEnabled(vmDir string) bool {
 // gitProjectAccess — что видит гость: чтение, запись в work или ничего.
 func gitProjectAccess(project gitProject) string {
 	switch {
+	case project.Dedicated && project.Served:
+		return clean(project.Assignment) + " · права в /git"
 	case !project.Served:
 		return "не выдаётся"
 	case project.WriteOpen && project.Rules != nil:
@@ -177,6 +181,9 @@ func gitProjectLines(list gitProjectList) []string {
 		lines = append(lines, "Ветки записи видны и при отключённом push в доступных гостю проектах.")
 	}
 	for _, project := range list.Projects {
+		if project.Dedicated {
+			project.GuestURL = ""
+		}
 		if list.WriterRunning != nil && !*list.WriterRunning {
 			project.WriteOpen = false
 		}
@@ -190,6 +197,10 @@ func gitProjectLines(list gitProjectList) []string {
 			"  гостю: "+clean(gitProjectAccess(project))+", "+clean(project.GuestURL))
 		if branches := gitProjectBranches(project); branches != "" {
 			lines = append(lines, "  ветки: "+branches)
+		}
+		if project.Dedicated {
+			lines = append(lines, "  Профиль чата. Ветки и папка задаются в /git.")
+			continue
 		}
 		group := ""
 		if project.Workspace != "" {

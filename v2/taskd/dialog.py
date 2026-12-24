@@ -20,7 +20,8 @@ class DialogCommand:
     def run(self, data: dict[str, Any]) -> dict[str, Any]:
         payload = data.pop('prompt', '').encode()
         message = {key: data[key] for key in ('action', 'conversation', 'turn', 'ticket', 'cwd') if key in data}
-        message.update(op='chat', not_after=time.time() + 20)
+        operation = 'git-isolation' if data.get('action') in ('git-initial', 'git-check') else 'chat'
+        message.update(op=operation, not_after=time.time() + 20)
         if payload:
             message.update(assignment_bytes=len(payload), assignment_sha256=hashlib.sha256(payload).hexdigest())
         try:

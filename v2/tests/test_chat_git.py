@@ -1,0 +1,174 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from test_git_projects import GITHUB_TOKEN, ProjectsStand
+
+
+class ChatGitTest(ProjectsStand):
+    def setUp(self) -> None:
+        super().setUp()
+        self.owner = str(uuid4())
+        self.action('initialize')
+        self.settings('add', request={
+            'provider': 'github', 'repository': 'owner/alpha', 'baseBranch': 'main', 'write': True,
+            'branchRules': {'write': ['agent/*'], 'read': ['release/*']},
+        }, token=GITHUB_TOKEN)
+
+    def action(self, mode: str, owner: str = '', ok: bool = True, instance: str = 'agent-docker-v2-vm-07_guest@sample',
+               **body: Any) -> dict[str, Any]:
+        command = [sys.executable, str(self.project / 'v2/host/chat_git.py'), str(self.state), mode,
+                   owner or self.owner, instance]
+        result = subprocess.run(command, check=False, input=json.dumps(body), text=True, capture_output=True,
+                                env=self.env)
+        self.assertNotIn(GITHUB_TOKEN, result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return json.loads(result.stdout) if ok else {}
+
+    def assign(self, project: str = 'p1', **params: Any) -> dict[str, Any]:
+        preview = self.action('preview', project=project, **params)
+        return self.action('apply', revision=preview['revision'], project=project, **params)
+
+    def published(self) -> dict[str, Any]:
+        return json.loads((self.public / 'projects.json').read_text())['projects']
+
+    def test_chat_projects(self) -> None:
+        self.sync()
+        self.assertEqual(self.published(), {})
+        self.git('-C', str(self.alpha), 'branch', 'release/private', 'main')
+        self.git('-C', str(self.alpha), 'branch', 'agent/hidden', 'main')
+        request = {'read': ['release/private'], 'write': ['agent/task', 'agent/new'], 'task': 'agent/task'}
+        preview = self.assign(**request)
+        self.assertEqual(preview['assigned'], 'repo-01')
+        self.assertEqual(preview['refs']['agent/task'], 'work-02')
+        self.sync()
+        manifest = self.published()
+        self.assertEqual(list(manifest), ['repo-01'])
+        served = manifest['repo-01']
+        self.assertTrue(served['write'])
+        self.assertEqual(served['access']['taskBranch'], 'work-02')
+        self.assertNotIn('private', json.dumps(manifest))
+        self.assertNotIn('agent/', json.dumps(manifest))
+        folder = self.public / 'projects' / served['store']
+        clean = folder / (folder / 'current').read_text().strip() / 'clean.git'
+        self.assertEqual(set(self.heads(clean)), {'refs/heads/main', 'refs/heads/read-01', 'refs/heads/work-02'})
+        self.assertEqual(self.assign(**request)['assigned'], 'repo-01')
+        self.action('list', owner=str(uuid4()), ok=False)
+        self.action('list', instance='volume-b', ok=False)
+        self.action('preview', project='p1', write=['main'], ok=False)
+        self.action('preview', project='p1', write=['release/private'], ok=False)
+        self.action('preview', project='p1', write=['agent/*'], ok=False)
+        self.assertEqual(self.published(), manifest)
+        self.settings('add', request={'repository': 'owner/beta', 'baseBranch': 'main'}, token=GITHUB_TOKEN)
+        self.assign('p2')
+        self.assertEqual(self.published(), manifest)
+        revision = self.action('remove', project='p1', instance='')['revision']
+        self.action('revoke', project='p1', instance='', revision=revision)
+        self.assertNotIn('repo-01', self.published())
+        self.assertEqual(self.assign(**request)['assigned'], 'repo-03')
+
+    def test_changed_profile_requires_new_grant(self) -> None:
+        preview = self.action('preview', project='p1', write=['agent/test'])
+        self.settings('update', 'p1', request={'branchRules': {'write': ['agent/other']}})
+        self.action('apply', project='p1', write=['agent/test'], revision=preview['revision'], ok=False)
+        self.assign(write=['agent/other'])
+        self.sync()
+        self.assertTrue(self.published())
+        self.settings('update', 'p1', request={'branchRules': {'write': ['agent/new']}})
+        self.assertFalse(self.published())
+        self.assertFalse(self.action('list')['projects'][0]['active'])
+
+    def gateway(self) -> str:
+        (self.bin / 'docker').write_text("""#!/bin/bash
+case "$*" in
+*" ps -q vm") echo vm;;
+"inspect "*) echo agent-docker-v2-vm-07_guest;;
+"volume inspect "*) echo sample;;
+esac
+""")
+        scratch = self.work / 'gateway'
+        scratch.mkdir()
+        socket_path = self.start_writer()
+        command = """const {createGitHandler} = require(process.argv[1]);
+const server = require('node:http').createServer(createGitHandler());
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
+        process = subprocess.Popen(['node', '-e', command, str(self.project / 'v2/git-gateway.cjs')],
+                                   env={**self.env, 'GIT_HOST_PUBLISHED_ROOT': str(self.public),
+                                        'GIT_MIRROR_ROOT': str(scratch), 'GIT_HOST_PUBLISH_SOCKET': str(socket_path)},
+                                   stdout=subprocess.PIPE, text=True)
+        assert process.stdout
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.terminate)
+        return 'http://127.0.0.1:' + str(int(process.stdout.readline()))
+
+    def test_gateway_push_requires_approval_and_revocation_blocks_fetch(self) -> None:
+        self.assign(write=['agent/task'])
+        self.sync()
+        url = self.gateway() + '/repo-01.git'
+        guest = self.work / 'guest'
+        self.git('clone', '--branch', 'work-01', url, str(guest))
+        self.assertNotIn('owner/alpha', self.git('-C', str(guest), 'remote', '-v'))
+        history = self.git('-C', str(guest), 'log', '--all')
+        self.assertNotIn('Ivan Petrov', history)
+        self.assertNotIn('Внутреннее сообщение', history)
+        self.commit(guest, 'first.txt', 'first')
+        self.commit(guest, 'delta.txt', 'added')
+        original = self.heads(self.alpha)
+        refused = self.at_guest(guest, 'push', 'origin', 'HEAD:main')
+        self.assertNotEqual(refused.returncode, 0)
+        queued = self.at_guest(guest, 'push', 'origin', 'HEAD:work-01')
+        self.assertIn('передан владельцу', queued.stderr)
+        self.assertEqual(self.heads(self.alpha), original)
+        result = self.manage('vm-chat-git', 'show', self.owner, 'repo-01')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        change = json.loads(result.stdout)
+        self.assertIn('+added', change['diff'])
+        self.assertIn('+first', change['diff'])
+        self.assertEqual(change['branch'], 'agent/task')
+        self.assertNotEqual(self.manage('vm-chat-git', 'approve', self.owner, 'repo-01', 'stale').returncode, 0)
+        self.assertEqual(self.heads(self.alpha), original)
+        result = self.manage('vm-chat-git', 'approve', self.owner, 'repo-01', change['revision'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('-C', str(self.alpha), 'show', 'agent/task:delta.txt'), 'added')
+        self.assertEqual(self.heads(self.alpha)['refs/heads/main'], original['refs/heads/main'])
+        self.assertEqual(self.at_guest(guest, 'fetch').returncode, 0)
+        revision = self.action('remove', project='p1', instance='')['revision']
+        self.action('revoke', project='p1', revision=revision, instance='')
+        self.assertNotEqual(self.at_guest(guest, 'fetch').returncode, 0)
+        self.assertEqual((guest / 'delta.txt').read_text(), 'added')
+
+    def at_guest(self, guest: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(['git', '-C', str(guest), *args], env=self.env,
+                              text=True, capture_output=True, timeout=60, check=False)
+
+    def test_one_writer_across_instances_and_offline_release(self) -> None:
+        self.assign(write=['agent/task'])
+        first, owner = self.state, self.owner
+        self.state = self.state_root / 'vm-08'
+        self.state.mkdir()
+        (self.state / 'resources').write_text('2 1024 8\n')
+        (self.state / 'upstream').touch()
+        self.owner = str(uuid4())
+        self.action('initialize', instance='volume-b')
+        for repo in ('owner/alpha', 'owner/beta'):
+            result = self.manage('vm-git-projects', 'add', extra={'VM': 'vm-08'}, token=GITHUB_TOKEN,
+                                 stdin=json.dumps({'repository': repo, 'baseBranch': 'main', 'write': True,
+                                                   'writeBranch': 'agent/task'}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.action('preview', project='p1', write=['agent/task'], instance='volume-b', ok=False)
+        self.action('preview', project='p1', read=['agent/task'], instance='volume-b')
+        self.action('preview', project='p2', write=['agent/task'], instance='volume-b')
+        second, second_owner = self.state, self.owner
+        self.state, self.owner = first, owner
+        revision = self.action('remove', project='p1', instance='')['revision']
+        self.action('revoke', project='p1', instance='', revision=revision)
+        self.state, self.owner = second, second_owner
+        preview = self.action('preview', project='p1', write=['agent/task'], instance='volume-b')
+        self.action('apply', project='p1', write=['agent/task'], instance='volume-b', revision=preview['revision'])
+        self.assertTrue(self.action('list', instance='volume-b')['projects'][0]['active'])

@@ -670,6 +670,10 @@ host_git_sync_store() (
         "$private/engine/$location/clean.git" 'refs/heads/*:refs/heads/*'
     "${isolated_git[@]}" -C "$draft/clean.git" symbolic-ref HEAD \
         "$("${isolated_git[@]}" -C "$private/engine/$location/clean.git" symbolic-ref HEAD)"
+    if test -f "$VM_STATE/git-host-private/chat.json"; then
+        python3 "$root/v2/host/chat_projection.py" "$work/repository.json" "$draft/clean.git" ||
+            fail 'Ветки не прошли проверку выдачи.'
+    fi
     cmp -s -- "$config" "$work/repository.json" ||
         fail 'Назначение Git-шлюза изменилось во время синхронизации. Повторите команду.'
     if [[ -n $ca ]]; then
@@ -1104,7 +1108,7 @@ host_git_worker() (
     if git_projects_enabled; then
         # Один обработчик на ВМ принимает публикации всех проектов: проект
         # указан в запросе, и хост заново проверяет право записи в него.
-        if [[ ${1:-} != background ]]; then git_projects has-writable || exit 1; fi
+        if [[ ${1:-} != background && ! -f $private/chat.json ]]; then git_projects has-writable || exit 1; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
         GIT_MIRROR_CONFIG="$VM_STATE/git/repository.json" python3 "$root/v2/git-mirror.py" host-check-write
@@ -1139,6 +1143,10 @@ host_git_receive() (
 host_git_receive_project() (
     local generation=$1 old=$2 new=$3 pack=$4 alias=$5 store private public
     git_projects_enabled || fail 'Публикация в проект без каталога проектов не принимается.'
+    if test -f "$VM_STATE/git-host-private/chat.json"; then
+        chat_exchange stage "$alias" "$generation" "$old" "$new" "$pack" "${6:-work}"
+        exit 10
+    fi
     store=$(git_projects store-of "$alias") || fail 'Проект недоступен для публикации.'
     [[ $store =~ ^[0-9a-f]{16}$ ]] || fail 'Проект недоступен для публикации.'
     private="$VM_STATE/git-host-private/projects/$store"
@@ -1243,6 +1251,7 @@ host_git_activate() (
         git_projects publish || fail 'Не удалось обновить манифест Git-проектов.'
         probe=--host-projects
         if git_projects list | grep -F '"branchRules":' >/dev/null; then probe=--host-branches; fi
+        if test -f "$VM_STATE/git-host-private/chat.json"; then probe=--host-chat; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
     fi
@@ -1411,11 +1420,69 @@ wait_ready() {
     compose exec -T vm tail -35 /guest/console.log >&2 || true
     fail "Подготовка $VM_NAME не завершилась. Повторите make vm-setup после устранения ошибки."
 }
+chat_exchange() (
+    local action=$1 alias=$2 store private volume= filter= audit= ca= visual=
+    shift 2
+    [[ $alias =~ ^repo-[0-9]{2,9}$ ]] || fail 'Неверное назначение.'
+    store=$(git_projects store-of "$alias")
+    [[ $store =~ ^[0-9a-f]{16}$ ]] || fail 'Нет назначения.'
+    private="$VM_STATE/git-host-private/projects/$store"
+    exec 9>"$private/publish.lock"
+    flock 9
+    if [[ $action != decline && $action != show ]]; then
+        volume=$(chat_volume) || fail 'ВМ недоступна.'
+    fi
+    if test -f "$private/filter-rules.json"; then filter="$private/filter-rules.json"; fi
+    if test -f "$private/audit-rules.json"; then audit="$private/audit-rules.json"; fi
+    if test -f "$private/ca.pem"; then ca="$private/ca.pem"; fi
+    if test -f "$private/visual-approvals.json"; then visual="$private/visual-approvals.json"; fi
+    env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM GIT_HOST_DIRECT=1 CHAT_VOLUME="$volume" \
+        GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_AUDIT_RULES="$audit" GIT_HOST_CA_FILE="$ca" \
+        GIT_HOST_VISUAL_APPROVALS="$visual" GIT_HOST_STORE="$store" \
+        GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$private/repository.json" \
+        python3 "$root/v2/host/chat_exchange.py" "$VM_STATE" "$store" "$alias" "$action" "$@"
+    if [[ $action == approve ]]; then
+        host_git_sync_store "$private/repository.json" "$private" "$VM_STATE/git-host-public/projects/$store" locked "$store"
+    fi
+)
+chat_volume() {
+    local id volume created
+    id=$(compose ps -q vm) && test -n "$id" || return 1
+    volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/guest"}}{{.Name}}{{end}}{{end}}' "$id") || return 1
+    [[ $volume == "${project_prefix}-${VM_NAME}_guest" ]] || return 1
+    created=$(docker volume inspect --format '{{.CreatedAt}}' "$volume") && test -n "$created" || return 1
+    printf '%s@%s\n' "$volume" "$created"
+}
+chat_git() {
+    local action=$1 conversation=$2 instance= check=git-check response
+    [[ $conversation =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail 'Неверный диалог.'
+    case "$action" in
+        initialize|apply)
+            instance=$(chat_volume) && test -n "$instance" && test "$instance" = "$(cat "$VM_STATE/chat-volume")" ||
+                fail 'Том не подтверждён. Нужна запущенная чистая ВМ, созданная в этой версии Atrice.'
+            if [[ $action == initialize ]]; then check=git-initial; fi
+            response=$(printf '{"conversation":"%s","action":"%s"}' "$conversation" "$check" |
+                (cd v2 && python3 -EsB -m taskd.dialog "$VM_NAME")) ||
+                fail 'Не удалось проверить состояние ВМ.'
+            python3 -c 'import json,sys; data=json.load(sys.stdin); sys.exit(0 if data=={"state":"isolated"} else "Для выдачи нужна свободная выделенная ВМ без других чатов и обновлённая служба задач.")' <<<"$response" ;;
+        show|approve|decline)
+            chat_exchange "$action" "${3:?}" "${4:-}" "$conversation"
+            if [[ $action != show ]]; then printf '{}\n'; fi
+            return ;;
+        list|preview|remove|revoke) ;;
+        *) fail 'Неизвестная операция Git в чате.' ;;
+    esac
+    python3 "$root/v2/host/chat_git.py" "$VM_STATE" "$action" "$conversation" "$instance"
+}
 setup() {
+    local fresh_chat= volumes
     test -c /dev/kvm || fail 'Docker-хосту нужен /dev/kvm.'
     load_config
     if ! test -f "$VM_STATE/resources"; then
         local avail available_ram
+        if volumes=$(docker volume ls -q) && ! grep -Fxq "${project_prefix}-${VM_NAME}_guest" <<<"$volumes"; then
+            fresh_chat=1
+        fi
         avail=$(df -P -k "$state_root" | awk 'NR==2 {print $4}')
         (( avail >= 5 * 1024 * 1024 )) || fail 'Для подготовки освободите не менее 5 ГиБ на разделе с VM.'
         available_ram=$(awk '$1=="MemAvailable:" {print int($2 / 1024)}' /proc/meminfo)
@@ -1444,6 +1511,9 @@ setup() {
     fi
     start_guest
     wait_ready
+    if [[ -n $fresh_chat && -z ${REPO:-} ]] && volume=$(chat_volume); then
+        printf '%s\n' "$volume" > "$VM_STATE/chat-volume"
+    fi
     rm -f -- "$VM_STATE/removed"
 }
 show_logs() {
@@ -1492,6 +1562,12 @@ configured() {
     load_config
 }
 
+if [[ $target = vm-chat-git ]]; then
+    set_name "${VM:?}"
+    configured
+    chat_git "${2:?}" "${3:?}" "${4:-}" "${5:-}"
+    exit
+fi
 if [[ $target = vm-git-audit ]]; then
     test -n "${VM:-}" || fail 'Укажите ВМ явно.'
     set_name "$VM"
@@ -1501,7 +1577,9 @@ fi
 
 if [[ $target = vm-git-host-receive ]]; then
     set_name "${VM:?}"
-    if [[ $# = 6 || $# = 7 ]]; then
+    if [[ $# = 4 && $2 = access ]]; then
+        chat_exchange access "$3" "$4"
+    elif [[ $# = 6 || $# = 7 ]]; then
         [[ $6 =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || fail 'Некорректный запрос публикации.'
         host_git_receive_project "$2" "$3" "$4" "$5" "$6" "${7:-work}"
     else
