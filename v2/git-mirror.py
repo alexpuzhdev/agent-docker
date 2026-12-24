@@ -1132,17 +1132,7 @@ class HostPush:
                     return
             with tempfile.TemporaryDirectory(dir=ROOT / 'tmp') as temporary:
                 repo = Path(temporary) / 'incoming.git'
-                git(ROOT, 'init', '-q', '--bare', '--template=', str(repo))
-                alternates = repo / 'objects/info/alternates'
-                alternates.write_text(str(CLEAN / 'objects') + '\n')
-                with pack.open('rb') as data:
-                    result = subprocess.run(
-                        ['git', '-C', str(repo), 'index-pack', '--stdin', '--strict', '--threads=1'],
-                        stdin=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=120, env=clean_env(), preexec_fn=HostPush.limit_import,
-                    )
-                if result.returncode:
-                    raise Refused('Не удалось проверить полученные объекты.')
+                self.import_pack(repo, pack)
                 git(repo, 'update-ref', 'refs/heads/incoming', new)
                 content_filter = ContentFilter(policy) if policy else None
                 if rules:
@@ -1156,6 +1146,20 @@ class HostPush:
                 git(CLEAN, 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
                     str(repo), 'refs/heads/incoming:refs/heads/work')
                 save_state(state)
+
+    @staticmethod
+    def import_pack(repo: Path, pack: Path) -> None:
+        git(ROOT, 'init', '-q', '--bare', '--template=', str(repo))
+        alternates = repo / 'objects/info/alternates'
+        alternates.write_text(str(CLEAN / 'objects') + '\n')
+        with pack.open('rb') as data:
+            result = subprocess.run(
+                ['git', '-C', str(repo), 'index-pack', '--stdin', '--strict', '--threads=1'],
+                stdin=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=120, env=clean_env(), preexec_fn=HostPush.limit_import,
+            )
+        if result.returncode:
+            raise Refused('Не удалось проверить полученные объекты.')
 
     @staticmethod
     def verify_target(config: MirrorConfig) -> None:
