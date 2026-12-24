@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -59,6 +60,10 @@ class Profile:
             raise Refused('Укажите HTTPS-адрес без пути и учётных данных.')
         if not isinstance(self.token, str) or not re.fullmatch(r'[!-~]{1,4096}', self.token):
             raise Refused('Токен отсутствует или некорректен.')
+
+    def binding(self, alias: str) -> str:
+        identity = [self.origin, self.board_id, self.cards[alias]]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def check_scope(self) -> None:
         if not self.positive(self.board_id) or not isinstance(self.cards, dict) or not self.cards or not all(
@@ -224,7 +229,14 @@ class Application:
         audit = AuditRules((), (), (), profile.token)
         reader = KaitenReader(profile, SecretRedactor([profile.token]))
         tracker = Tracker(profile, reader, PreviewText(profile, audit))
-        print(json.dumps(tracker.preview(args.alias), ensure_ascii=False))
+        card = tracker.preview(args.alias)
+        if args.operation == 'binding':
+            card['binding'] = profile.binding(args.alias)
+        print(json.dumps(card, ensure_ascii=False))
+
+    @staticmethod
+    def catalog(store: HostProfile, args: argparse.Namespace) -> None:
+        print(json.dumps(sorted(store.load().cards)))
 
     @staticmethod
     def run() -> int:
@@ -237,6 +249,11 @@ class Application:
         preview = commands.add_parser('preview', help='Показать очищенную карточку')
         preview.add_argument('alias')
         preview.set_defaults(handler=Application.preview)
+        catalog = commands.add_parser('catalog', help='Алиасы разрешённых карточек')
+        catalog.set_defaults(handler=Application.catalog)
+        binding = commands.add_parser('binding', help='Проверить привязку карточки')
+        binding.add_argument('alias')
+        binding.set_defaults(handler=Application.preview)
         args = parser.parse_args()
         root = Path(os.environ.get('V2_STATE_DIR') or Path(__file__).resolve().parents[2] / '.v2-state')
         store = HostProfile(root)

@@ -212,7 +212,7 @@ class RelayOwner:
                 continue
             if not any(part.endswith(b'session.py') for part in command):
                 continue
-            if b'open' not in command:
+            if not {b'open', b'owned'}.intersection(command):
                 continue
             if needle not in environ.split(b'\0'):
                 continue
@@ -451,12 +451,13 @@ class DirectSession:
 
     @staticmethod
     def request(
-        channel: SessionChannel, base: dict[str, Any], conversation: str, cwd: str, notes: list[str],
+        channel: SessionChannel, base: dict[str, Any], conversation: str, cwd: str, notes: list[str], owned: bool,
     ) -> dict[str, Any] | None:
         created = os.environ.get('AGENT_DOCKER_SESSION_ID', '')
         title = os.environ.get('AGENT_DOCKER_SESSION_TITLE', '')
-        if conversation:
-            answer = ask_once(channel, dict(base, op='resume', resume=conversation, cwd=cwd))
+        if conversation or owned:
+            action = 'owned' if owned else 'resume'
+            answer = ask_once(channel, dict(base, op=action, resume=conversation, cwd=cwd))
             if answer is not None and answer.get('error') == UNSUPPORTED:
                 raise SystemExit('Служба прямого входа в госте прежней сборки не умеет '
                                  'продолжать разговоры: обновите образ гостя. Ничего не запущено.')
@@ -480,7 +481,7 @@ class DirectSession:
                 notes.append('Claude в госте не знает --session-id: идентификатор не передан.')
         return answer
 
-    def open_session(self, name: str, conversation: str = '', cwd: str = '') -> int:
+    def open_session(self, name: str, conversation: str = '', cwd: str = '', *, owned: bool = False) -> int:
         self.check_input(name, conversation, cwd)
         try:
             link = self.dial()
@@ -495,7 +496,7 @@ class DirectSession:
             rows, cols = size(descriptor)
             base = {'api': API, 'session': name, 'rows': rows, 'cols': cols}
             notes: list[str] = []
-            answer = DirectSession.request(channel, base, conversation, cwd, notes)
+            answer = DirectSession.request(channel, base, conversation, cwd, notes, owned)
             self.check_answer(answer)
             assert answer is not None
             for note in notes:
@@ -538,8 +539,8 @@ class DirectSession:
 
 class SessionApplication:
     @staticmethod
-    def open_session(name: str, conversation: str = '', cwd: str = '') -> int:
-        return DirectSession(connect, Link).open_session(name, conversation, cwd)
+    def open_session(name: str, conversation: str = '', cwd: str = '', *, owned: bool = False) -> int:
+        return DirectSession(connect, Link).open_session(name, conversation, cwd, owned=owned)
 
     @staticmethod
     def main() -> int:
@@ -548,6 +549,7 @@ class SessionApplication:
             'probe': probe,
             '--release': lambda: release(first),
             'open': lambda: open_session(first, second, third),
+            'owned': lambda: open_session(first, second, third, owned=True),
         }
         handler: Callable[[], int] | None = handlers.get(operation)
         if handler is None:

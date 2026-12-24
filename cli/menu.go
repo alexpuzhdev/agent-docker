@@ -658,10 +658,10 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 			case keyEnter:
 				item, ok := selectedItem(items, cursor)
 				if !ok || item.itemID() == "" {
-					notice = "Для черновика нужен диалог с известным ID"
+					notice = "Для чата нужен диалог с известным ID"
 					continue
 				}
-				notice, err = editDraft(vm, item, cursor, feed, console, instance)
+				notice, err = editDialog(root, vm, item, feed, console, instance, false)
 				if err != nil {
 					return sessionChoice{}, err
 				}
@@ -683,6 +683,29 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 			case openAgentKey:
 				key = keyEnter
 			case newAgentKey:
+				index, err := choiceScreen{title: "Новый чат · " + name, items: []choiceItem{
+					{"В консоли Atrice", "новый диалог или незавершённый черновик", "inline"},
+					{"В терминале", "открыть tmux", "terminal"},
+				}}.choose(feed, console)
+				if err != nil {
+					return sessionChoice{}, err
+				}
+				if index < 0 {
+					continue
+				}
+				if index == 0 {
+					id, err := newDialogID(vm.Dir, instance)
+					if err != nil {
+						notice = plainText(err.Error())
+						continue
+					}
+					notice, err = editDialog(root, vm, sessionItem{labelID: id}, feed, console, instance, true)
+					if err != nil {
+						return sessionChoice{}, err
+					}
+					chosen, refresh = "conversation:"+id, true
+					continue
+				}
 				action = sessionCreate
 			}
 		}
@@ -761,6 +784,13 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 					continue
 				}
 				return choice, nil
+			}
+			if panel.active() {
+				if item.live.Attached || !vm.Live.directWorks() || item.itemID() == "" || strings.HasPrefix(item.live.Name, "chat-") {
+					notice = "Ввод недоступен · занят терминал или не подтверждён разговор"
+					continue
+				}
+				return sessionChoice{target: "vm-session-direct", session: item.live.Name, conversation: item.itemID()}, nil
 			}
 			sessions := liveSessions(vm)
 			// Подтверждение подсвеченной сессии. К уже подключённой сессии

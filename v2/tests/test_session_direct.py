@@ -489,7 +489,7 @@ class DirectSessionTest(unittest.TestCase):
 
     def open_session(
         self, name: str, token: str = '', *, mouse: str = 'app', resume: tuple[str, ...] = (),
-        extra: dict[str, str] | None = None,
+        extra: dict[str, str] | None = None, owned: bool = False,
     ) -> tuple[subprocess.Popen[bytes], int]:
         """Запускает хостовую половину на своём pty."""
         terminal, child = pty.openpty()
@@ -503,7 +503,7 @@ class DirectSessionTest(unittest.TestCase):
             values['AGENT_DOCKER_SESSION_TOKEN'] = token
         with os.fdopen(child, 'rb', buffering=0) as slave:
             process = subprocess.Popen(
-                [sys.executable, '-E', '-s', str(HOST), 'open', '', name, *resume],
+                [sys.executable, '-E', '-s', str(HOST), 'owned' if owned else 'open', '', name, *resume],
                 stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=values,
             )
         self.addCleanup(process.stdout.close)
@@ -1569,6 +1569,47 @@ class DirectSessionTest(unittest.TestCase):
         subprocess.run([*server, 'start-server', ';', 'set-option', '-s', 'exit-empty', 'off'],
                        check=True, timeout=5, env=environment, cwd=str(self.work))
         return binary, server, environment
+
+    @unittest.skipUnless(shutil.which('tmux'), 'нужен настоящий tmux')
+    def test_chat_attaches_only_to_confirmed_owner(self) -> None:
+        binary, server, environment = self.real_tmux()
+        self.start_guest(tmux=binary, environment=environment)
+        conversation = 'dddddddd-4444-4444-8444-444444444444'
+        name = 'claude-0123456789abcdef'
+        command = [*server, 'new-session', '-d', '-s', name, '--', 'claude', '--session-id=' + conversation]
+        subprocess.run(command, env=environment, timeout=5, check=True)
+        panes = subprocess.check_output([*server, 'list-panes', '-t', '=' + name, '-F', '#{pane_pid}'],
+                                        timeout=5, env=environment)
+        self.conversation(conversation, str(self.work))
+        denied, _ = self.open_session(name, resume=(conversation,), extra=environment, owned=True)
+        self.assertNotEqual(denied.wait(timeout=10), 0)
+        self.register(conversation, int(panes.strip()), name)
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.resize(master, 40, 120)
+        foreign = subprocess.Popen([*server, 'attach-session', '-t', '=' + name], stdin=slave, stdout=slave,
+                                   stderr=slave, env=environment)
+        self.addCleanup(foreign.wait, timeout=5)
+        self.addCleanup(foreign.kill)
+        self.assertTrue(self.wait_gone(lambda: subprocess.check_output([*server, 'list-clients'], env=environment)))
+        busy, _ = self.open_session(name, resume=(conversation,), extra=environment, owned=True)
+        self.assertNotEqual(busy.wait(timeout=10), 0)
+        self.assertIn('занята', busy.stdout.read().decode())
+        self.assertIsNone(foreign.poll())
+        foreign.terminate()
+        foreign.wait(timeout=5)
+        self.assertTrue(self.wait_gone(lambda: not subprocess.check_output([*server, 'list-clients'], env=environment)))
+        token = 'e' * 32
+        process, terminal = self.open_session(name, token, resume=(conversation,), extra=environment, owned=True)
+        self.read_until(process, 'подключена'.encode())
+        os.write(terminal, b'owned\r')
+        self.read_until(process, 'эхо:owned'.encode())
+        self.release('f' * 32)
+        self.assertIsNone(process.poll())
+        self.release(token)
+        self.assertTrue(self.wait_gone(lambda: process.poll() is not None), 'реле осталось подключено')
+        self.assertEqual(process.wait(timeout=15), 0)
 
     @unittest.skipUnless(shutil.which('tmux'), 'нужен настоящий tmux')
     def test_real_tmux_create_resume_and_reenter(self):
