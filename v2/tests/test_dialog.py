@@ -33,6 +33,12 @@ event = json.loads(input())
 text = event['message']['content']
 with Path('received').open('a') as log:
     print(sys.argv[-2], sys.argv[-1], text, file=log)
+if text == 'stream':
+    assert '--include-partial-messages' in sys.argv
+    print(json.dumps({'type':'stream_event','event':{'type':'content_block_delta',
+        'delta':{'type':'text_delta','text':'Начало'}}}), flush=True)
+    time.sleep(1.5)
+    text = 'Начало и конец'
 if text == 'wait':
     time.sleep(120)
 if text == 'permission':
@@ -70,6 +76,19 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sys.argv[-1],
             for owner, text in [(self.dialog, 'история'), (str(uuid4()), 'чужой текст')]
         ]
         (directory / (self.dialog + '.jsonl')).write_text(''.join(json.dumps(item) + '\n' for item in records))
+
+    def test_stream_is_visible_before_final_result(self) -> None:
+        self.request('new', 'stream')
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            reply = self.request('status')
+            if reply.get('text'):
+                self.assertEqual(reply, {'state': 'running', 'text': 'Начало'})
+                break
+            time.sleep(0.05)
+        else:
+            self.fail('нет промежуточного текста')
+        self.assertEqual(self.wait('done')['text'], 'Начало и конец')
 
     def test_create_resume_and_recover_lost_reply(self) -> None:
         self.guest.drop_reply = 1

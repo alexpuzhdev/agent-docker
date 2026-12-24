@@ -109,7 +109,7 @@ func (d dialogDraft) load() (string, error) {
 		return "", errors.New("недоступный черновик")
 	}
 	data, err := readRegular(path, draftLimit+1, true)
-	if err != nil || len(data) > draftLimit || printable(string(data)) != string(data) {
+	if err != nil || len(data) > draftLimit || draftText(string(data)) != string(data) {
 		return "", errors.New("повреждённый черновик")
 	}
 	return string(data), nil
