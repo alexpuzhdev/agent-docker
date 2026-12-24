@@ -20,6 +20,13 @@ class KaitenStub(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def do_POST(self) -> None:
+        self.server.calls.append((self.path, self.headers.get('Authorization')))
+        self.server.sent.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(self.server.code)
+        self.end_headers()
+        self.wfile.write(json.dumps({'id': 42, 'card_id': self.server.card['id']}).encode())
+
     def do_GET(self) -> None:
         self.server.calls.append((self.path, self.headers.get('Authorization')))
         self.send_response(self.server.code)
@@ -29,6 +36,7 @@ class KaitenStub(BaseHTTPRequestHandler):
 
 
 class TestServer(ThreadingHTTPServer):
+    sent: list[dict[str, str]]
     calls: list[tuple[str, str | None]]
     code: int
     card: dict[str, Any]
@@ -65,6 +73,7 @@ class TrackerTest(unittest.TestCase):
             'aliases': {'Пример': 'project-1', 'Пример API': 'project-2'},
         }
         self.server.code = 200
+        self.server.sent = []
         self.server.calls = []
         self.server.card = {
             'id': 98765, 'board_id': 17, 'column_id': 21, 'archived': False, 'condition': 1,
@@ -91,6 +100,46 @@ class TrackerTest(unittest.TestCase):
     def configure(self, ok: bool = True) -> None:
         self.config.write_text(json.dumps(self.settings))
         self.cli('configure', str(self.config), '--token-fd', '0', ok=ok)
+
+    def summary(self, operation: str, data: dict[str, str], ok: bool = True) -> dict[str, Any]:
+        env = dict(os.environ, V2_STATE_DIR=str(self.root), SSL_CERT_FILE=str(self.authority.ca_certificate))
+        result = subprocess.run([sys.executable, '-B', '-m', 'v2.host.tracker_comment', operation],
+                                cwd=Path(__file__).resolve().parents[2], env=env, input=json.dumps(data),
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertNotIn(self.token, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        return json.loads(result.stdout) if ok else {}
+
+    def test_summary_is_bound_to_view_and_posted_once(self) -> None:
+        card = json.loads(self.cli('binding', 'task-1').stdout)
+        data = {'alias': 'task-1', 'binding': card['binding'],
+                'message': 'repo-01 work-01, repo-02 work-02. Проверил Иван Иванов'}
+        preview = self.summary('preview', data)
+        self.assertNotIn('Иван', preview['text'])
+        self.assertEqual(self.server.sent, [])
+        data.update(revision=preview['revision'])
+        self.summary('publish', {**data, 'message': 'Другая сводка'}, ok=False)
+        self.server.card['title'] = 'Изменена'
+        self.summary('publish', data, ok=False)
+        self.assertEqual(self.server.sent, [])
+        current = self.summary('preview', data)
+        data.update(revision=current['revision'])
+        self.assertTrue(self.summary('publish', data)['confirmed'])
+        self.assertEqual(self.server.calls[-1], ('/api/latest/cards/98765/comments', 'Bearer ' + self.token))
+        self.summary('publish', data, ok=False)
+        self.assertEqual(self.server.sent, [{'text': current['text']}])
+        self.assertIn('repo-02 work-02', current['text'])
+        self.assertEqual(self.server.card['column_id'], 21)
+
+    def test_summary_blocks_changed_scope_and_secrets(self) -> None:
+        card = json.loads(self.cli('binding', 'task-1').stdout)
+        data = {'alias': 'task-1', 'binding': card['binding'], 'message': 'Итог'}
+        self.summary('preview', {**data, 'message': self.token}, ok=False)
+        self.summary('preview', {**data, 'binding': 'x'}, ok=False)
+        self.server.card['board_id'] = 35
+        self.summary('preview', data, ok=False)
+        self.assertEqual(self.server.sent, [])
 
     def test_dialog_catalog_and_binding(self) -> None:
         self.assertEqual(json.loads(self.cli('catalog').stdout), ['task-1'])
