@@ -1,35 +1,22 @@
 package main
 
 import (
-	"bytes"
+	"agent-docker/internal/dialog"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
-	"time"
 )
 
-type dialogRequest struct {
-	Action       string `json:"action"`
-	Conversation string `json:"conversation"`
-	Dir          string `json:"cwd,omitempty"`
-	Turn         string `json:"turn,omitempty"`
-	Prompt       string `json:"prompt,omitempty"`
-	Ticket       string `json:"ticket,omitempty"`
-}
-
-type dialogMessage struct{ Role, Text string }
-type dialogReply struct {
-	State, Text, Ticket, Reason string
-	Messages                    []dialogMessage
-}
+type dialogRequest = dialog.Request
+type dialogReply = dialog.Reply
+type dialogMessage = dialog.Message
 
 type cardLink struct{ ID, Binding string }
 type dialogRecord struct {
@@ -144,18 +131,11 @@ func (chat *inlineDialog) request(action, text string) dialogReply {
 	if action == "allow" || action == "deny" {
 		req.Ticket = chat.reply.Ticket
 	}
-	data, _ := json.Marshal(req)
-	ctx, cancel := context.WithTimeout(context.Background(), 38*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "python3", "-E", "-s", "-B", "-m", "taskd.dialog", chat.guest)
-	cmd.Dir = filepath.Join(chat.root, "v2")
-	cmd.Stdin = bytes.NewReader(data)
-	out, err := cmd.Output()
-	var reply dialogReply
-	if err != nil || json.Unmarshal(out, &reply) != nil {
-		return dialogReply{State: "unknown", Reason: "Канал недоступен. Проверьте состояние ВМ и обновление служб."}
-	}
-	return reply
+	return chat.channel().Exchange(context.Background(), req)
+}
+
+func (chat *inlineDialog) channel() dialog.Channel {
+	return dialog.Channel{Root: chat.root, VM: chat.guest}
 }
 
 func (chat *inlineDialog) history() {
@@ -238,7 +218,7 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 			return err
 		}
 		chat.view.input = line{}
-		chat.messages = append(chat.messages, dialogMessage{"user", text})
+		chat.messages = append(chat.messages, dialogMessage{Role: "user", Text: text})
 	}
 	if reply.State == "permission" || reply.State == "running" {
 		return nil
@@ -254,7 +234,7 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 	}
 	switch reply.State {
 	case "done":
-		chat.messages = append(chat.messages, dialogMessage{"assistant", reply.Text})
+		chat.messages = append(chat.messages, dialogMessage{Role: "assistant", Text: reply.Text})
 		if len(chat.messages) > 40 {
 			chat.messages = chat.messages[len(chat.messages)-40:]
 		}
