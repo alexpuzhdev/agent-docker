@@ -49,8 +49,8 @@ func execute(args []string, console streams) int {
 		return showStatus(root, act.vm, console)
 	case kindShell:
 		return runShell(root, console)
-	case kindMenu:
-		return runMenu(root, console)
+	case kindMenu, kindChats:
+		return runMenu(root, console, act.kind == kindChats)
 	case kindResume:
 		return resumeSession(root, act.vm, console)
 	default:

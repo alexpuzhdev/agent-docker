@@ -103,7 +103,9 @@ class AtriceScreenTest(unittest.TestCase):
                 raise
         return bytes(output)
 
-    def open_menu(self, wait_file: Path | None = None, running: bool = False, colored: bool = False) -> int:
+    def open_menu(
+        self, wait_file: Path | None = None, running: bool = False, colored: bool = False, *, chats: bool = False,
+    ) -> int:
         manage_log = self.root / "manage-calls"
         manage_log.write_text("")
         pid, descriptor = pty.fork()
@@ -120,7 +122,10 @@ class AtriceScreenTest(unittest.TestCase):
             if colored:
                 env.pop("NO_COLOR")
                 env["COLORTERM"] = "truecolor"
-            os.execve(self.binary, [str(self.binary), "--root", str(self.root)], env)
+            args = [str(self.binary), "--root", str(self.root)]
+            if not chats:
+                args.append("menu")
+            os.execve(self.binary, args, env)
         self.addCleanup(self.close_menu, pid, descriptor)
         return descriptor
 
@@ -213,6 +218,21 @@ class AtriceScreenTest(unittest.TestCase):
         self.command(descriptor, b"refresh\r")
         self.read_until(descriptor, b"vm-11")
         self.assertEqual(calls.read_text(), before + "ps\n")
+        os.write(descriptor, b"\x04")
+        self.read_until(descriptor, LEAVE_SCREEN)
+
+    def test_chats_open_first_and_escape_shows_inventory(self) -> None:
+        descriptor = self.open_menu(chats=True, running=True)
+        first = self.read_until(descriptor, "Ctrl+D выход".encode())
+        self.assertIn("Чаты · vm-09".encode(), first)
+        for command in (b"/git", b"/team", b"/review", b"/kaiten"):
+            self.assertIn(command, first)
+        os.write(descriptor, b"\x14")
+        self.read_until(descriptor, b"/kaiten")
+        os.write(descriptor, b"\x1b")
+        self.read_until(descriptor, "Ctrl+D выход".encode())
+        os.write(descriptor, b"\x1b")
+        self.read_until(descriptor, b"> vm-09")
         os.write(descriptor, b"\x04")
         self.read_until(descriptor, LEAVE_SCREEN)
 
