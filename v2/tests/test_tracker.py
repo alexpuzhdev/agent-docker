@@ -92,6 +92,18 @@ class TrackerTest(unittest.TestCase):
         self.config.write_text(json.dumps(self.settings))
         self.cli('configure', str(self.config), '--token-fd', '0', ok=ok)
 
+    def test_dialog_catalog_and_binding(self) -> None:
+        self.assertEqual(json.loads(self.cli('catalog').stdout), ['task-1'])
+        self.assertEqual(self.server.calls, [])
+        card = json.loads(self.cli('binding', 'task-1').stdout)
+        self.assertEqual(card['id'], 'task-1')
+        self.assertRegex(card['binding'], r'^[0-9a-f]{64}$')
+        self.settings['board_id'] = 18
+        self.configure()
+        self.cli('binding', 'task-1', ok=False)
+        self.server.card['board_id'] = 18
+        self.assertNotEqual(card['binding'], json.loads(self.cli('binding', 'task-1').stdout)['binding'])
+
     def test_preview_reads_only_one_card(self) -> None:
         result = self.cli('preview', 'task-1')
         self.assertEqual(self.server.calls, [('/api/latest/cards/98765', 'Bearer ' + self.token)])

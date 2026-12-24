@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -59,6 +60,10 @@ class Profile:
             raise Refused('Укажите HTTPS-адрес без пути и учётных данных.')
         if not isinstance(self.token, str) or not re.fullmatch(r'[!-~]{1,4096}', self.token):
             raise Refused('Токен отсутствует или некорректен.')
+
+    def binding(self, alias: str) -> str:
+        identity = [self.origin, self.board_id, self.cards[alias]]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def check_scope(self) -> None:
         if not self.positive(self.board_id) or not isinstance(self.cards, dict) or not self.cards or not all(
@@ -215,25 +220,45 @@ class Command:
 
 class Application:
     @staticmethod
+    def configure(store: HostProfile, args: argparse.Namespace) -> None:
+        Command(store).configure(args.settings, args.token_fd)
+
+    @staticmethod
+    def preview(store: HostProfile, args: argparse.Namespace) -> None:
+        profile = store.load()
+        audit = AuditRules((), (), (), profile.token)
+        reader = KaitenReader(profile, SecretRedactor([profile.token]))
+        tracker = Tracker(profile, reader, PreviewText(profile, audit))
+        card = tracker.preview(args.alias)
+        if args.operation == 'binding':
+            card['binding'] = profile.binding(args.alias)
+        print(json.dumps(card, ensure_ascii=False))
+
+    @staticmethod
+    def catalog(store: HostProfile, args: argparse.Namespace) -> None:
+        print(json.dumps(sorted(store.load().cards)))
+
+    @staticmethod
     def run() -> int:
         parser = argparse.ArgumentParser(description='Хостовый предпросмотр карточки Kaiten')
         commands = parser.add_subparsers(dest='operation', required=True)
         configure = commands.add_parser('configure', help='Сохранить профиль на хосте')
         configure.add_argument('settings', type=Path)
         configure.add_argument('--token-fd', type=int)
-        commands.add_parser('preview', help='Показать очищенную карточку').add_argument('alias')
+        configure.set_defaults(handler=Application.configure)
+        preview = commands.add_parser('preview', help='Показать очищенную карточку')
+        preview.add_argument('alias')
+        preview.set_defaults(handler=Application.preview)
+        catalog = commands.add_parser('catalog', help='Алиасы разрешённых карточек')
+        catalog.set_defaults(handler=Application.catalog)
+        binding = commands.add_parser('binding', help='Проверить привязку карточки')
+        binding.add_argument('alias')
+        binding.set_defaults(handler=Application.preview)
         args = parser.parse_args()
         root = Path(os.environ.get('V2_STATE_DIR') or Path(__file__).resolve().parents[2] / '.v2-state')
         store = HostProfile(root)
         try:
-            if args.operation == 'configure':
-                Command(store).configure(args.settings, args.token_fd)
-                return 0
-            profile = store.load()
-            audit = AuditRules((), (), (), profile.token)
-            reader = KaitenReader(profile, SecretRedactor([profile.token]))
-            tracker = Tracker(profile, reader, PreviewText(profile, audit))
-            print(json.dumps(tracker.preview(args.alias), ensure_ascii=False))
+            args.handler(store, args)
             return 0
         except Refused as error:
             print(error, file=sys.stderr)

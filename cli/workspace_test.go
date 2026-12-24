@@ -137,8 +137,8 @@ func TestWorkspaceAgentAndLaunch(t *testing.T) {
 		target string
 	}{
 		{[]string{"\x01", "\x1b[B", "\r"}, true, ""},
-		{[]string{"\x01", "\r", "\x0f"}, false, "vm-session-direct"},
-		{[]string{"\x0e", "\r"}, false, "vm-session-new"},
+		{[]string{"\x01", "\r", "\x0f", "\x1b"}, false, ""},
+		{[]string{"\x0e", "\x1b[B", "\r", "\r"}, false, "vm-session-new"},
 	} {
 		typeMenu(t, tc.keys...)
 		panel := dialogPanel{guest: "vm-01", names: []string{"vm-01"}}

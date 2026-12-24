@@ -13,6 +13,7 @@ import (
 )
 
 type trackerCard struct {
+	Binding     string
 	ID          string
 	Status      string
 	Title       string
@@ -94,7 +95,7 @@ func configureTracker(root string, console streams, feed *keyFeed) (string, erro
 
 func runTracker(root string, console streams, feed *keyFeed, operation, value, token string) ([]byte, error) {
 	var output []byte
-	read := operation == "preview"
+	read := operation != "configure"
 	message := "сохранение профиля"
 	if read {
 		message = "чтение карточки"
@@ -106,7 +107,10 @@ func runTracker(root string, console streams, feed *keyFeed, operation, value, t
 		if !read {
 			args = append(args, "--token-fd", "0")
 		}
-		cmd := exec.CommandContext(deadline, "python3", append(args, "--", value)...)
+		if operation != "catalog" {
+			args = append(args, "--", value)
+		}
+		cmd := exec.CommandContext(deadline, "python3", args...)
 		cmd.Dir = root
 		if !read {
 			cmd.Stdin = strings.NewReader(token + "\n")

@@ -293,5 +293,9 @@ missing 'переход по страницам не запускает гост
 code=$(target vm-sessions-history 0)
 check 'на остановленной ВМ цель отказала' "$code" 1
 
+code=$(RESUME=claude-0123456789abcdef CONVERSATION="$conversation" target vm-session-direct 1)
+check 'прямой вход по идентификатору' "$code" 0
+contains 'гость проверит владельца' "session.py owned  claude-0123456789abcdef $conversation" "$work/docker.log"
+
 printf '=== Итог: неудачных проверок %d ===\n' "$failures"
 test "$failures" -eq 0

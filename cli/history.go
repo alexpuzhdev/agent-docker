@@ -266,8 +266,11 @@ func sessionItems(vm VM) []sessionItem {
 			byID[conversation.ID] = true
 		} else {
 			id := byLabel[live[index].Name]
-			if suffix, reserved := strings.CutPrefix(live[index].Name, "resume-"); reserved && conversationID.MatchString(suffix) {
-				id = suffix
+			for _, prefix := range []string{"resume-", "chat-"} {
+				if suffix, reserved := strings.CutPrefix(live[index].Name, prefix); reserved && conversationID.MatchString(suffix) {
+					id = suffix
+					break
+				}
 			}
 			entry := byConversation[id]
 			if id != "" && !byID[id] && (entry == nil || entry.Status != conversationLive || entry.Session == "") {

@@ -28,6 +28,9 @@ import struct
 import subprocess
 import time
 from dataclasses import dataclass, field
+from typing import Any
+
+from .protocols import GuestChannel
 
 API = 1
 FRAME_DATA = 1
@@ -148,13 +151,13 @@ class RelayStream:
                     continue
 
 
-class GuestProtocol:
+class GuestProtocol(GuestChannel):
     def __init__(self, open_stream, ping_timeout=5.0, reply_timeout=30.0):
         self.open_stream = open_stream
         self.ping_timeout = ping_timeout
         self.reply_timeout = reply_timeout
 
-    def request(self, message, payload=None):
+    def request(self, message: dict[str, Any], payload: bytes | None = None) -> tuple[dict[str, Any], bytes]:
         """(ответ, данные). Бросает ChannelUnavailable или ChannelLost."""
         try:
             stream = self.open_stream()
@@ -170,8 +173,12 @@ class GuestProtocol:
             pong = self.reply(reader, label + '-ping', self.ping_timeout)
             if pong is None:
                 raise ChannelUnavailable('гостевая служба не ответила на ping: порт занят или служба не запущена')
-            if 'tasks' not in (pong.get('features') or []):
-                raise ChannelUnavailable('в госте не установлены поручения (нет возможности tasks)')
+            required = {'tasks': 'в госте не установлены поручения (нет возможности tasks)'}
+            if message.get('op') == 'chat':
+                required['chat'] = 'Для чата обновите гостевую службу. Доступен вход через Ctrl+O.'
+            for feature, reason in required.items():
+                if feature not in (pong.get('features') or []):
+                    raise ChannelUnavailable(reason)
             data = Frames.control(dict(message, api=API, id=label))
             if payload is not None:
                 data += Frames.frame(FRAME_DATA, payload)

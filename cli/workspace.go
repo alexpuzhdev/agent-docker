@@ -67,7 +67,7 @@ func (panel dialogPanel) frame(vm VM, cursor int, notice string, width, height i
 		}
 		footer[1] = agent + " · " + item.status() + " · " + name
 	}
-	footer = append(footer, "Enter черновик   Ctrl+O открыть   Ctrl+N новый чат", "Ctrl+A агент   Влево / вправо страницы   / действия   Esc назад")
+	footer = append(footer, "Enter чат   Ctrl+O открыть   Ctrl+N новый чат", "Ctrl+A агент   Влево / вправо страницы   / действия   Esc назад")
 	if notice != "" {
 		footer = append(footer, notice)
 	}
@@ -143,50 +143,4 @@ func (d dialogDraft) save(value string) error {
 		return closeErr
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-func editDraft(vm VM, item sessionItem, cursor int, feed *keyFeed, console streams, instance os.FileInfo) (string, error) {
-	draft := dialogDraft{vm.Dir, instance, item.itemID()}
-	value, err := draft.load()
-	if err != nil {
-		return "Не удалось открыть черновик · " + clean(err.Error()), nil
-	}
-	view := chatView{input: line{}.replace(value)}
-	name, _ := item.itemName(vm.Labels)
-	notice := "Сохраняется на хосте · Enter назад · без отправки"
-	for {
-		height, width := terminalSize()
-		box := view.editor("› ", width, height)
-		rows := []string{colors.accent(truncate("atrice · "+vm.Name+" · Claude · "+shortID(draft.id)+" · "+name, width)), truncate(draft.id, width)}
-		if room := height - 4 - len(box) - len(rows); room >= 3 {
-			rows = append(rows, sessionTable(vm, cursor, true, width, room, time.Now())...)
-		}
-		for len(rows) < height-3-len(box) {
-			rows = append(rows, "")
-		}
-		rows = append(rows, chatRule(width, "Черновик"))
-		rows = append(rows, box...)
-		rows = append(rows, chatRule(width, ""), truncate(notice, width))
-		fmt.Fprint(console.output, clearFrame+strings.Join(rows[len(rows)-height:], "\r\n")+view.cursorPosition())
-		event := feed.next()
-		if event.err != nil {
-			return "", event.err
-		}
-		if event.key == keyEscape || event.key == keyInterrupt || event.key == keyDetach || event.key == keyEnter {
-			return "Черновик сохранён на хосте", nil
-		}
-		next, action := view.input.apply(event.data)
-		if action == eventQuit {
-			return "", nil
-		}
-		if text := next.text(); text != value {
-			if err := draft.save(text); err != nil {
-				notice = "Изменение не сохранено · " + clean(err.Error())
-				continue
-			}
-			value = text
-			notice = "Сохранено на хосте · Enter назад · без отправки"
-		}
-		view.input = next
-	}
 }
