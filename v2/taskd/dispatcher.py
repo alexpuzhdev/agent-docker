@@ -25,6 +25,7 @@
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -32,11 +33,12 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Iterator
 
 from . import contract, paths
 from .guest import ChannelLost, ChannelUnavailable, Delivery, GuestExecutor, GuestProtocol, RelayStream
 from .policy import PrincipalsFile
-from .service import ACTIVE
+from .service import ACTIVE, LIVE_SESSION
 from .store import Conflict, TaskStore
 
 MAX_ATTEMPTS = 3
@@ -105,11 +107,23 @@ class Dispatcher:
         finally:
             self.release()
 
-    def step(self):
-        for phase in (self.reconcile, self.dispatch, self.cancel, self.poll):
-            phase()
-        if self.clock() - self.last_refresh >= self.refresh_seconds:
-            self.guarded(None, 'refresh', self.refresh)
+    @contextlib.contextmanager
+    def cycle(self) -> Iterator[None]:
+        """Один обмен с ВМ за раз, в том числе при отдельном процессе исполнителя."""
+        path = str(self.store.path) + '.cycle' + ('-' + self.vm if self.vm else '')
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def step(self) -> None:
+        with self.cycle():
+            for phase in (self.reconcile, self.dispatch, self.cancel, self.poll):
+                phase()
+            if self.clock() - self.last_refresh >= self.refresh_seconds:
+                self.guarded(None, 'refresh', self.refresh)
 
     def guarded(self, task, operation, action, *arguments):
         """Сбой одной задачи не останавливает исполнителя: отметка и аудит, состояние прежнее."""
@@ -426,29 +440,29 @@ class Dispatcher:
     def active_task(self, session_id):
         return self.store.active_task(session_id, ACTIVE)
 
-    def refresh(self):
+    def refresh(self) -> bool:
         self.last_refresh = self.clock()
         # live — обновить состояние; reserved и interrupted без активной задачи —
         # вернуть место, если в госте сессии нет.
-        sessions = [session for session in self.store.sessions_in_status(('live', 'reserved', 'interrupted'))
-            if (self.vm is None or session['vm'] == self.vm)
-            and (session['status'] == 'live' or not self.active_task(session['session_id']))]
+        sessions = [session for session in self.store.sessions_in_status(LIVE_SESSION, self.vm)
+                    if session['status'] == 'live' or not self.active_task(session['session_id'])]
         for start in range(0, len(sessions), 16):
             batch = sessions[start:start + 16]
             try:
                 reply = self.executor.sessions(batch)
             except (ChannelUnavailable, ChannelLost):
-                return
+                return False
             states = {item['session']: item for item in reply.get('sessions') or []}
+            if not all(isinstance(states.get(row['name'], {}).get('alive'), bool) for row in batch):
+                return False
             with self.store.transaction() as connection:
                 for session in batch:
-                    item = states.get(session['name'])
-                    if item is None:
-                        continue
+                    item = states[session['name']]
                     values = {'hook_state': (item.get('hook') or {}).get('state'), 'checked_at': self.clock()}
                     if not item.get('alive'):
                         values['status'] = 'released' if session['status'] == 'reserved' else 'gone'
                     self.store.update_session(connection, session['session_id'], **values)
+        return True
 
 
 class DispatcherCommand:
