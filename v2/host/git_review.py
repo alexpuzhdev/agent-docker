@@ -12,6 +12,7 @@ from git_projects import MirrorEngine, Project, ProjectCatalog, SettingsRefused
 
 class ProviderAPI(Protocol):
     def get(self, path: str, **params: str) -> object: ...
+    def request(self, method: str, path: str, payload: dict[str, object] | None = None) -> object: ...
 
 
 class HTTPSProvider(ProviderAPI):
@@ -24,14 +25,19 @@ class HTTPSProvider(ProviderAPI):
         self.ca = private / 'ca.pem'
 
     def get(self, path: str, **params: str) -> object:
+        return self.request('GET', path + '?' + urlencode({'per_page': 1, **params}))
+
+    def request(self, method: str, path: str, payload: dict[str, object] | None = None) -> object:
         origin = urlsplit(self.origin)
         context = ssl.create_default_context(cafile=str(self.ca) if self.ca.is_file() else None)
         token = str(self.project.settings['token'])
         auth = {'Authorization': f'Bearer {token}'} if self.github else {'PRIVATE-TOKEN': token}
-        query = urlencode({**params, 'per_page': 1})
+        data = json.dumps(payload).encode() if payload is not None else None
+        headers = {**auth, 'Accept': 'application/json', 'User-Agent': 'Atrice'}
+        if data is not None:
+            headers['Content-Type'] = 'application/json'
         with closing(http.client.HTTPSConnection(origin.netloc, timeout=8, context=context)) as client:
-            client.request('GET', f'{origin.path}{path}?{query}',
-                           headers={**auth, 'Accept': 'application/json', 'User-Agent': 'Atrice'})
+            client.request(method, origin.path + path, body=data, headers=headers)
             reply = client.getresponse()
             if reply.status != 200:
                 raise SettingsRefused(f'API вернул HTTP {reply.status}. Проверьте права профиля и сервер.')
