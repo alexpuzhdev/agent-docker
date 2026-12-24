@@ -130,6 +130,10 @@ class ChatExchange:
         tree = self.engine.output(self.engine.CLEAN, 'rev-parse', clean + '^{tree}')
         result: dict[str, Any] = {'base': ChatGrants.digest({'source': identity, 'tree': tree}),
                   'profile': ChatGrants.digest(settings), 'generation': generation}
+        result['tips'] = {
+            settings['chatRefs'][name]: {'source': ChatGrants.digest(tip['upstream']), 'clean': tip['clean']}
+            for name, tip in tips.items() if name in settings['chatRefs'] and tip['upstream']
+        }
         if include_patch:
             result.update(self.patch(settings, generation, clean))
         return result

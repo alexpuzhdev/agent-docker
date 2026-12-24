@@ -163,6 +163,11 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
         self.assertEqual(self.git('-C', str(self.alpha), 'show', 'agent/task:delta.txt'), 'added')
         self.assertEqual(self.heads(self.alpha)['refs/heads/main'], original['refs/heads/main'])
         self.assertEqual(self.at_guest(guest, 'fetch').returncode, 0)
+        updated = self.manage('vm-chat-git', 'show', self.owner, 'repo-01', 'baseline')
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        tip = json.loads(updated.stdout)['tips']['work-01']
+        self.assertEqual(len(tip['source']), 64)
+        self.assertEqual(tip['clean'], self.git('-C', str(guest), 'rev-parse', 'origin/work-01').strip())
         revision = self.action('remove', project='p1', instance='')['revision']
         self.action('revoke', project='p1', revision=revision, instance='')
         self.assertNotEqual(self.at_guest(guest, 'fetch').returncode, 0)
@@ -244,6 +249,13 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
         self.assertEqual(result.returncode, 0, result.stderr)
         view = json.loads(result.stdout)
         self.assertTrue(view['conflicts'])
+        mirror = self.manage('vm-chat-git', 'show', self.owner, 'repo-01', 'baseline')
+        self.assertEqual(mirror.returncode, 0, mirror.stderr)
+        expected = json.loads(mirror.stdout)['tips']['work-01']['source']
+        self.assertNotEqual(view['head'], expected)
+        pr['headRefOid'] = self.heads(self.alpha)['refs/heads/agent/task']
+        self.assertEqual(json.loads(self.manage(*args).stdout)['head'], expected)
+        self.assertEqual(len(view['head']), 64)
         self.assertFalse(view['partial'])
         self.assertTrue(view['entries'][1]['closed'])
         self.assertEqual(view['entries'][0]['text'], 'Проверить пустой ответ')
