@@ -20,6 +20,7 @@ type dialogMessage = dialog.Message
 
 type cardLink struct{ ID, Binding string }
 type dialogRecord struct {
+	Review                  *reviewBinding
 	Card                    cardLink
 	Turn, Digest, Mode, Dir string
 }
@@ -154,7 +155,9 @@ func (chat *inlineDialog) history() {
 
 func digestPrompt(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
 
-func (chat *inlineDialog) send() error {
+func (chat *inlineDialog) send() error { return chat.submit(nil) }
+
+func (chat *inlineDialog) submit(binding *reviewBinding) error {
 	owner, err := gitChatOwner(chat.dir)
 	if err != nil {
 		return err
@@ -178,6 +181,7 @@ func (chat *inlineDialog) send() error {
 		if err != nil {
 			return err
 		}
+		record.Review = binding
 		record.Turn, record.Digest, record.Dir = strings.ReplaceAll(id, "-", ""), digestPrompt(text), chat.cwd
 		record.Mode = "resume"
 		if chat.fresh {
@@ -188,6 +192,19 @@ func (chat *inlineDialog) send() error {
 		}
 	} else if chat.reply.State != "missing" || record.Digest != digestPrompt(text) {
 		return errors.New("сначала проверьте предыдущий ход")
+	}
+	if record.Review != nil && binding == nil {
+		screen := forgeScreen{teamUI: teamUI{root: chat.root}, chat: chat, target: record.Review.Target}
+		view, err := screen.read()
+		if err != nil || record.Review.valid(chat, view) != nil {
+			if err = chat.store(dialogRecord{Card: record.Card}); err != nil {
+				return err
+			}
+			if err = chat.updateInput(chat.view.input.reset()); err != nil {
+				return err
+			}
+			return errors.New("повтор отменён, откройте /review заново")
+		}
 	}
 	result := chat.request(record.Mode, text)
 	if result.State == "refused" {
@@ -249,6 +266,11 @@ func (chat *inlineDialog) accept(reply dialogReply) error {
 	}
 	switch reply.State {
 	case "done":
+		if binding := chat.record.Review; binding != nil && binding.Clean != "" {
+			if err := binding.save(chat, reply.Text); err != nil {
+				return err
+			}
+		}
 		chat.messages = append(chat.messages, dialogMessage{Role: "assistant", Text: reply.Text})
 		if len(chat.messages) > 40 {
 			chat.messages = chat.messages[len(chat.messages)-40:]
