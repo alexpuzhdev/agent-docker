@@ -215,25 +215,33 @@ class Command:
 
 class Application:
     @staticmethod
+    def configure(store: HostProfile, args: argparse.Namespace) -> None:
+        Command(store).configure(args.settings, args.token_fd)
+
+    @staticmethod
+    def preview(store: HostProfile, args: argparse.Namespace) -> None:
+        profile = store.load()
+        audit = AuditRules((), (), (), profile.token)
+        reader = KaitenReader(profile, SecretRedactor([profile.token]))
+        tracker = Tracker(profile, reader, PreviewText(profile, audit))
+        print(json.dumps(tracker.preview(args.alias), ensure_ascii=False))
+
+    @staticmethod
     def run() -> int:
         parser = argparse.ArgumentParser(description='Хостовый предпросмотр карточки Kaiten')
         commands = parser.add_subparsers(dest='operation', required=True)
         configure = commands.add_parser('configure', help='Сохранить профиль на хосте')
         configure.add_argument('settings', type=Path)
         configure.add_argument('--token-fd', type=int)
-        commands.add_parser('preview', help='Показать очищенную карточку').add_argument('alias')
+        configure.set_defaults(handler=Application.configure)
+        preview = commands.add_parser('preview', help='Показать очищенную карточку')
+        preview.add_argument('alias')
+        preview.set_defaults(handler=Application.preview)
         args = parser.parse_args()
         root = Path(os.environ.get('V2_STATE_DIR') or Path(__file__).resolve().parents[2] / '.v2-state')
         store = HostProfile(root)
         try:
-            if args.operation == 'configure':
-                Command(store).configure(args.settings, args.token_fd)
-                return 0
-            profile = store.load()
-            audit = AuditRules((), (), (), profile.token)
-            reader = KaitenReader(profile, SecretRedactor([profile.token]))
-            tracker = Tracker(profile, reader, PreviewText(profile, audit))
-            print(json.dumps(tracker.preview(args.alias), ensure_ascii=False))
+            args.handler(store, args)
             return 0
         except Refused as error:
             print(error, file=sys.stderr)

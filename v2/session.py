@@ -47,7 +47,9 @@ import sys
 import termios
 import time
 import tty
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any, Protocol
 
 from terminal_stream import TERMINAL_RESET, Stream
 
@@ -92,7 +94,19 @@ def control_frame(message):
     return frame(FRAME_CONTROL, json.dumps(message, ensure_ascii=False).encode())
 
 
-class Link:
+class SessionChannel(Protocol):
+    link: socket.socket
+
+    def send(self, data: bytes) -> None: ...
+
+    def take(self) -> tuple[int, bytes] | None: ...
+
+    def fill(self) -> None: ...
+
+    def control(self, deadline: float, label: str | None = None) -> dict[str, Any] | None: ...
+
+
+class Link(SessionChannel):
     """Кадры на сокете порта: тип, длина, содержимое."""
 
     def __init__(self, link):
@@ -172,37 +186,41 @@ def leaving(number, frame_object):
     raise Leaving
 
 
-def relay_processes(token):
-    """Процессы реле этого входа: совпадение по токену и командной строке.
+class RelayOwner:
+    @staticmethod
+    def relay_processes(token: str) -> list[int]:
+        if not token:
+            return []
+        needle = ('%s=%s' % (TOKEN_NAME, token)).encode()
+        with os.scandir('/proc') as entries:
+            return RelayOwner.matching(entries, needle)
 
-    Условия намеренно строгие: это должен быть процесс нашего session.py в
-    операции open, и в его окружении должен стоять ровно тот токен, который
-    выдали этому входу. Иначе не делается ничего — чужое живое подключение
-    освобождение не трогает.
-    """
-    found = []
-    if not token:
+    @staticmethod
+    def matching(entries: Iterator[os.DirEntry[str]], needle: bytes) -> list[int]:
+        found = []
+        for candidate in entries:
+            entry = Path(candidate.path)
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == os.getpid():
+                continue
+            try:
+                command = (entry / 'cmdline').read_bytes().split(b'\0')
+                environ = (entry / 'environ').read_bytes()
+            except OSError:
+                continue
+            if not any(part.endswith(b'session.py') for part in command):
+                continue
+            if b'open' not in command:
+                continue
+            if needle not in environ.split(b'\0'):
+                continue
+            found.append(pid)
         return found
-    needle = ('%s=%s' % (TOKEN_NAME, token)).encode()
-    for entry in os.listdir('/proc'):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == os.getpid():
-            continue
-        try:
-            command = Path('/proc/%d/cmdline' % pid).read_bytes().split(b'\0')
-            environ = Path('/proc/%d/environ' % pid).read_bytes()
-        except OSError:
-            continue
-        if not any(part.endswith(b'session.py') for part in command):
-            continue
-        if b'open' not in command:
-            continue
-        if needle not in environ.split(b'\0'):
-            continue
-        found.append(pid)
-    return found
+
+
+relay_processes = RelayOwner.relay_processes
 
 
 def release(token):
@@ -382,119 +400,163 @@ def ask_once(channel, request):
     return channel.control(OPEN_DEADLINE, label)
 
 
-def open_session(name, conversation='', cwd=''):
-    if not SESSION_NAME.match(name or ''):
-        raise SystemExit('Имя сессии не подходит: ожидались буквы, цифры и дефис.')
-    if conversation and len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT:
-        raise SystemExit('Каталог разговора длиннее %d байт UTF-8: такой путь протокол '
-                         'прямого входа не передаёт. Ничего не запущено.' % PATH_LIMIT)
-    if not sys.stdin.isatty():
-        raise SystemExit('Прямой вход в сессию требует интерактивного терминала.')
-    try:
-        link = connect()
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise SystemExit('Прямого пути в сессии у этого гостя нет: '
-                         'порт появляется при следующем запуске ВМ.')
-    except OSError as error:
-        raise SystemExit('Прямой путь в сессии недоступен: %s' % error)
-    with link:
-        channel = Link(link)
-        descriptor = sys.stdin.fileno()
-        rows, cols = size(descriptor)
-        base = {'api': API, 'session': name, 'rows': rows, 'cols': cols}
-        notes = []
+class DirectSession:
+    def __init__(
+        self, dial: Callable[[], socket.socket], channel_for: Callable[[socket.socket], SessionChannel],
+    ) -> None:
+        self.dial = dial
+        self.channel_for = channel_for
+
+    @staticmethod
+    def check_input(name: str, conversation: str, cwd: str) -> None:
+        checks: tuple[tuple[Callable[[], bool], str], ...] = (
+            (
+                lambda: not SESSION_NAME.match(name or ''),
+                'Имя сессии не подходит: ожидались буквы, цифры и дефис.',
+            ),
+            (
+                lambda: bool(conversation) and len(cwd.encode('utf-8', 'surrogatepass')) > PATH_LIMIT,
+                (f'Каталог разговора длиннее {PATH_LIMIT} байт UTF-8: такой путь протокол '
+                 'прямого входа не передаёт. Ничего не запущено.'),
+            ),
+            (
+                lambda: not sys.stdin.isatty(),
+                'Прямой вход в сессию требует интерактивного терминала.',
+            ),
+        )
+        reason: str | None = next((message for failed, message in checks if failed()), None)
+        if reason is not None:
+            raise SystemExit(reason)
+
+    @staticmethod
+    def check_answer(answer: dict[str, Any] | None) -> None:
+        data: dict[str, Any] = answer or {}
+        checks: tuple[tuple[Callable[[], bool], Callable[[], str]], ...] = (
+            (
+                lambda: answer is None,
+                lambda: 'Служба прямого входа не ответила: она не установлена или не запущена в этом госте.',
+            ),
+            (
+                lambda: data.get('event') == 'closed',
+                lambda: 'Служба закрыла вход, не успев подтвердить его: повторите вход.',
+            ),
+            (
+                lambda: data.get('ok') is not True,
+                lambda: 'Прямой вход отказал: ' + safe(data.get('error') or 'причина не названа'),
+            ),
+        )
+        reason: str | None = next((message() for failed, message in checks if failed()), None)
+        if reason is not None:
+            raise SystemExit(reason)
+
+    @staticmethod
+    def request(
+        channel: SessionChannel, base: dict[str, Any], conversation: str, cwd: str, notes: list[str],
+    ) -> dict[str, Any] | None:
         created = os.environ.get('AGENT_DOCKER_SESSION_ID', '')
         title = os.environ.get('AGENT_DOCKER_SESSION_TITLE', '')
         if conversation:
-            # Возобновление — своя операция: служба прежней сборки откажет ей
-            # до запуска, а не выполнит как open с лишними полями.
             answer = ask_once(channel, dict(base, op='resume', resume=conversation, cwd=cwd))
             if answer is not None and answer.get('error') == UNSUPPORTED:
                 raise SystemExit('Служба прямого входа в госте прежней сборки не умеет '
                                  'продолжать разговоры: обновите образ гостя. Ничего не запущено.')
-        elif created or title:
-            request = dict(base, op='create')
-            if created:
-                request['conversation'] = created
-            if title:
-                request['title'] = title
-            answer = ask_once(channel, request)
-            if answer is not None and answer.get('error') == UNSUPPORTED:
-                # Служба прежней сборки: имя и ID ей не передать. Сессия
-                # создаётся как прежде, и об этом говорится прямо.
-                notes.append('Служба гостя прежней сборки: имя и идентификатор не переданы Claude.')
-                answer = ask_once(channel, dict(base, op='open'))
-            elif answer is not None and answer.get('ok') is True:
-                applied = answer.get('applied') if isinstance(answer.get('applied'), dict) else {}
-                if title and applied.get('name') is not True:
-                    notes.append('Claude в госте не знает --name: имя не передано Claude.')
-                if created and applied.get('id') is not True:
-                    notes.append('Claude в госте не знает --session-id: идентификатор не передан.')
-        else:
+            return answer
+        if not (created or title):
+            return ask_once(channel, dict(base, op='open'))
+        request = dict(base, op='create')
+        if created:
+            request['conversation'] = created
+        if title:
+            request['title'] = title
+        answer = ask_once(channel, request)
+        if answer is not None and answer.get('error') == UNSUPPORTED:
+            notes.append('Служба гостя прежней сборки: имя и идентификатор не переданы Claude.')
             answer = ask_once(channel, dict(base, op='open'))
-        if answer is None:
-            raise SystemExit('Служба прямого входа не ответила: она не установлена '
-                             'или не запущена в этом госте.')
-        if answer.get('event') == 'closed':
-            # Служба не смогла передать ответ и уже закрыла клиент: это не
-            # отказ по существу, а обрыв на пути, и вход можно повторить.
-            raise SystemExit('Служба закрыла вход, не успев подтвердить его: повторите вход.')
-        if answer.get('ok') is not True:
-            raise SystemExit('Прямой вход отказал: %s' %
-                             safe(answer.get('error') or 'причина не названа'))
-        for note in notes:
-            print(note, flush=True)
-        saved = termios.tcgetattr(descriptor)
-        read_end, write_end = os.pipe()
-        os.set_blocking(write_end, False)
+        elif answer is not None and answer.get('ok') is True:
+            applied = answer.get('applied') if isinstance(answer.get('applied'), dict) else {}
+            if title and applied.get('name') is not True:
+                notes.append('Claude в госте не знает --name: имя не передано Claude.')
+            if created and applied.get('id') is not True:
+                notes.append('Claude в госте не знает --session-id: идентификатор не передан.')
+        return answer
+
+    def open_session(self, name: str, conversation: str = '', cwd: str = '') -> int:
+        self.check_input(name, conversation, cwd)
         try:
-            tty.setraw(descriptor)
-            if os.environ.get('AGENT_DOCKER_CONSOLE_MOUSE') == 'off':
-                restore(sys.stdout.fileno())
-            signal.signal(signal.SIGWINCH, resized(descriptor, write_end))
-            signal.signal(signal.SIGHUP, leaving)
-            signal.signal(signal.SIGTERM, leaving)
-            print('\r\nСессия %s. Для выхода нажмите Ctrl+].\r'
-                  % ('создана' if answer.get('created') else 'подключена'), flush=True)
-            relay(channel, descriptor, read_end)
-        except Leaving:
-            # Уход без Ctrl+]: просим службу отсоединить клиента, чтобы сессия
-            # сразу перестала быть подключённой и путь освободился.
+            link = self.dial()
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise SystemExit('Прямого пути в сессии у этого гостя нет: '
+                             'порт появляется при следующем запуске ВМ.')
+        except OSError as error:
+            raise SystemExit('Прямой путь в сессии недоступен: %s' % error)
+        with link:
+            channel = self.channel_for(link)
+            descriptor = sys.stdin.fileno()
+            rows, cols = size(descriptor)
+            base = {'api': API, 'session': name, 'rows': rows, 'cols': cols}
+            notes: list[str] = []
+            answer = DirectSession.request(channel, base, conversation, cwd, notes)
+            self.check_answer(answer)
+            assert answer is not None
+            for note in notes:
+                print(note, flush=True)
+            saved = termios.tcgetattr(descriptor)
+            read_end, write_end = os.pipe()
+            os.set_blocking(write_end, False)
             try:
-                channel.send(control_frame({'api': API, 'op': 'detach'}))
-            except OSError:
-                pass
-        except Gone:
-            pass
-        finally:
-            for number in (signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM):
-                signal.signal(number, signal.SIG_DFL)
-            for end in (read_end, write_end):
+                tty.setraw(descriptor)
+                if os.environ.get('AGENT_DOCKER_CONSOLE_MOUSE') == 'off':
+                    restore(sys.stdout.fileno())
+                signal.signal(signal.SIGWINCH, resized(descriptor, write_end))
+                signal.signal(signal.SIGHUP, leaving)
+                signal.signal(signal.SIGTERM, leaving)
+                print('\r\nСессия %s. Для выхода нажмите Ctrl+].\r'
+                      % ('создана' if answer.get('created') else 'подключена'), flush=True)
+                relay(channel, descriptor, read_end)
+            except Leaving:
                 try:
-                    os.close(end)
+                    channel.send(control_frame({'api': API, 'op': 'detach'}))
                 except OSError:
                     pass
-            restore(sys.stdout.fileno())
-            try:
-                termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
-            except (termios.error, OSError):
+            except Gone:
                 pass
-    return 0
+            finally:
+                for number in (signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM):
+                    signal.signal(number, signal.SIG_DFL)
+                for end in (read_end, write_end):
+                    try:
+                        os.close(end)
+                    except OSError:
+                        pass
+                restore(sys.stdout.fileno())
+                try:
+                    termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
+                except (termios.error, OSError):
+                    pass
+        return 0
 
 
-def main():
-    operation = sys.argv[1] if len(sys.argv) > 1 else ''
-    if operation == 'probe':
-        return probe()
-    if operation == '--release':
-        # Третий аргумент — токен того входа, чьё реле просят завершить.
-        return release(sys.argv[3] if len(sys.argv) > 3 else '')
-    if operation == 'open':
-        # Четвёртый и пятый аргументы есть только у возобновления разговора.
-        return open_session(sys.argv[3] if len(sys.argv) > 3 else '',
-                            sys.argv[4] if len(sys.argv) > 4 else '',
-                            sys.argv[5] if len(sys.argv) > 5 else '')
-    raise SystemExit('Неизвестная операция прямого входа: %s' % operation)
+class SessionApplication:
+    @staticmethod
+    def open_session(name: str, conversation: str = '', cwd: str = '') -> int:
+        return DirectSession(connect, Link).open_session(name, conversation, cwd)
+
+    @staticmethod
+    def main() -> int:
+        operation, _, first, second, third = (sys.argv[1:] + [''] * 5)[:5]
+        handlers: dict[str, Callable[[], int]] = {
+            'probe': probe,
+            '--release': lambda: release(first),
+            'open': lambda: open_session(first, second, third),
+        }
+        handler: Callable[[], int] | None = handlers.get(operation)
+        if handler is None:
+            raise SystemExit('Неизвестная операция прямого входа: %s' % operation)
+        return handler()
+
+
+open_session = SessionApplication.open_session
+main = SessionApplication.main
 
 
 if __name__ == '__main__':
