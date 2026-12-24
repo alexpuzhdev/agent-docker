@@ -118,6 +118,10 @@ class ChatGitTest(ProjectsStand):
 
     def gateway(self) -> str:
         (self.bin / 'docker').write_text("""#!/bin/bash
+if [[ $(ulimit -v) == 1048576 && ${MALLOC_ARENA_MAX:-0} != 2 ]]; then
+    echo 'runtime/cgo: pthread_create failed' >&2
+    exit 1
+fi
 case "$*" in
 *" ps -q vm") echo vm;;
 "inspect "*) echo agent-docker-v2-vm-07_guest;;

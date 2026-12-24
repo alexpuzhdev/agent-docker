@@ -146,6 +146,64 @@ class DefaultsAndGrantsTest(BridgeCase):
         self.assertIn('principals.json не прочитан', task['attention'])
 
 
+class SessionRecoveryTest(BridgeCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.allow(project='atrice')
+        self.arguments = {'vm': 'vm-05', 'project': 'atrice', 'label': 'проверка', 'instructions': 'Вычисли 2+2'}
+        task, ui = self.call('submit_task', request_id='recover-before', **self.arguments)
+        self.bridge.handle({'op': 'approve', 'task_id': task['task_id']})
+        self.wait(task['task_id'], ('completed',))
+        self.bridge.close()
+        self.session = ui['session_id']
+        self.name = ui['session_name']
+
+    def test_closed_session_is_replaced_before_approval(self) -> None:
+        with self.store.transaction() as connection:
+            self.store.update_session(connection, self.session, hook_state='idle')
+        self.guest.tmux('kill-session', '-t', '=' + self.name)
+        self.assertEqual(self.guest.sessions(), set())
+        _, card = self.call('submit_task', request_id='recover-restart', **self.arguments)
+        self.assertTrue(card['creates_session'])
+        self.assertNotEqual(card['session_id'], self.session)
+        self.assertEqual(self.store.session(self.session)['status'], 'gone')
+
+    def test_completed_session_reused_after_idle_hook(self) -> None:
+        with self.store.transaction() as connection:
+            self.store.update_session(connection, self.session, hook_state='busy')
+        result, card = self.call('submit_task', request_id='recover-next', **self.arguments)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(card['creates_session'])
+        self.assertEqual(card['session_id'], self.session)
+        self.assertEqual(self.store.session(self.session)['hook_state'], 'idle')
+
+    def test_listing_rechecks_hook_even_without_another_task(self) -> None:
+        with self.store.transaction() as connection:
+            self.store.update_session(connection, self.session, hook_state='busy')
+        listed, _ = self.call('list_sessions', vm='vm-05')
+        self.assertEqual([item['state'] for item in listed['sessions']], ['idle'])
+        self.guest.busy_port = True
+        offline, _ = self.call('list_sessions')
+        self.assertEqual([item['state'] for item in offline['sessions']], ['unknown'])
+
+    def test_unavailable_guest_cannot_confirm_idle_session(self) -> None:
+        self.guest.busy_port = True
+        result, card = self.call('submit_task', request_id='recover-unavailable', **self.arguments)
+        self.assertEqual((result.get('error'), card), ('session-state-unknown', {}))
+        duplicate, _ = self.call('submit_task', request_id='recover-before', **self.arguments)
+        self.assertTrue(duplicate['duplicate'])
+
+    def test_external_dispatcher_allows_read_only_refresh(self) -> None:
+        other = self.bridge.dispatchers.factory('vm-05')
+        other.acquire()
+        self.addCleanup(other.release)
+        result, card = self.call('submit_task', request_id='recover-external', **self.arguments)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(card['session_id'], self.session)
+        self.assertEqual(result['state'], 'awaiting_approval')
+        self.assertEqual(self.guest.sessions(), {self.name})
+
+
 class AssignmentTest(BridgeCase):
     def test_single_project_is_implied_and_card_shows_folder_but_model_does_not_see_it(self):
         self.allow()
