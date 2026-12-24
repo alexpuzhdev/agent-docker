@@ -1,13 +1,25 @@
+import http.server
 import json
+import ssl
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from test_git_projects import GITHUB_TOKEN, ProjectsStand
+from fake_forge import TestAuthority
+from test_git_projects import GITHUB_TOKEN, GITLAB_ORIGIN, GITLAB_TOKEN, ProjectsStand
+from test_git_review import ReviewEndpoint
+
+
+class SnapshotEndpoint(ReviewEndpoint):
+    def do_POST(self) -> None:
+        data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append(data)
+        self.do_GET()
 
 
 class ChatGitTest(ProjectsStand):
@@ -185,3 +197,79 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
         preview = self.action('preview', project='p1', write=['agent/task'], instance='volume-b')
         self.action('apply', project='p1', write=['agent/task'], instance='volume-b', revision=preview['revision'])
         self.assertTrue(self.action('list', instance='volume-b')['projects'][0]['active'])
+
+    def forge_server(self) -> http.server.ThreadingHTTPServer:
+        authority = TestAuthority(self.work / 'ca', 'review')
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SnapshotEndpoint)
+        self.addCleanup(server.server_close)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(authority.cert_path, authority.key_path)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.calls = []
+        server.requests = []
+        server.code = 200
+        server.responses = {}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        script = self.project / 'v2/host/git_review.py'
+        script.write_text(script.read_text().replace(
+            "'https://api.github.com' if self.github else project.origin",
+            repr(f'https://localhost:{server.server_port}')))
+        self.settings('add', request={
+            'provider': 'gitlab', 'origin': GITLAB_ORIGIN, 'repository': 'group/sub/beta',
+            'baseBranch': 'main', 'write': True, 'branchRules': {'write': ['agent/*']},
+        }, token=GITLAB_TOKEN)
+        for profile in ('p1', 'p2'):
+            self.set_ca(profile, authority.ca_pem)
+            self.assign(profile, write=['agent/task'])
+        self.sync()
+        self.gateway()
+        return server
+
+    def test_discussion_preview(self) -> None:
+        server = self.forge_server()
+        page = {'hasNextPage': False}
+        body = '> secret-quote\nПроверить пустой ответ\nhttps://sample.invalid/a\nTOKEN=fixture\n' + GITHUB_TOKEN
+        body += '\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC-KEY-BODY\n-----END PRIVATE KEY-----'
+        body += '\n-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC-UNTERMINATED'
+        thread = {'id': 'private-id', 'isResolved': False, 'isOutdated': False, 'path': 'a.go', 'line': 10,
+                  'comments': {'pageInfo': page, 'nodes': [{'body': body, 'author': {'login': 'person'}}]}}
+        pr = {'state': 'OPEN', 'headRefOid': 'a' * 40, 'headRefName': 'agent/task', 'baseRefName': 'main',
+              'headRepository': {'nameWithOwner': 'owner/alpha'}, 'mergeable': 'CONFLICTING',
+              'commits': {'nodes': [{'commit': {'statusCheckRollup': {'state': 'FAILURE'}}}]},
+              'reviewThreads': {'pageInfo': page, 'nodes': [thread, {**thread, 'isResolved': True}]}}
+        server.responses['/graphql'] = {'data': {'repository': {'pullRequest': pr}}}
+        args = ('vm-chat-review', self.owner, 'repo-01', 'work-01', '7')
+        result = self.manage(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        view = json.loads(result.stdout)
+        self.assertTrue(view['conflicts'])
+        self.assertFalse(view['partial'])
+        self.assertTrue(view['entries'][1]['closed'])
+        self.assertEqual(view['entries'][0]['text'], 'Проверить пустой ответ')
+        for secret in ('private-id', 'person', 'owner/alpha', 'agent/task', GITHUB_TOKEN, 'fixture', 'secret-quote'):
+            self.assertNotIn(secret, result.stdout)
+        self.assertEqual(server.requests[0]['variables']['number'], 7)
+        page['hasNextPage'] = True
+        self.assertTrue(json.loads(self.manage(*args).stdout)['partial'])
+        pr['headRefName'] = 'another'
+        self.assertNotEqual(self.manage(*args).returncode, 0)
+        server.code = 403
+        self.assertIn('403', self.manage(*args).stderr)
+        server.code = 200
+        path = '/api/v4/projects/group%2Fsub%2Fbeta/merge_requests/8'
+        server.responses[path] = {
+            'iid': 8, 'source_branch': 'agent/task', 'target_branch': 'main', 'source_project_id': 1,
+            'target_project_id': 1, 'state': 'opened', 'has_conflicts': False,
+            'sha': 'b' * 40, 'diff_refs': {'head_sha': 'b' * 40},
+            'head_pipeline': {'sha': 'b' * 40, 'status': 'failed', 'trace': 'raw-log'},
+        }
+        note = {'system': False, 'body': body, 'position': {'head_sha': 'a' * 40, 'new_path': 'a.go'}}
+        server.responses[path + '/discussions'] = [{'id': 'd', 'notes': [note, {'system': True, 'body': 'private'}]}]
+        result = self.manage('vm-chat-review', self.owner, 'repo-02', 'work-01', '8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        view = json.loads(result.stdout)
+        self.assertEqual(view['checks'], ['failed'])
+        self.assertTrue(view['entries'][0]['outdated'])
+        self.assertNotIn('private', result.stdout)
+        self.assertNotIn('raw-log', result.stdout)
