@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,7 @@ func (chat *inlineDialog) frame(width, height int) string {
 		}
 	}
 	box := chat.view.editor("› ", width, height)
-	help := "Ctrl+S отправить   /kaiten   Ctrl+K карточка   Enter сохранить   Esc назад"
+	help := "Enter отправить   Alt+Enter строка   /help   Ctrl+K карточка   Esc назад"
 	notice := chat.notice
 	if chat.record.Turn != "" {
 		help = "Ctrl+R проверить   Ctrl+C прервать   Esc назад"
@@ -33,15 +34,16 @@ func (chat *inlineDialog) frame(width, height int) string {
 			help = "Ctrl+S повторить   Ctrl+R проверить   Esc назад"
 		}
 	}
+	if chat.query != "" || chat.searching {
+		notice = "Поиск · " + chat.query
+		help = "Esc сбросить поиск   Enter оставить фильтр"
+	}
 	footer := []string{truncate(notice, width), chatRule(width, "Черновик")}
 	footer = append(footer, box...)
 	footer = append(footer, chatRule(width, ""), truncate(help, width))
-	rows := []string{colors.accent(truncate(title, width)), truncate(chat.id, width)}
+	rows := []string{colors.accent(truncate(title, width))}
 	room := max(0, height-len(rows)-len(footer))
-	var body []string
-	for _, msg := range chat.messages {
-		body = append(body, chatRows(chatEntry{role: msg.Role, text: msg.Text}, width, false)...)
-	}
+	body := chat.body(width)
 	chat.scroll = min(chat.scroll, max(0, len(body)-room))
 	end := len(body) - chat.scroll
 	rows = append(rows, body[max(0, end-room):end]...)
@@ -179,6 +181,23 @@ func (chat *inlineDialog) card(alias string, feed *keyFeed, console streams) (tr
 }
 
 func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) (bool, error) {
+	if event.key == keyEscape && (chat.searching || chat.query != "" || chat.help) {
+		chat.searching = false
+		chat.query = ""
+		chat.help = false
+		chat.scroll = 0
+		return false, nil
+	}
+	if chat.searching {
+		if event.key == keyEnter {
+			chat.searching = false
+			return false, nil
+		}
+		q, _ := line{}.replace(chat.query).apply(event.data)
+		chat.query = strings.ToLower(q.text())
+		chat.scroll = 0
+		return false, nil
+	}
 	switch event.key {
 	case keyEscape, keyDetach, keyEndOfStream:
 		return true, nil
@@ -187,8 +206,15 @@ func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) 
 			return true, nil
 		}
 		return false, chat.accept(chat.request("cancel", ""))
-	case 19:
-		return false, chat.send()
+	case 6:
+		chat.searching = true
+		chat.query = ""
+		return false, nil
+	case keyTab:
+		chat.view.details = !chat.view.details
+		return false, nil
+	case keyEnter, 19:
+		return false, chat.command(feed, console)
 	case 18:
 		if chat.record.Turn != "" {
 			return false, chat.accept(chat.request("status", ""))
@@ -200,16 +226,7 @@ func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) 
 			return false, chat.permission(feed, console)
 		}
 		return false, nil
-	case keyEnter, 11:
-		if event.key == keyEnter {
-			if strings.TrimSpace(chat.view.input.text()) != "/kaiten" {
-				return true, nil
-			}
-			if err := chat.save(""); err != nil {
-				return false, err
-			}
-			chat.view.input = line{}
-		}
+	case 11:
 		return false, chat.link(feed, console)
 	}
 	switch string(event.data) {
@@ -220,20 +237,7 @@ func (chat *inlineDialog) handle(event menuKey, feed *keyFeed, console streams) 
 		chat.scroll = max(0, chat.scroll-5)
 		return false, nil
 	}
-	if chat.record.Turn != "" {
-		return false, nil
-	}
-	next, action := chat.view.input.apply(event.data)
-	if action == eventQuit {
-		return true, nil
-	}
-	if next.text() != chat.view.input.text() {
-		if err := chat.save(next.text()); err != nil {
-			return false, err
-		}
-	}
-	chat.view.input = next
-	return false, nil
+	return false, chat.edit(event, feed)
 }
 
 func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console streams, instance os.FileInfo, fresh bool) (string, error) {
@@ -247,6 +251,8 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 		return "Не удалось открыть чат · " + plainText(err.Error()), nil
 	}
 	defer lock.Close()
+	fmt.Fprint(console.output, "\x1b[?2004h")
+	defer fmt.Fprint(console.output, "\x1b[?2004l")
 	fmt.Fprint(console.output, clearFrame, "Открывается чат · ", vm.Name)
 	if chat.record.Turn == "" {
 		chat.history()
@@ -267,6 +273,7 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 			}
 		}
 	}
+	chat.recallHistory()
 	if alias := chat.record.Card.ID; alias != "" {
 		card, err := chat.card(alias, feed, console)
 		if err != nil || card.Binding != chat.record.Card.Binding {
@@ -274,19 +281,41 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 			chat.notice = "Карточка недоступна или алиас изменился · привязка сохранена"
 		}
 	}
-	nextPoll := time.Now().Add(time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var polling <-chan dialogReply
+	var pollTurn string
+	nextPoll := time.Now().Add(400 * time.Millisecond)
+	tty := interactive()
+	last := ""
 	for {
 		height, width := terminalSize()
-		fmt.Fprint(console.output, chat.frame(width, height))
-		if chat.reply.State == "running" && interactive() && len(feed.queue) == 0 {
-			if !inputReady(max(0, time.Until(nextPoll))) {
-				if time.Now().Before(nextPoll) {
-					continue
+		frame := chat.frame(width, height)
+		if frame != last {
+			fmt.Fprint(console.output, frame)
+			last = frame
+		}
+		if tty && len(feed.queue) == 0 {
+			select {
+			case reply := <-polling:
+				polling = nil
+				if chat.record.Turn == pollTurn && chat.reply.State == "running" {
+					if err = chat.accept(reply); err != nil {
+						chat.notice = plainText(err.Error())
+					}
 				}
-				if err = chat.accept(chat.request("status", "")); err != nil {
-					chat.notice = plainText(err.Error())
+				nextPoll = time.Now().Add(300 * time.Millisecond)
+				continue
+			default:
+			}
+			if chat.reply.State == "running" && polling == nil && !time.Now().Before(nextPoll) {
+				if _, err := chat.path(); err != nil {
+					return "", err
 				}
-				nextPoll = time.Now().Add(time.Second)
+				pollTurn = chat.record.Turn
+				polling = chat.channel().Poll(ctx, dialogRequest{Conversation: chat.id, Turn: pollTurn, Dir: chat.record.Dir})
+			}
+			if !inputReady(180 * time.Millisecond) {
 				continue
 			}
 		}
@@ -294,7 +323,22 @@ func editDialog(root string, vm VM, item sessionItem, feed *keyFeed, console str
 		if event.err != nil {
 			return "", event.err
 		}
+		if polling != nil && (event.key == keyInterrupt || event.key == 18 || event.key == keyEnter) {
+			reply := <-polling
+			polling = nil
+			if chat.record.Turn == pollTurn && chat.reply.State == "running" {
+				if err = chat.accept(reply); err != nil {
+					chat.notice = plainText(err.Error())
+				}
+			}
+			if event.key == keyInterrupt && chat.record.Turn == "" {
+				continue
+			}
+		}
 		exit, err := chat.handle(event, feed, console)
+		if event.key == 11 || event.key == 16 || event.key == keyEnter {
+			last = ""
+		}
 		if exit {
 			return "Черновик сохранён на хосте", nil
 		}

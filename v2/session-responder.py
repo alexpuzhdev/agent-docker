@@ -1710,6 +1710,31 @@ class TurnFiles(TurnStorage):
             raise TaskRefused('conflict', 'решение уже принято')
 
 
+class TurnProgress:
+    """Снимок видимого текста для повторного подключения во время ответа."""
+
+    def __init__(self, files: TurnStorage) -> None:
+        self.files = files
+        self.text = ''
+        self.published = 0.0
+
+    def observe(self, event: dict[str, Any]) -> None:
+        if event.get('type') != 'stream_event':
+            return
+        fragment = event.get('event') or {}
+        if fragment.get('type') == 'message_start':
+            self.text = ''
+            self.published = 0.0
+        delta = fragment.get('delta') or {}
+        if delta.get('type') != 'text_delta' or not isinstance(delta.get('text'), str):
+            return
+        self.text = (self.text + delta['text'])[-32000:]
+        now = time.monotonic()
+        if now - self.published >= 0.15:
+            self.files.publish('running', text=self.text)
+            self.published = now
+
+
 class ClaudeTurn:
     """Один ход Claude Code с отдельными stdin и stdout. Ввод терминала не используется."""
 
@@ -1754,6 +1779,7 @@ class ClaudeTurn:
         child.stdin.write(json.dumps(greeting).encode() + b'\n')
         child.stdin.flush()
         buffer = b''
+        progress = TurnProgress(self.files)
         while True:
             self.check_cancel()
             if not select.select([child.stdout], [], [], 0.15)[0]:
@@ -1765,6 +1791,7 @@ class ClaudeTurn:
             while b'\n' in buffer:
                 line, buffer = buffer.split(b'\n', 1)
                 event = json.loads(line)
+                progress.observe(event)
                 if event['type'] == 'control_request':
                     child.stdin.write(json.dumps(self.permission(event)).encode() + b'\n')
                     child.stdin.flush()
@@ -1778,7 +1805,7 @@ class ClaudeTurn:
 
     def run(self, prompt: str, fresh: bool) -> None:
         args = ['claude', '-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
-                '--permission-prompt-tool', 'stdio', '--permission-mode', 'default',
+                '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', 'default',
                 '--session-id' if fresh else '--resume', self.conversation]
         self.check_cancel()
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
