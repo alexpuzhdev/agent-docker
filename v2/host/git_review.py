@@ -12,6 +12,7 @@ from git_projects import MirrorEngine, Project, ProjectCatalog, SettingsRefused
 
 class ProviderAPI(Protocol):
     def get(self, path: str, **params: str) -> object: ...
+    def request(self, method: str, path: str, payload: dict[str, object] | None = None) -> object: ...
 
 
 class HTTPSProvider(ProviderAPI):

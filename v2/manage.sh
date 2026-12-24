@@ -1562,6 +1562,13 @@ configured() {
     load_config
 }
 
+if [[ $target = vm-chat-review ]]; then
+    set_name "${VM:?}"
+    configured
+    instance=$(chat_volume) || fail 'ВМ недоступна.'
+    shift
+    exec python3 "$root/v2/host/forge_cli.py" "$VM_STATE" "$instance" "$@"
+fi
 if [[ $target = vm-chat-git ]]; then
     set_name "${VM:?}"
     configured
