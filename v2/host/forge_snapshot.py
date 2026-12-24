@@ -56,6 +56,7 @@ class Snapshot:
 
 
 class Forge(Protocol):
+    def publish(self, number: int, thread: str, text: str) -> None: ...
     def read(self, branch: str, base: str, number: int) -> Snapshot: ...
 
 
@@ -87,6 +88,22 @@ class GitHub(Forge):
             raise TypeError
         bodies = tuple(note['body'] for note in item['comments']['nodes'])
         return Discussion(item['id'], item['isResolved'], item['isOutdated'], item['path'], item['line'], bodies)
+
+    def publish(self, number: int, thread: str, text: str) -> None:
+        query = """mutation Resolve($thread: ID!) {
+          resolveReviewThread(input: {threadId:$thread}) { thread { isResolved } }
+        }"""
+        variables = {'thread': thread}
+        if text:
+            query = """mutation Reply($thread: ID!, $body: String!) {
+              addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId:$thread, body:$body}) {
+                clientMutationId
+              }
+            }"""
+            variables['body'] = text
+        response = self.api.request('POST', '/graphql', {'query': query, 'variables': variables})
+        if not isinstance(response, dict) or response.get('errors'):
+            raise SettingsRefused('Провайдер не подтвердил действие.')
 
     def read(self, branch: str, base: str, number: int) -> Snapshot:
         owner, repo = self.repository.split('/')
@@ -125,6 +142,15 @@ class GitLab(Forge):
         outdated = bool(position) and position.get('head_sha') != head
         return Discussion(item['id'], first.get('resolved') is True, outdated, position.get('new_path', ''),
                           position.get('new_line'), tuple(note['body'] for note in notes))
+
+    def publish(self, number: int, thread: str, text: str) -> None:
+        if not re.fullmatch('[a-zA-Z0-9_-]+', thread):
+            raise SettingsRefused('Некорректный адрес обсуждения.')
+        path = self.prefix + str(number) + '/discussions/' + thread
+        if text:
+            self.api.request('POST', path + '/notes', {'body': text})
+        else:
+            self.api.request('PUT', path, {'resolved': True})
 
     def read(self, branch: str, base: str, number: int) -> Snapshot:
         path = self.prefix + str(number)

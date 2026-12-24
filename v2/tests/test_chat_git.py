@@ -19,7 +19,28 @@ class SnapshotEndpoint(ReviewEndpoint):
     def do_POST(self) -> None:
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append(data)
+        if data.get('query', '').startswith('mutation'):
+            self.server.writes.append(data)
+            thread = self.server.thread
+            variables = data['variables']
+            if 'body' in variables:
+                thread['comments']['nodes'].append({'body': variables['body']})
+            else:
+                thread['isResolved'] = True
+            self.close_connection = True
+            return
+        if self.path.endswith('/notes'):
+            self.server.writes.append(data)
+            self.server.note.append({'system': False, 'body': data['body']})
+            self.close_connection = True
+            return
         self.do_GET()
+
+    def do_PUT(self) -> None:
+        data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.writes.append(data)
+        self.server.note[0]['resolved'] = data['resolved']
+        self.close_connection = True
 
 
 class ChatGitTest(ProjectsStand):
@@ -212,6 +233,7 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
         server.socket = context.wrap_socket(server.socket, server_side=True)
         server.calls = []
         server.requests = []
+        server.writes = []
         server.code = 200
         server.responses = {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -285,3 +307,52 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));"""
         self.assertTrue(view['entries'][0]['outdated'])
         self.assertNotIn('private', result.stdout)
         self.assertNotIn('raw-log', result.stdout)
+
+    def test_confirm_publication_after_lost_reply(self) -> None:
+        server = self.forge_server()
+        page = {'hasNextPage': False}
+        server.thread = {'id': 'thread', 'isResolved': False, 'isOutdated': False, 'path': 'a.go', 'line': 10,
+                         'comments': {'pageInfo': page, 'nodes': [{'body': 'Проверить минимум'}]}}
+        pr = {'state': 'OPEN', 'headRefOid': 'a' * 40, 'headRefName': 'agent/task', 'baseRefName': 'main',
+              'headRepository': {'nameWithOwner': 'owner/alpha'}, 'mergeable': 'MERGEABLE',
+              'commits': {'nodes': [{'commit': {'statusCheckRollup': {'state': 'SUCCESS'}}}]},
+              'reviewThreads': {'pageInfo': page, 'nodes': [server.thread]}}
+        server.responses['/graphql'] = {'data': {'repository': {'pullRequest': pr}}}
+        path = '/api/v4/projects/group%2Fsub%2Fbeta/merge_requests/8'
+        server.responses[path] = {
+            'iid': 8, 'source_branch': 'agent/task', 'target_branch': 'main', 'source_project_id': 1,
+            'target_project_id': 1, 'state': 'opened', 'has_conflicts': False,
+            'sha': 'b' * 40, 'diff_refs': {'head_sha': 'b' * 40},
+        }
+        server.note = [{'system': False, 'body': 'Проверить максимум', 'resolved': False}]
+        server.responses[path + '/discussions'] = [{'id': 'd', 'notes': server.note}]
+        for i, number in enumerate(('7', '8'), start=1):
+            args = ('vm-chat-review', self.owner, f'repo-{i:02}', 'work-01', number)
+            with subprocess.Popen(['bash', str(self.project / 'v2/manage.sh'), *args], env={**self.env, 'VM': self.VM},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as status:
+                self.assertEqual(status.wait(timeout=4), 0)
+                assert status.stdout
+                view = json.loads(status.stdout.read())
+            request = {'index': 1, 'revision': view['revision'], 'text': 'Проверено тестом', 'resolve': False}
+            if number == '7':
+                pr['headRefOid'] = 'c' * 40
+                self.assertNotEqual(self.manage(*args, 'publish', stdin=json.dumps(request)).returncode, 0)
+                pr['headRefOid'] = 'a' * 40
+                server.thread['comments']['nodes'][0]['body'] = 'Правка'
+                self.assertNotEqual(self.manage(*args, 'publish', stdin=json.dumps(request)).returncode, 0)
+                server.thread['comments']['nodes'][0]['body'] = 'Проверить минимум'
+                self.assertEqual(len(server.writes), 0)
+            sent = self.manage(*args, 'publish', stdin=json.dumps(request))
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            self.assertIn('Ответ найден', sent.stdout)
+            self.assertNotEqual(self.manage(*args, 'publish', stdin=json.dumps(request)).returncode, 0)
+            updated = json.loads(self.manage(*args).stdout)
+            self.assertFalse(updated['entries'][0]['closed'])
+            request.update(revision=updated['revision'])
+            self.assertEqual(self.manage(*args, 'publish', stdin=json.dumps(request)).returncode, 0)
+            self.assertEqual(len(server.writes), 2 * i - 1)
+            request.update(resolve=True, text='')
+            closed = self.manage(*args, 'publish', stdin=json.dumps(request))
+            self.assertEqual(closed.returncode, 0, closed.stderr)
+            self.assertTrue(json.loads(self.manage(*args).stdout)['entries'][0]['closed'])
+            self.assertEqual(len(server.writes), 2 * i)
