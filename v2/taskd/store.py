@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id);
+CREATE INDEX IF NOT EXISTS sessions_vm_status_project ON sessions(vm, status, principal, project);
 CREATE INDEX IF NOT EXISTS sessions_idle_project ON sessions(principal, vm, project)
     WHERE status = 'live' AND hook_state = 'idle';
 """
@@ -277,6 +278,11 @@ class TaskStore:
         return self.one(query.format(states=self.placeholders(active)), (principal, vm, project, *active, label),
                         connection)
 
+    def has_project_sessions(self, principal: str, vm: str, project: str, statuses: tuple[str, ...]) -> bool:
+        query = ('SELECT 1 FROM sessions WHERE principal = ? AND vm = ? AND project = ? '
+                 f'AND status IN ({self.placeholders(statuses)}) LIMIT 1')
+        return self.one(query, (principal, vm, project, *statuses)) is not None
+
     def principal_sessions(self, principal, vm, statuses, connection=None):
         """Сессии принципала в ВМ с этими статусами, по времени создания."""
         return self.all('SELECT * FROM sessions WHERE principal = ? AND vm = ? AND status IN (%s) '
@@ -299,10 +305,12 @@ class TaskStore:
         return self.one("SELECT COUNT(*) AS n FROM audit WHERE operation = ? "
                         "AND json_extract(detail, '$.task_id') = ?", (operation, task_id))['n']
 
-    def sessions_in_status(self, statuses):
+    def sessions_in_status(self, statuses: tuple[str, ...], vm: str | None = None) -> list[dict[str, Any]]:
         """Сессии с этими статусами, по времени создания."""
-        return self.all('SELECT * FROM sessions WHERE status IN (%s) ORDER BY created' % self.placeholders(statuses),
-                        tuple(statuses))
+        query = f'SELECT * FROM sessions WHERE status IN ({self.placeholders(statuses)})'
+        if vm is not None:
+            return self.all(query + ' AND vm = ? ORDER BY created', (*statuses, vm))
+        return self.all(query + ' ORDER BY created', statuses)
 
     def recent_tasks(self, principal, limit):
         """Последние задачи принципала с именем и ВМ сессии."""

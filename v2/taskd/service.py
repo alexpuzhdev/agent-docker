@@ -69,8 +69,10 @@ class TaskService:
     def __init__(self, store: TaskStore, principals: GrantReader,
                  sensitive: SensitiveText | None = None, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, *,
+                 refresh_sessions: Callable[[str], bool] | None = None,
                  catalog_factory: Callable[[dict[str, Any]], contract.ToolCatalog] = contract.ToolCatalog) -> None:
         self.store = store
+        self.refresh_sessions = refresh_sessions
         self.submit_catalog = catalog_factory(contract.SUBMIT_SCHEMAS)
         self.principals = principals
         self.sensitive = sensitive or SensitiveText([])
@@ -132,6 +134,7 @@ class TaskService:
         if vm is not None and grant.vm(vm) is None:
             raise Refusal('forbidden', 'эта ВМ не разрешена')
         vms = [vm] if vm else sorted(grant.vms)
+        unavailable = {name for name in vms if self.refresh_sessions and not self.refresh_sessions(name)}
         sessions, places = [], []
         with self.store.reading() as connection:
             for name in vms:
@@ -139,6 +142,8 @@ class TaskService:
                 rows = self.own_sessions(principal, name, connection)
                 rows = [row for row in rows if row['project'] in vm_grant.projects]
                 for row in rows:
+                    if name in unavailable:
+                        row['hook_state'] = None
                     sessions.append(self.session_view(row, connection))
                 places.append({'vm': name, 'projects': sorted(vm_grant.projects)})
         with self.store.transaction() as connection:
@@ -175,11 +180,24 @@ class TaskService:
             if rejected:
                 raise Refusal('instructions-rejected', message)
 
+    def verify_sessions(self, grant: Grant, arguments: dict[str, Any]) -> None:
+        """Опрос до транзакции. Повтор запроса не зависит от доступности ВМ."""
+        vm, project = arguments['vm'], arguments['project']
+        if self.refresh_sessions is None or grant.project_dir(vm, project) is None:
+            return
+        if self.store.request(grant.principal, arguments['request_id']):
+            return
+        existing = self.store.has_project_sessions(grant.principal, vm, project, LIVE_SESSION)
+        if existing and not self.refresh_sessions(vm):
+            raise Refusal('session-state-unknown', 'Не удалось сверить сессии с ВМ. Повторите запрос.')
+
     def _register(self, principal: str, arguments: dict[str, Any], operation: str) -> dict[str, Any]:
         grant = self.grant(principal)
         instructions = arguments['instructions']
         self.check_instructions(instructions)
         automatic = operation == 'submit_task'
+        if automatic:
+            self.verify_sessions(grant, arguments)
         body_sha = ContentDigest.of({'operation': operation, 'arguments': arguments} if automatic else arguments)
         request_id = arguments['request_id']
         with self.store.transaction() as connection:

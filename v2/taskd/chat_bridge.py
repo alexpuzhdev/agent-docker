@@ -111,6 +111,15 @@ class DispatcherThreads:
             thread.start()
             return 'running'
 
+    def refresh(self, vm: str) -> bool:
+        """Сверка перед назначением без старта второго цикла доставки."""
+        dispatcher = self.factory(vm)
+        try:
+            with dispatcher.cycle():
+                return dispatcher.refresh()
+        except OSError:
+            return False
+
     def loop(self, dispatcher, stop):
         try:
             while not stop.is_set():
@@ -137,15 +146,16 @@ class ChatBridge:
     """validator — проверка отчётов для исполнителей моста; создаёт её BridgeProcess.build."""
 
     def __init__(self, store, principals_file, executor_for, validator: contract.ReportValidator, sensitive=None,
-                 spool=contract.SPOOL, dispatcher_options=None, interval=1.0, executor_kind='relay'):
+                 spool=contract.SPOOL, dispatcher_options=None, interval=1.0, executor_kind='relay',
+                 *, service_factory: type[TaskService] = TaskService):
         self.store = store
         self.principals = principals_file
-        self.service = TaskService(store, principals_file, sensitive)
         self.executor_kind = executor_kind
         options = dict(dispatcher_options or {})
         self.dispatchers = DispatcherThreads(
             lambda vm: Dispatcher(store, principals_file, executor_for(vm), validator, spool=spool, vm=vm, **options),
             interval)
+        self.service = service_factory(store, principals_file, sensitive, refresh_sessions=self.dispatchers.refresh)
 
     # Протокол -------------------------------------------------------------
 

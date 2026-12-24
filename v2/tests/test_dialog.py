@@ -141,6 +141,17 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sys.argv[-1],
         self.assertNotIn('чужой текст', str(reply))
         self.assertTrue(reply['reason'])
 
+    def test_history_crosses_large_metadata_and_split_lines(self) -> None:
+        self.history()
+        transcript = next((self.guest.claude_dir / 'projects').rglob('*.jsonl'))
+        with transcript.open('a') as source:
+            source.write(json.dumps({'type': 'progress', 'data': 'x' * 650000}) + '\n')
+            source.write(json.dumps({'sessionId': self.dialog, 'cwd': str(self.guest.project),
+                                     'type': 'assistant', 'message': {'content': 'ответ'}}) + '\n')
+            source.write(json.dumps({'type': 'progress', 'data': 'y' * 524250}) + '\n')
+        self.assertEqual(self.request('history')['messages'], [
+            {'role': 'user', 'text': 'история'}, {'role': 'assistant', 'text': 'ответ'}])
+
     def test_long_project_key_still_reads_history(self) -> None:
         self.history()
         shortened = self.guest.claude_dir / 'projects' / 'shortened'

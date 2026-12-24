@@ -70,7 +70,7 @@ import subprocess
 import sys
 import termios
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, ClassVar, NamedTuple, Protocol
 
 PORT = os.environ.get('AGENT_DOCKER_SESSION_PORT', '/dev/virtio-ports/atrice.session')
@@ -1847,6 +1847,32 @@ class ClaudeTurn:
 class ChatHistory:
     """Только текст сообщений выбранного разговора из ограниченного хвоста транскрипта."""
 
+    BLOCK = 512 * 1024
+    SCAN_LIMIT = 16 * 1024 * 1024
+
+    @classmethod
+    def lines(cls, descriptor: int) -> Iterator[bytes]:
+        """Читаем с конца. Части одной строки соединяем до разбора JSON."""
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        end = info.st_size
+        start = max(0, end - cls.SCAN_LIMIT)
+        suffix = b''
+        while end > start:
+            size = min(cls.BLOCK, end - start)
+            end -= size
+            block = os.pread(descriptor, size, end)
+            if len(block) != size:
+                return
+            parts = (block + suffix).split(b'\n')
+            suffix = parts[0][:cls.BLOCK + 1]
+            for line in reversed(parts[1:]):
+                if 0 < len(line) <= cls.BLOCK:
+                    yield line
+        if start == 0 and 0 < len(suffix) <= cls.BLOCK:
+            yield suffix
+
     @staticmethod
     def text(entry: dict[str, Any]) -> str:
         content = entry.get('message', {}).get('content')
@@ -1893,15 +1919,16 @@ class ChatHistory:
         descriptor = cls.transcript(conversation, cwd)
         if descriptor is None:
             return []
-        with os.fdopen(descriptor, 'rb') as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return []
-            source.seek(max(0, info.st_size - 512 * 1024))
-            lines = source.read(512 * 1024).splitlines()
+        try:
+            return cls.messages(cls.lines(descriptor), conversation, cwd)
+        finally:
+            os.close(descriptor)
+
+    @classmethod
+    def messages(cls, lines: Iterator[bytes], conversation: str, cwd: str) -> list[dict[str, str]]:
         messages = []
         budget = 128 * 1024
-        for line in reversed(lines):
+        for line in lines:
             try:
                 entry = json.loads(line)
                 if entry.get('sessionId') != conversation or entry.get('cwd') != cwd or entry.get('isMeta'):
