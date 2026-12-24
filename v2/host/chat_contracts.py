@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from .git_projects import Project, StoreStatus
@@ -36,3 +36,29 @@ class Catalog(Protocol):
 class Claims(Protocol):
     def locked(self) -> AbstractContextManager[None]: ...
     def check(self, projects: list[Project]) -> None: ...
+
+
+class SnapshotOrigin(TypedDict):
+    vm: str
+    store: str
+    profile: str
+
+
+class SnapshotRecord(TypedDict):
+    store: str
+    origin: SnapshotOrigin
+    access: dict[str, Any]
+
+
+class SnapshotCatalog(Catalog, Protocol):
+    private: Path
+    disabled_flag: Path
+    LIMIT: int
+
+    def store_public(self, store: str) -> Path: ...
+    def snapshots(self) -> dict[str, SnapshotRecord]: ...
+
+
+class SnapshotGit(Protocol):
+    def heads(self, path: Path) -> dict[str, str]: ...
+    def copy(self, source: Path, destination: Path, refs: dict[str, str]) -> None: ...

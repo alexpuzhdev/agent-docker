@@ -186,7 +186,7 @@ func fetchMenuKey() <-chan menuKey {
 
 // runMenu показывает список окружений и выполняет над ними действия.
 // Без терминала меню открыть нельзя, поэтому печатается справка.
-func runMenu(root string, console streams) int {
+func runMenu(root string, console streams, chats bool) int {
 	if !interactive() {
 		fmt.Fprint(console.output, helpText)
 		return 0
@@ -208,13 +208,10 @@ func runMenu(root string, console streams) int {
 	// на месте и ничего не оставляют в прокрутке терминала.
 	screenMotion = screen.alternate
 	defer func() { screenMotion = false }()
-	return menuLoop(root, console, screen)
+	return startMenu(root, console, screen, chats)
 }
 
-// menuLoop ведёт список ВМ. Одиночные буквы здесь только двигают курсор и
-// закрывают список; действия вызываются строкой команд «/», настройки ВМ —
-// через /settings. Терминал передаётся снаружи: тесты проходят меню без tty.
-func menuLoop(root string, console streams, screen menuTerminal) int {
+func startMenu(root string, console streams, screen menuTerminal, chats bool) int {
 	// Пока открыто меню, сообщения о недоступном docker не портят кадр:
 	// их место занимает строка состояния под списком.
 	quiet := streams{input: console.input, output: console.output, errors: io.Discard}
@@ -226,6 +223,18 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 	vms, err := loadVMs(stateRoot(root))
 	if err != nil {
 		notice = err.Error()
+	}
+	if chats && len(vms) > 0 {
+		fmt.Fprint(console.output, clearFrame, "atrice "+version+" · Чаты · загрузка ВМ")
+		if available, problem := inventoryStates(root, quiet); problem == nil && len(available) > 0 {
+			vms = available
+			for i, vm := range vms {
+				if vm.Running() {
+					cursor = i
+					break
+				}
+			}
+		}
 	}
 	chosen = selectedName(vms, cursor)
 	refresh := true
@@ -245,6 +254,32 @@ func menuLoop(root string, console streams, screen menuTerminal) int {
 	var tick <-chan time.Time
 	ticker := time.NewTicker(activityFrame)
 	defer ticker.Stop()
+	if chats && chosen != "" {
+		panel := dialogPanel{guest: chosen, names: vmNames(vms)}
+		choice, err := panel.run(root, console, quiet)
+		if errors.Is(err, io.EOF) {
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintln(console.errors, err)
+			return 1
+		}
+		chosen = panel.guest
+		cursor = selectVM(vms, chosen, cursor)
+		if panel.orchestrator {
+			chat.focus()
+			notice = chat.problem
+		}
+		if choice.target != "" {
+			if vm, found := menuVM(root, chosen, quiet, false); found {
+				notice, err = launcher.launch(vm, choice.target, choice.session, choice.environment())
+				if err != nil {
+					fmt.Fprintln(console.errors, err)
+					return 1
+				}
+			}
+		}
+	}
 	onlyRepaint := false
 	for {
 		if refresh && pending == nil {
@@ -655,13 +690,25 @@ func (panel *dialogPanel) run(root string, console, quiet streams) (sessionChoic
 				pages, instance, chosen, cursor = position.pages, position.instance, position.chosen, position.cursor
 				vm, refresh = VM{}, true
 				continue
-			case keyEnter:
+			case keyEndOfStream, keyInterrupt:
+				return sessionChoice{}, io.EOF
+			case keyEnter, chatToolsKey:
+				var tool string
+				if key == chatToolsKey {
+					tool, err = chooseChatTool(name, feed, console)
+					if err != nil {
+						return sessionChoice{}, err
+					}
+					if tool == "" {
+						continue
+					}
+				}
 				item, ok := selectedItem(items, cursor)
 				if !ok || item.itemID() == "" {
-					notice = "Для чата нужен диалог с известным ID"
+					notice = "Выберите диалог с ID или нажмите Ctrl+N для нового чата"
 					continue
 				}
-				notice, err = editDialog(root, vm, item, feed, console, instance, false)
+				notice, err = openDialogTool(root, vm, item, feed, console, instance, false, tool)
 				if err != nil {
 					return sessionChoice{}, err
 				}

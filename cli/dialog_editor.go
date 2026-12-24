@@ -71,6 +71,10 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 	if err := chat.updateInput(chat.view.input.reset()); err != nil {
 		return err
 	}
+	return chat.runTool(cmd, arg, feed, console)
+}
+
+func (chat *inlineDialog) runTool(cmd, arg string, feed *keyFeed, console streams) error {
 	switch cmd {
 	case "/review":
 		return chat.review(feed, console)

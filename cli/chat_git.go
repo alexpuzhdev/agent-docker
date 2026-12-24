@@ -53,7 +53,8 @@ func (menu chatGitMenu) title() string {
 	return "Git · " + menu.call.vm + " · " + shortID(menu.owner)
 }
 
-func (menu chatGitMenu) open(offline bool) (string, error) {
+func (menu chatGitMenu) open(chat *inlineDialog) (string, error) {
+	offline := chat == nil
 	state, err := menu.run("list", nil)
 	if err != nil {
 		return "", err
@@ -62,13 +63,8 @@ func (menu chatGitMenu) open(offline bool) (string, error) {
 		if offline {
 			return "", errors.New("у ВМ нет назначений из чата")
 		}
-		if err := menu.ui.confirm(menu.title(), []string{"Выделить ВМ этому чату? Требуется новая ВМ без проектов, копий Git и других сессий.", "Все процессы внутри ВМ смогут читать выданные файлы. Другим участникам нужны отдельные ВМ.", "В /settings сохраняются профили, выдача веток только через /git."}); err != nil {
-			return "", err
-		}
-		if _, err = menu.run("initialize", nil); err != nil {
-			return "", err
-		}
-		return "ВМ закреплена. Добавьте профиль в /settings · Git-шлюз · Проекты.", nil
+		err = (handoffMenu{teamUI: menu.ui, guest: chat}).open()
+		return chat.notice, err
 	}
 	var projects []chatGitProject
 	var labels []string
@@ -89,9 +85,16 @@ func (menu chatGitMenu) open(offline bool) (string, error) {
 	if len(projects) == 0 {
 		return "Проверьте профили в /settings · Git-шлюз · Проекты", nil
 	}
+	if !offline {
+		labels = append(labels, "Обмен снимками через локальное зеркало")
+	}
 	index, err := menu.ui.pick(menu.title(), labels)
 	if err != nil {
 		return "", err
+	}
+	if index == len(projects) {
+		err = (handoffMenu{teamUI: menu.ui, guest: chat}).open()
+		return chat.notice, err
 	}
 	project := projects[index]
 	if offline {
@@ -187,7 +190,7 @@ func (chat *inlineDialog) git(feed *keyFeed, console streams) error {
 		return err
 	}
 	menu := chatGitMenu{teamUI{root: chat.root, feed: feed, console: console}, gitProjectsCall{chat.root, chat.guest, 12 * time.Minute}, chat.id}
-	notice, err := menu.open(false)
+	notice, err := menu.open(chat)
 	chat.notice = notice
 	return err
 }

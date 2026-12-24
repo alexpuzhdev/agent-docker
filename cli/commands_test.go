@@ -130,14 +130,14 @@ func TestParseArgsLocalCommands(t *testing.T) {
 		args []string
 		kind string
 	}{
-		"без аргументов открывается список": {args: nil, kind: kindMenu},
-		"список по имени":                   {args: []string{"menu"}, kind: kindMenu},
-		"строка команд":                     {args: []string{"cmd"}, kind: kindShell},
-		"возврат в сессию":                  {args: []string{"go", "vm-01"}, kind: kindResume},
-		"список":                            {args: []string{"ls"}, kind: kindList},
-		"состояние":                         {args: []string{"status", "vm-01"}, kind: kindStatus},
-		"справка":                           {args: []string{"help"}, kind: kindHelp},
-		"версия":                            {args: []string{"version"}, kind: kindVersion},
+		"без аргументов открываются чаты": {args: nil, kind: kindChats},
+		"список по имени":                 {args: []string{"menu"}, kind: kindMenu},
+		"строка команд":                   {args: []string{"cmd"}, kind: kindShell},
+		"возврат в сессию":                {args: []string{"go", "vm-01"}, kind: kindResume},
+		"список":                          {args: []string{"ls"}, kind: kindList},
+		"состояние":                       {args: []string{"status", "vm-01"}, kind: kindStatus},
+		"справка":                         {args: []string{"help"}, kind: kindHelp},
+		"версия":                          {args: []string{"version"}, kind: kindVersion},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {

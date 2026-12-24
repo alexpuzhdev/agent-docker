@@ -263,3 +263,7 @@ func TestSettingsFramesFitTerminal(t *testing.T) {
 		t.Fatalf("низкое окно: %d строк", len(lines))
 	}
 }
+
+func menuLoop(root string, console streams, screen menuTerminal) int {
+	return startMenu(root, console, screen, false)
+}

@@ -22,7 +22,7 @@ func (s *roomScreen) brief(index int, write bool) (dialog.Brief, error) {
 		return b, err
 	}
 	b.Access, err = s.stamp(m, rights)
-	if err != nil || rights == "empty" {
+	if err != nil || textPlan(rights) {
 		return b, err
 	}
 	menu := chatGitMenu{s.teamUI, gitProjectsCall{s.root, m.VM, 10 * time.Second}, m.Conversation}
@@ -76,7 +76,7 @@ func (s *roomScreen) snapshot(b dialog.Brief, patch bool) (dialog.Solution, erro
 	if err != nil || stamp != b.Access {
 		return item, errors.New("назначение изменилось, составьте план заново")
 	}
-	if b.Project == "" && rights == "empty" {
+	if b.Project == "" && textPlan(rights) {
 		return dialog.Solution{Base: "text"}, nil
 	}
 	action := "baseline"
@@ -179,7 +179,7 @@ func (s *roomScreen) setupPlan() error {
 		return err
 	}
 	if p.Base == "text" {
-		rows = append(rows, "Без Git. Сравнение по ответам, исходный коммит и файлы не проверяются.")
+		rows = append(rows, "Сравнение по ответам. Передавайте коммиты отдельно через меню задачи.")
 	} else {
 		rows = append(rows, "Общая база · "+shortID(p.Base))
 	}
