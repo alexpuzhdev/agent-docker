@@ -1772,6 +1772,10 @@ while True:
         else
             SESSION_ID= SESSION_TITLE=
         fi
+        direct=(open '' "$RESUME")
+        if test "$target" = vm-session-direct && test -n "${CONVERSATION:-}"; then
+            direct=(owned '' "$RESUME" "$CONVERSATION")
+        fi
         # Токен этого входа — тем же способом без конвейера, что и у консоли.
         # Ушедший клиент docker exec изнутри контейнера не виден: реле
         # оставалось работать и подтверждать путь keepalive, сессия висела
@@ -1788,7 +1792,7 @@ while True:
             -e AGENT_DOCKER_SESSION_ID="${SESSION_ID:-}" \
             -e AGENT_DOCKER_SESSION_TITLE="${SESSION_TITLE:-}" \
             -e AGENT_DOCKER_SESSION_TOKEN="$token" vm \
-            python3 /opt/agent-docker/session.py open '' "$RESUME"
+            python3 /opt/agent-docker/session.py "${direct[@]}"
         ;;
     vm-shell-check)
         configured

@@ -70,6 +70,8 @@ import subprocess
 import sys
 import termios
 import time
+from collections.abc import Callable
+from typing import Any, ClassVar, NamedTuple, Protocol
 
 PORT = os.environ.get('AGENT_DOCKER_SESSION_PORT', '/dev/virtio-ports/atrice.session')
 # Сокет tmux тот же, что у агентов и у канала списка: служба не создаёт свой.
@@ -138,6 +140,11 @@ class Port:
             if not ready:
                 continue
             data = data[os.write(self.descriptor, data):]
+
+    def send_report(self, reply: dict[str, Any], label: str | None, data: bytes) -> None:
+        self.send(control_frame(dict(reply, api=API, id=label)))
+        for start in range(0, len(data), DATA_LIMIT):
+            self.send(frame(FRAME_DATA, data[start:start + DATA_LIMIT]))
 
     def fill(self):
         chunk = os.read(self.descriptor, 65536)
@@ -501,38 +508,41 @@ def transcript_confirms(conversation, cwd):
     return found == 1
 
 
-def resume_problem(name, conversation, cwd):
-    """Причина отказать в возобновлении или None.
+class ResumeCheck:
+    @staticmethod
+    def resume_problem(name: str, conversation: str, cwd: str) -> tuple[str | None, bool]:
+        if not isinstance(conversation, str) or not CONVERSATION_ID.match(conversation):
+            return 'идентификатор разговора не подходит', False
+        if name != RESUME_PREFIX + conversation:
+            return 'имя сессии возобновления не совпадает с разговором', False
+        problem = path_problem(cwd)
+        if problem:
+            return problem, False
+        if not transcript_confirms(conversation, cwd):
+            return 'разговор не подтверждён: в истории нет записи с этим идентификатором ' \
+                   'и этим каталогом', False
+        available, place = registry_place(conversation)
+        if not available:
+            return 'нельзя подтвердить, что разговор не идёт: реестр Claude Code недоступен', False
+        names = tmux_names()
+        if names is None:
+            return 'не удалось опросить сессии tmux: идущий разговор не исключён', False
+        if 'chat-' + conversation in names:
+            return 'В консоли Atrice уже идёт ход этого разговора.', False
+        if place is not None:
+            if place == name and name in names:
+                return None, True
+            if place:
+                return 'разговор уже идёт в сессии ' + place, False
+            return 'разговор уже идёт вне сессий Atrice', False
+        if name in names:
+            return 'сессия ' + name + ' уже есть, а связь с разговором не подтверждена', False
+        if not os.path.isdir(cwd):
+            return 'рабочего каталога разговора больше нет: ' + cwd, False
+        return None, False
 
-    Возвращает пару (причина, подключиться ли к уже идущей сессии).
-    """
-    if not isinstance(conversation, str) or not CONVERSATION_ID.match(conversation):
-        return 'идентификатор разговора не подходит', False
-    if name != RESUME_PREFIX + conversation:
-        return 'имя сессии возобновления не совпадает с разговором', False
-    problem = path_problem(cwd)
-    if problem:
-        return problem, False
-    if not transcript_confirms(conversation, cwd):
-        return 'разговор не подтверждён: в истории нет записи с этим идентификатором ' \
-               'и этим каталогом', False
-    available, place = registry_place(conversation)
-    if not available:
-        return 'нельзя подтвердить, что разговор не идёт: реестр Claude Code недоступен', False
-    names = tmux_names()
-    if names is None:
-        return 'не удалось опросить сессии tmux: идущий разговор не исключён', False
-    if place is not None:
-        if place == name and name in names:
-            return None, True
-        if place:
-            return 'разговор уже идёт в сессии ' + place, False
-        return 'разговор уже идёт вне сессий Atrice', False
-    if name in names:
-        return 'сессия ' + name + ' уже есть, а связь с разговором не подтверждена', False
-    if not os.path.isdir(cwd):
-        return 'рабочего каталога разговора больше нет: ' + cwd, False
-    return None, False
+
+resume_problem = ResumeCheck.resume_problem
 
 
 # Имя и идентификатор новой сессии. Имя передаётся штатно, claude --name, а
@@ -808,72 +818,69 @@ def send_to_client(descriptor, payload):
         payload = payload[os.write(descriptor, payload):]
 
 
-def relay(port, child, descriptor):
-    """Кадры порта и байты pty навстречу друг другу до ухода хоста."""
-    seen = time.monotonic()
-    partial = None
-    while True:
-        readable, _, _ = select.select([port.descriptor, descriptor], [], [], 1)
-        now = time.monotonic()
-        if port.descriptor in readable:
-            port.fill()
-            while True:
-                taken = port.take()
-                if taken is None:
-                    # Кадр пришёл не целиком. Если он не собирается слишком
-                    # долго, поток рассинхронизирован — продолжать нельзя:
-                    # байты ушли бы клиенту как попало.
-                    if port.buffer:
-                        partial = partial or now
-                        if now - partial > CLIENT_TIMEOUT:
-                            raise Gone
-                    else:
-                        partial = None
-                    break
-                partial = None
-                kind, payload = taken
-                if kind == FRAME_CONTROL:
-                    message = parsed(payload)
-                    if not isinstance(message, dict):
+class TerminalRelay:
+    @staticmethod
+    def control(port: Port, payload: bytes) -> dict[str, Any] | None:
+        message = parsed(payload)
+        if not isinstance(message, dict):
+            return None
+        if message.get('op') in ('open', 'create', 'resume', 'owned', 'ping'):
+            port.buffer = frame(FRAME_CONTROL, payload) + port.buffer
+            raise Replacement
+        return message
+
+    @staticmethod
+    def relay(port: Port, child: int, descriptor: int, terminal: 'ChatTerminal | None' = None) -> None:
+        """Кадры порта и байты pty навстречу друг другу до ухода хоста."""
+        seen = time.monotonic()
+        partial = None
+        while True:
+            readable, _, _ = select.select([port.descriptor, descriptor], [], [], 1)
+            now = time.monotonic()
+            if port.descriptor in readable:
+                port.fill()
+                while True:
+                    taken = port.take()
+                    if taken is None:
+                        if port.buffer:
+                            partial = partial or now
+                            if now - partial > CLIENT_TIMEOUT:
+                                raise Gone
+                        else:
+                            partial = None
+                        break
+                    partial = None
+                    kind, payload = taken
+                    if kind == FRAME_CONTROL:
+                        message = TerminalRelay.control(port, payload)
+                        if message is None:
+                            continue
+                        seen = now
+                        if message.get('op') == 'resize':
+                            set_size(descriptor, *window(message))
+                        elif message.get('op') == 'detach':
+                            return
                         continue
-                    if message.get('op') in ('open', 'create', 'resume', 'ping'):
-                        # Это уже другой клиент: прежний хост ушёл, не
-                        # попрощавшись. Его сессию отпускаем, а запрос
-                        # возвращаем в буфер — ответит на него serve.
-                        # Без этого запросы нового клиента обновляли счётчик
-                        # keepalive, мёртвая сессия жила вечно, и повторный
-                        # вход становился невозможен.
-                        port.buffer = frame(FRAME_CONTROL, payload) + port.buffer
-                        raise Replacement
                     seen = now
-                    if message.get('op') == 'resize':
-                        set_size(descriptor, *window(message))
-                    elif message.get('op') == 'detach':
-                        return
-                    continue
-                # Признак живого хоста — только кадры его сессии.
-                seen = now
-                if kind == FRAME_DATA:
-                    # Байты терминала идут клиенту tmux, и только ему.
-                    send_to_client(descriptor, payload)
-        if descriptor in readable:
-            try:
-                data = os.read(descriptor, 65536)
-            except OSError as error:
-                if error.errno in (errno.EIO, errno.EBADF):
-                    raise Gone from error
-                raise
-            if not data:
-                raise Gone
-            try:
+                    if kind == FRAME_DATA:
+                        if terminal is not None and not terminal.exclusive():
+                            return
+                        send_to_client(descriptor, payload)
+            if descriptor in readable:
+                try:
+                    data = os.read(descriptor, 65536)
+                except OSError as error:
+                    if error.errno in (errno.EIO, errno.EBADF):
+                        raise Gone from error
+                    raise
+                if not data:
+                    raise Gone
                 port.send(frame(FRAME_DATA, data))
-            except Gone:
-                # Порт не принимает: хост ушёл. Вывод сессии дальше не идёт,
-                # но сама сессия и агент в ней продолжают работать.
-                raise
-        if now - seen > CLIENT_TIMEOUT:
-            # Keepalive пропал: уход клиента изнутри гостя иначе не виден.
-            raise Gone
+            if now - seen > CLIENT_TIMEOUT:
+                raise Gone
+
+
+relay = TerminalRelay.relay
 
 
 # Поручения задач Atrice ------------------------------------------------------
@@ -1630,9 +1637,381 @@ class TaskOperations:
             # задачу оператору, а не повторит доставку.
             reply = {'ok': False, 'error': 'io', 'message': 'ошибка ввода-вывода: %s' % error.strerror,
                      'definite': False}
-        port.send(control_frame(dict(reply, api=API, id=label)))
-        for start in range(0, len(data), DATA_LIMIT):
-            port.send(frame(FRAME_DATA, data[start:start + DATA_LIMIT]))
+        port.send_report(reply, label, data)
+
+
+class ChatTerminal:
+    """Прямой ввод только в проверенную панель, пока у неё один клиент."""
+
+    def __init__(self, pane: dict[str, str], conversation: str) -> None:
+        self.pane = pane
+        self.conversation = conversation
+
+    def exclusive(self) -> bool:
+        return (len(clients(self.pane['session_id'])) == 1
+                and not PaneOwner.unchanged(self.pane, self.pane['session_name'], self.conversation))
+
+    @classmethod
+    def connect(cls, name: str, conversation: str, rows: int, cols: int) -> tuple[int, int, 'ChatTerminal']:
+        if not isinstance(conversation, str) or not CONVERSATION_ID.fullmatch(conversation):
+            raise Refused('нужен идентификатор разговора')
+        try:
+            pane = PaneOwner.bind(name, conversation)
+        except TaskRefused as refusal:
+            raise Refused(refusal.message) from None
+        if clients(pane['session_id']) or name.startswith('chat-'):
+            raise Refused('сессия занята, ввод отключён')
+        terminal = cls(pane, conversation)
+        child, descriptor = attach_client(name, pane['session_id'], rows, cols)
+        if not terminal.exclusive():
+            finish(child, descriptor)
+            raise Refused('сессия занята или владелец изменился')
+        return child, descriptor, terminal
+
+
+class TurnStorage(Protocol):
+    def publish(self, state: str, **fields: str) -> None: ...
+
+    def state(self) -> dict[str, Any]: ...
+
+    def decision(self, ticket: str) -> str: ...
+
+    def decide(self, ticket: str, answer: str) -> None: ...
+
+
+class TurnFiles(TurnStorage):
+    """Каталог одного хода. Запрос и решения неизменяемы, состояние заменяется атомарно."""
+
+    def __init__(self, directory: int) -> None:
+        self.directory = directory
+
+    def publish(self, state: str, **fields: str) -> None:
+        data = json.dumps(dict(state=state, **fields), ensure_ascii=False).encode()
+        if len(data) > TASK_REPORT_LIMIT:
+            raise ValueError('слишком большой ответ')
+        TaskSpool.write_file(self.directory, 'state.json', data, exclusive=False)
+
+    def state(self) -> dict[str, Any]:
+        return json.loads(read_regular(self.directory, 'state.json', TASK_REPORT_LIMIT) or b'{}')
+
+    @staticmethod
+    def marker(ticket: str) -> str:
+        if ticket != 'cancel' and not NONCE.fullmatch(ticket):
+            raise ValueError('неверный запрос решения')
+        return ticket + '.json'
+
+    def decision(self, ticket: str) -> str:
+        value = TaskSpool.read_marker(self.directory, self.marker(ticket))
+        return value.get('answer', '') if value else ''
+
+    def decide(self, ticket: str, answer: str) -> None:
+        stored = TaskSpool.write_marker(self.directory, self.marker(ticket), answer=answer)
+        if not stored and self.decision(ticket) != answer:
+            raise TaskRefused('conflict', 'решение уже принято')
+
+
+class ClaudeTurn:
+    """Один ход Claude Code с отдельными stdin и stdout. Ввод терминала не используется."""
+
+    def __init__(self, files: TurnStorage, conversation: str) -> None:
+        self.files = files
+        self.conversation = conversation
+
+    def check_cancel(self) -> None:
+        if self.files.decision('cancel'):
+            raise InterruptedError
+
+    def permission(self, event: dict[str, Any]) -> dict[str, Any]:
+        request = event['request']
+        if request.get('subtype') != 'can_use_tool' or not isinstance(request.get('input'), dict):
+            raise ValueError('неизвестный запрос')
+        ticket = os.urandom(16).hex()
+        details = json.dumps({'tool': request['tool_name'], 'input': request['input']}, ensure_ascii=False)
+        if len(details.encode()) > 16384:
+            raise ValueError('слишком большой запрос разрешения')
+        self.files.publish('permission', text=details, ticket=ticket)
+        deadline = time.monotonic() + 600
+        while not (answer := self.files.decision(ticket)) and time.monotonic() < deadline:
+            self.check_cancel()
+            time.sleep(0.15)
+        self.check_cancel()
+        if not answer:
+            try:
+                self.files.decide(ticket, 'expired')
+            except TaskRefused:
+                answer = self.files.decision(ticket)
+        result = {'behavior': 'deny', 'message': 'Нет разрешения оператора'}
+        if answer == 'allow':
+            result = {'behavior': 'allow', 'updatedInput': request['input']}
+        self.files.publish('running')
+        return {'type': 'control_response', 'response': {
+            'subtype': 'success', 'request_id': event['request_id'], 'response': result,
+        }}
+
+    def exchange(self, child: subprocess.Popen[bytes], prompt: str) -> None:
+        assert child.stdin is not None and child.stdout is not None
+        greeting = {'type': 'user', 'message': {'role': 'user', 'content': prompt}}
+        child.stdin.write(json.dumps(greeting).encode() + b'\n')
+        child.stdin.flush()
+        buffer = b''
+        while True:
+            self.check_cancel()
+            if not select.select([child.stdout], [], [], 0.15)[0]:
+                continue
+            piece = os.read(child.stdout.fileno(), DATA_LIMIT)
+            if not piece or len(buffer) > 2 * 1024 * 1024:
+                raise ValueError('нет корректного ответа')
+            buffer += piece
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                event = json.loads(line)
+                if event['type'] == 'control_request':
+                    child.stdin.write(json.dumps(self.permission(event)).encode() + b'\n')
+                    child.stdin.flush()
+                if event['type'] == 'result':
+                    if event.get('session_id') != self.conversation or event.get('is_error'):
+                        raise ValueError('ответ не подтверждён')
+                    if event['subtype'] != 'success' or not isinstance(event['result'], str):
+                        raise ValueError('нет результата')
+                    self.files.publish('done', text=event['result'])
+                    return
+
+    def run(self, prompt: str, fresh: bool) -> None:
+        args = ['claude', '-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
+                '--permission-prompt-tool', 'stdio', '--permission-mode', 'default',
+                '--session-id' if fresh else '--resume', self.conversation]
+        self.check_cancel()
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              start_new_session=True) as child:
+            try:
+                self.exchange(child, prompt)
+            finally:
+                if child.stdin:
+                    child.stdin.close()
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGTERM)
+                        try:
+                            child.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(child.pid, signal.SIGKILL)
+
+    @classmethod
+    def main(cls, root: str, turn: str, conversation: str, mode: str) -> None:
+        if not NONCE.fullmatch(turn) or not CONVERSATION_ID.fullmatch(conversation):
+            raise ValueError('неверный адрес')
+        directory = TaskSpool.open_directory(root, 'chat-' + turn)
+        files = TurnFiles(directory)
+        try:
+            prompt = read_regular(directory, 'prompt', ASSIGNMENT_LIMIT)
+            if not prompt or not TaskSpool.write_marker(directory, 'started.json'):
+                return
+            cls(files, conversation).run(prompt.decode(), mode == 'new')
+        except InterruptedError:
+            files.publish('cancelled')
+        except (ValueError, KeyError, TypeError, OSError, AttributeError, RecursionError):
+            files.publish('failed', reason='Claude не завершил ход. Проверьте авторизацию и версию в госте.')
+        finally:
+            os.close(directory)
+
+
+class ChatHistory:
+    """Только текст сообщений выбранного разговора из ограниченного хвоста транскрипта."""
+
+    @staticmethod
+    def text(entry: dict[str, Any]) -> str:
+        content = entry.get('message', {}).get('content')
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ''
+        return '\n'.join(part['text'] for part in content if isinstance(part, dict)
+                         and part.get('type') == 'text' and isinstance(part.get('text'), str))
+
+    @staticmethod
+    def confirmed_file(folder: str, conversation: str, cwd: str) -> int | None:
+        directory = storage('projects', folder)
+        if directory is None:
+            return None
+        try:
+            if not record_confirms(directory, conversation, cwd):
+                return None
+            return os.open(conversation + '.jsonl', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+
+    @classmethod
+    def transcript(cls, conversation: str, cwd: str) -> int | None:
+        direct = cls.confirmed_file(project_folder(cwd), conversation, cwd)
+        if direct is not None or not transcript_confirms(conversation, cwd):
+            return direct
+        projects = storage('projects')
+        if projects is None:
+            return None
+        try:
+            with os.scandir(projects) as folders:
+                for folder in folders:
+                    if folder.is_dir(follow_symlinks=False):
+                        descriptor = cls.confirmed_file(folder.name, conversation, cwd)
+                        if descriptor is not None:
+                            return descriptor
+        finally:
+            os.close(projects)
+        return None
+
+    @classmethod
+    def read(cls, conversation: str, cwd: str) -> list[dict[str, str]]:
+        descriptor = cls.transcript(conversation, cwd)
+        if descriptor is None:
+            return []
+        with os.fdopen(descriptor, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            source.seek(max(0, info.st_size - 512 * 1024))
+            lines = source.read(512 * 1024).splitlines()
+        messages = []
+        budget = 128 * 1024
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+                if entry.get('sessionId') != conversation or entry.get('cwd') != cwd or entry.get('isMeta'):
+                    continue
+                if entry.get('type') not in ('user', 'assistant') or entry.get('isSidechain'):
+                    continue
+                text = cls.text(entry)
+            except (ValueError, AttributeError, RecursionError):
+                continue
+            if text:
+                budget -= len(json.dumps(text, ensure_ascii=False).encode())
+                if budget < 0:
+                    break
+                messages.append({'role': entry['type'], 'text': text})
+                if len(messages) == 40:
+                    break
+        return messages[::-1]
+
+
+class ChatChannel:
+    """Запуск адресован паре (разговор, ход). При потере связи доступен тот же результат."""
+
+    def __init__(self, storage_for: Callable[[int], TurnStorage]) -> None:
+        self.storage_for = storage_for
+
+    @staticmethod
+    def available(conversation: str, cwd: str, fresh: bool) -> str:
+        names = tmux_names()
+        if names is None:
+            return 'Не удалось проверить tmux.'
+        if 'chat-' + conversation in names or RESUME_PREFIX + conversation in names:
+            return 'У разговора уже есть активный терминал.'
+        if fresh:
+            if transcript_confirms(conversation, cwd) or registry_place(conversation)[1] is not None:
+                return 'Идентификатор уже используется.'
+            return ''
+        problem = resume_problem(RESUME_PREFIX + conversation, conversation, cwd)
+        return problem[0] if problem else ''
+
+    def start(self, message: dict[str, Any], prompt: bytes, cwd: str) -> int:
+        turn, conversation = message['turn'], message['conversation']
+        mode = message['action']
+        try:
+            return TaskSpool.open_directory(TASK_ROOT, 'chat-' + turn)
+        except FileNotFoundError:
+            pass
+        TaskSpool.working_directory(cwd)
+        reason = self.available(conversation, cwd, mode == 'new')
+        if reason:
+            raise TaskRefused('unavailable', reason)
+        TaskRequest.check_fresh(message)
+        directory = TaskSpool.create_folder('chat-' + turn)
+        try:
+            TaskSpool.write_marker(directory, 'request.json', conversation=conversation, action=mode,
+                                   digest=message['assignment_sha256'], cwd=cwd)
+            TaskSpool.write_file(directory, 'prompt', prompt)
+            files = self.storage_for(directory)
+            files.publish('running')
+            command = [sys.executable, '-I', os.path.abspath(__file__), '--chat-worker',
+                       TASK_ROOT, turn, conversation, mode]
+            try:
+                create_detached('chat-' + conversation, TASK_ROWS, TASK_COLS, command, cwd)
+            except Refused:
+                files.publish('failed', reason='Нет подтверждения запуска. Проверьте историю диалога.')
+            return directory
+        except BaseException:
+            os.close(directory)
+            raise
+
+    @staticmethod
+    def control(files: TurnStorage, state: dict[str, Any], action: str, ticket: str) -> None:
+        if action in ('allow', 'deny'):
+            if state.get('state') != 'permission' or not ticket or state.get('ticket') != ticket:
+                raise TaskRefused('expired', 'разрешение устарело')
+            files.decide(ticket, action)
+        if action == 'cancel' and state.get('state') in ('running', 'permission'):
+            files.decide('cancel', 'stop')
+
+    def handle(self, port: Port, message: dict[str, Any]) -> dict[str, Any]:
+        conversation, = TaskRequest.fields(message, 'conversation')
+        cwd = message.get('cwd') or TASK_HOME
+        if not isinstance(cwd, str) or not TaskRequest.encodable(cwd) or path_problem(cwd):
+            raise TaskRefused('bad-cwd', 'неверный каталог')
+        action = message.get('action')
+        if action == 'history':
+            return {'messages': ChatHistory.read(conversation, cwd),
+                    'reason': self.available(conversation, cwd, False) or ''}
+        turn = message.get('turn')
+        if not isinstance(turn, str) or not NONCE.fullmatch(turn):
+            raise TaskRefused('bad-turn', 'неверный идентификатор хода')
+        if action not in ('status', 'cancel', 'allow', 'deny', 'new', 'resume'):
+            raise TaskRefused('bad-action', 'неверная операция чата')
+        TaskRequest.check_fresh(message)
+        send = action in ('new', 'resume')
+        if send:
+            prompt = TaskRequest.read_data(port, message.get('assignment_bytes'), message.get('assignment_sha256'))
+            directory = self.start(message, prompt, cwd)
+        else:
+            try:
+                directory = TaskSpool.open_directory(TASK_ROOT, 'chat-' + turn)
+            except FileNotFoundError:
+                return {'state': 'missing'}
+        try:
+            saved = TaskSpool.read_marker(directory, 'request.json') or {}
+            if saved.get('conversation') != conversation or saved.get('cwd') != cwd:
+                raise TaskRefused('conflict', 'другой разговор или каталог')
+            if send and (saved.get('action') != action or saved.get('digest') != message['assignment_sha256']):
+                raise TaskRefused('conflict', 'этот идентификатор уже занят')
+            files = self.storage_for(directory)
+            state = files.state()
+            if state.get('state') in ('running', 'permission') and not TaskTmux.alive('chat-' + conversation):
+                state = files.state()
+                if state.get('state') in ('running', 'permission'):
+                    return {'state': 'failed', 'reason': 'Процесс завершился. Проверьте историю.'}
+            self.control(files, state, action, message.get('ticket', ''))
+            if state.get('state') == 'permission' and files.decision(state['ticket']):
+                return {'state': 'running'}
+            return state
+        finally:
+            os.close(directory)
+
+    def serve(self, port: Port, operation: str, message: dict[str, Any], label: str | None) -> None:
+        port.data_taken = False
+        data = b''
+        try:
+            if not TaskSpool.available():
+                raise TaskRefused('tasks-off', 'обновите службы гостя')
+            result = self.handle(port, message)
+            data = json.dumps(result, ensure_ascii=False).encode()
+            reply = {'ok': True, 'report_bytes': len(data)}
+        except TaskRefused as refusal:
+            reply = {'ok': False, 'message': refusal.message, 'error': refusal.code}
+        except (OSError, ValueError, TypeError, RecursionError, AttributeError):
+            reply = {'ok': False, 'message': 'Не удалось проверить исход операции.', 'definite': False}
+        if not port.data_taken:
+            TaskRequest.drain_data(port, message)
+        port.send_report(reply, label, data)
 
 
 class HookStateLock:
@@ -1668,155 +2047,182 @@ class HookStateLock:
         TaskSpool.write_file(self.directory, conversation + '.json', json.dumps(entry).encode(), exclusive=False)
 
 
-def serve(port):
-    """Один запрос: ping или открытие сессии с последующим релеем."""
-    while True:
-        taken = port.take()
-        if taken is not None:
-            break
-        port.fill()
-    kind, payload = taken
-    if kind != FRAME_CONTROL:
-        port.send(control_frame({'api': API, 'ok': False, 'error': 'ожидалось управление'}))
-        return
-    message = parsed(payload)
-    if not isinstance(message, dict) or message.get('api') != API:
-        port.send(control_frame({'api': API, 'ok': False, 'error': 'версия протокола не та'}))
-        return
-    operation = message.get('op')
-    # Метка запроса возвращается во всех ответах на него: кадр, оставшийся от
-    # прошлого входа, не должен быть принят следующим за ответ ему.
-    label = message.get('id') if isinstance(message.get('id'), str) else None
-    if operation == 'ping':
-        # features — что служба умеет сверх open; у прежней сборки поля нет.
-        port.send(control_frame({'api': API, 'ok': tmux_check('show-options', '-s', 'exit-empty'),
-                                 'service': 'session', 'id': label,
-                                 'features': ['create', 'resume'] +
-                                 (['tasks', 'task-owner'] if TaskSpool.available() else [])}))
-        return
-    if operation in TASK_OPERATIONS:
-        TaskOperations.serve(port, operation, message, label)
-        return
-    if operation not in ('open', 'create', 'resume'):
-        port.send(control_frame({'api': API, 'ok': False, 'id': label,
-                                 'error': 'операция не поддержана'}))
-        return
+class SessionClient(NamedTuple):
+    child: int
+    descriptor: int
+    created: bool
+    applied: dict[str, bool] | None = None
+    terminal: ChatTerminal | None = None
 
-    def refuse(problem):
-        port.send(control_frame({'api': API, 'ok': False, 'id': label, 'error': problem}))
 
-    name = message.get('session')
-    if not isinstance(name, str) or not SESSION_NAME.match(name):
-        refuse('имя сессии не подходит')
-        return
-    if not tmux_check('show-options', '-s', 'exit-empty'):
-        refuse('сервер tmux недоступен')
-        return
-    conversation = cwd = None
-    agent = None
-    reply = {}
-    if operation == 'open':
+class SessionAction(Protocol):
+    @staticmethod
+    def connect(name: str, message: dict[str, Any], rows: int, cols: int) -> SessionClient: ...
+
+
+class OpenSession(SessionAction):
+    @staticmethod
+    def connect(name: str, message: dict[str, Any], rows: int, cols: int) -> SessionClient:
         if any(key in message for key in ('resume', 'cwd', 'conversation', 'title')):
-            refuse('open не продолжает разговоры и не задаёт имя: нужны resume или create')
-            return
-        if name.startswith(RESUME_PREFIX):
-            # Имя возобновления зарезервировано: open к нему только
-            # подключается, по точному идентификатору и без new-session -A.
-            # Иначе исчезновение сессии между проверкой и подключением
-            # создало бы под этим именем обычный claude.
-            target = session_id(name)
-            if target is None:
-                refuse('сессии ' + name + ' нет: разговор продолжают операцией resume')
-                return
-            if not target:
-                refuse('не удалось опросить сессии tmux: подключение не выполнено')
-                return
-            mode = 'attach'
-    elif operation == 'resume':
+            raise Refused('open не продолжает разговоры и не задаёт имя: нужны resume или create')
+        if not name.startswith(RESUME_PREFIX):
+            created = not tmux_check('has-session', '-t', '=' + name)
+            return SessionClient(*start_client(name, rows, cols), created)
+        target = session_id(name)
+        if target is None:
+            raise Refused('сессии ' + name + ' нет: разговор продолжают операцией resume')
+        if not target:
+            raise Refused('не удалось опросить сессии tmux: подключение не выполнено')
+        return SessionClient(*attach_client(name, target, rows, cols), False)
+
+
+class ResumeSession(SessionAction):
+    @staticmethod
+    def connect(name: str, message: dict[str, Any], rows: int, cols: int) -> SessionClient:
         conversation, cwd = message.get('resume'), message.get('cwd')
         problem, attach = resume_problem(name, conversation, cwd)
         if problem:
-            refuse(problem)
-            return
-        # Подключение — только к сессии, которой владеет этот разговор по
-        # реестру; иначе — создание. Режим выбран здесь и дальше не меняется.
-        mode = 'attach' if attach else 'create'
-        agent = ['claude', '--resume', conversation]
-    else:
+            raise Refused(problem)
+        if not attach:
+            target = create_detached(name, rows, cols, ['claude', '--resume', conversation], cwd)
+            return SessionClient(*attach_client(name, target, rows, cols), True)
+        target = session_id(name)
+        if target is None:
+            raise Refused('сессии ' + name + ' уже нет: подключаться не к чему')
+        if not target:
+            raise Refused('не удалось опросить сессии tmux: подключение не выполнено')
+        problem = owner_problem(conversation, name, target)
+        if problem:
+            raise Refused(problem)
+        child, descriptor = attach_client(name, target, rows, cols)
+        if owner_problem(conversation, name, target) or session_id(name) != target:
+            finish(child, descriptor)
+            raise Refused('владелец сессии ' + name + ' сменился во время подключения: подключение отменено')
+        return SessionClient(child, descriptor, False)
+
+
+class CreateSession(SessionAction):
+    @staticmethod
+    def connect(name: str, message: dict[str, Any], rows: int, cols: int) -> SessionClient:
         fresh_id, title = message.get('conversation'), message.get('title')
-        if fresh_id is not None and (not isinstance(fresh_id, str) or
-                                     not CONVERSATION_ID.match(fresh_id)):
-            refuse('идентификатор новой сессии не подходит')
-            return
-        if title is not None and title_problem(title):
-            refuse(title_problem(title))
-            return
+        if fresh_id is not None and (not isinstance(fresh_id, str) or not CONVERSATION_ID.match(fresh_id)):
+            raise Refused('идентификатор новой сессии не подходит')
+        problem = title_problem(title) if title is not None else None
+        if problem:
+            raise Refused(problem)
         names = tmux_names()
         if names is None:
-            refuse('не удалось опросить сессии tmux')
-            return
+            raise Refused('не удалось опросить сессии tmux')
         if name in names:
-            # create не подключается к чужой сессии с тем же именем.
-            refuse('сессия ' + name + ' уже есть')
-            return
+            raise Refused('сессия ' + name + ' уже есть')
         agent, applied = new_agent(fresh_id, title)
-        reply['applied'] = applied
-        mode = 'create'
-    rows, cols = window(message)
-    if operation == 'open' and not name.startswith(RESUME_PREFIX):
-        created = not tmux_check('has-session', '-t', '=' + name)
-        child, descriptor = start_client(name, rows, cols)
-    else:
-        try:
-            if operation == 'open':
-                # target зафиксирован выше: подключение только к нему.
-                pass
-            elif mode == 'create':
-                target = create_detached(name, rows, cols, agent, cwd)
-            else:
-                # Сначала фиксируется точный идентификатор сессии, затем по
-                # нему проверяется владелец: так проверка и подключение
-                # относятся к одной и той же сессии, даже если имя тем
-                # временем пересоздадут.
-                target = session_id(name)
-                if target is None:
-                    raise Refused('сессии ' + name + ' уже нет: подключаться не к чему')
-                if not target:
-                    raise Refused('не удалось опросить сессии tmux: подключение не выполнено')
-                problem = owner_problem(conversation, name, target)
-                if problem:
-                    raise Refused(problem)
-            child, descriptor = attach_client(name, target, rows, cols)
-        except Refused as problem:
-            refuse(str(problem))
+        target = create_detached(name, rows, cols, agent)
+        return SessionClient(*attach_client(name, target, rows, cols), True, applied)
+
+
+class OwnedSession(SessionAction):
+    @staticmethod
+    def connect(name: str, message: dict[str, Any], rows: int, cols: int) -> SessionClient:
+        child, descriptor, terminal = ChatTerminal.connect(name, message.get('resume', ''), rows, cols)
+        return SessionClient(child, descriptor, False, terminal=terminal)
+
+
+class SessionService:
+    actions: ClassVar[dict[str, type[SessionAction]]] = {
+        'open': OpenSession,
+        'resume': ResumeSession,
+        'create': CreateSession,
+        'owned': OwnedSession,
+    }
+
+    @staticmethod
+    def ping(port: Port, operation: str, message: dict[str, Any], label: str | None) -> None:
+        features = ['create', 'resume']
+        if TaskSpool.available():
+            features.extend(['tasks', 'task-owner', 'chat'])
+        port.send(control_frame({'api': API, 'ok': tmux_check('show-options', '-s', 'exit-empty'),
+                                 'service': 'session', 'id': label, 'features': features}))
+
+    @classmethod
+    def open(cls, port: Port, operation: str, message: dict[str, Any], label: str | None) -> None:
+        action = cls.actions.get(operation)
+        if action is None:
+            port.send(control_frame({'api': API, 'ok': False, 'id': label, 'error': 'операция не поддержана'}))
             return
-        if operation == 'resume' and mode == 'attach':
-            # Повторная сверка уже после подключения: если за это время
-            # владелец ушёл из этой сессии или имя заняла другая, клиент
-            # отключается, и хосту уходит отказ, а не ok.
-            if owner_problem(conversation, name, target) or session_id(name) != target:
-                finish(child, descriptor)
-                refuse('владелец сессии ' + name + ' сменился во время подключения: '
-                       'подключение отменено')
-                return
-        created = mode == 'create'
-    try:
-        port.send(control_frame(dict({'api': API, 'ok': True, 'id': label,
-                                      'session': name, 'created': created}, **reply)))
+        cls.attach(port, action, message, label)
+
+    @classmethod
+    def attach(
+        cls, port: Port, action: type[SessionAction], message: dict[str, Any], label: str | None,
+    ) -> None:
+        name = message.get('session')
         try:
-            relay(port, child, descriptor)
-        except Replacement:
-            raise
+            if not isinstance(name, str) or not SESSION_NAME.match(name):
+                raise Refused('имя сессии не подходит')
+            if not tmux_check('show-options', '-s', 'exit-empty'):
+                raise Refused('сервер tmux недоступен')
+            client = action.connect(name, message, *window(message))
+        except Refused as problem:
+            port.send(control_frame({'api': API, 'ok': False, 'id': label, 'error': str(problem)}))
+            return
+        cls.bridge(port, client, name, label)
+
+    @staticmethod
+    def bridge(port: Port, client: SessionClient, name: str, label: str | None) -> None:
+        reply = {'api': API, 'ok': True, 'id': label, 'session': name, 'created': client.created}
+        if client.applied is not None:
+            reply['applied'] = client.applied
+        try:
+            port.send(control_frame(reply))
+            try:
+                relay(port, client.child, client.descriptor, client.terminal)
+            except Replacement:
+                raise
+            except Gone:
+                port.buffer = b''
+        finally:
+            status = finish(client.child, client.descriptor)
+        try:
+            port.send(control_frame({'api': API, 'event': 'closed', 'id': label, 'status': status}))
         except Gone:
-            port.buffer = b''
-    finally:
-        status = finish(child, descriptor)
-    try:
-        port.send(control_frame({'api': API, 'event': 'closed', 'id': label, 'status': status}))
-    except Gone:
-        # Хоста уже нет: сообщать некому, и это не мешает принять следующий
-        # запрос — сессия и агент в ней остались живы.
-        pass
+            pass
+
+
+SessionHandler = Callable[[Port, str, dict[str, Any], str | None], None]
+
+
+class SessionRouter:
+    def __init__(self, routes: dict[str, SessionHandler], default: SessionHandler) -> None:
+        self.routes = routes
+        self.default = default
+
+    def dispatch(self, port: Port) -> None:
+        while (taken := port.take()) is None:
+            port.fill()
+        kind, payload = taken
+        if kind != FRAME_CONTROL:
+            port.send(control_frame({'api': API, 'ok': False, 'error': 'ожидалось управление'}))
+            return
+        message = parsed(payload)
+        if not isinstance(message, dict) or message.get('api') != API:
+            port.send(control_frame({'api': API, 'ok': False, 'error': 'версия протокола не та'}))
+            return
+        operation = message.get('op')
+        label = message.get('id') if isinstance(message.get('id'), str) else None
+        key = operation if isinstance(operation, str) else ''
+        self.routes.get(key, self.default)(port, key, message, label)
+
+
+class SessionApplication:
+    @staticmethod
+    def serve(port: Port) -> None:
+        routes: dict[str, SessionHandler] = dict.fromkeys(TASK_OPERATIONS, TaskOperations.serve)
+        routes['ping'] = SessionService.ping
+        routes['chat'] = ChatChannel(TurnFiles).serve
+        SessionRouter(routes, SessionService.open).dispatch(port)
+
+
+serve = SessionApplication.serve
 
 
 def main():
@@ -1843,4 +2249,7 @@ def main():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 6 and sys.argv[1] == '--chat-worker':
+        ClaudeTurn.main(*sys.argv[2:])
+        raise SystemExit(0)
     raise SystemExit(main())
