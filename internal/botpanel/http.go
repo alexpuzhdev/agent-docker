@@ -159,7 +159,7 @@ func (p profile) identify(t Target) (Target, error) {
 	t.Instance, t.Epoch, t.Revision = "", 0, ""
 	if len(p.Identity) != 3 || json.Unmarshal(p.Identity[0], &t.Instance) != nil ||
 		json.Unmarshal(p.Identity[1], &t.Epoch) != nil || json.Unmarshal(p.Identity[2], &t.Revision) != nil ||
-		!t.valid() || !buildID.MatchString(p.Build) || !csrfID.MatchString(p.CSRF) || p.Writable == nil ||
+		!t.validIdentity() || !buildID.MatchString(p.Build) || !csrfID.MatchString(p.CSRF) || p.Writable == nil ||
 		!has(p.Actions, "run.read") || has(p.Actions, "approval.decide") || has(p.Features, "approval.decision.v1") ||
 		!has(p.Features, "threads.list.v1") || !has(p.Features, "runs.list.v1") || !has(p.Features, "run.sse.v1") {
 		return Target{}, ErrProtocol
@@ -185,6 +185,7 @@ type Client struct {
 	transport *http.Transport
 	cookie    *http.Cookie
 	profile   profile
+	noteOnly  bool
 }
 
 func (c *Client) Target() Target         { return c.target }
@@ -205,8 +206,15 @@ func Open(ctx context.Context, port int, dir string, saved Target, bind bool) (*
 	if !bind && (!saved.valid() || port != saved.Port || dir != saved.Directory || !saved.sameDir()) {
 		return nil, ErrChanged
 	}
+	return login(ctx, t, saved, bind, "")
+}
+
+// В CLI код читается после проверки каталога. Отдельное окно Desktop
+// принимает код вручную и не получает доступ к привязке терминала.
+func login(ctx context.Context, t, saved Target, bind bool, code string) (*Client, error) {
+	port := t.Port
 	c := &Client{
-		target: t, saved: saved, pending: bind, origin: "http://127.0.0.1:" + strconv.Itoa(port),
+		target: t, saved: saved, pending: bind, noteOnly: code != "", origin: "http://127.0.0.1:" + strconv.Itoa(port),
 		// Один RoundTrip, без перенаправлений, прокси, общих cookies,
 		// автоматической распаковки и повторов на сохранённом соединении.
 		transport: &http.Transport{
@@ -228,9 +236,11 @@ func Open(ctx context.Context, port int, dir string, saved Target, bind bool) (*
 	if err != nil || res.StatusCode != 401 || probe.Code != "session_ended" {
 		return nil, ErrProtocol
 	}
-	code, err := t.code()
-	if err != nil {
-		return nil, err
+	if !c.noteOnly {
+		code, err = t.code()
+		if err != nil {
+			return nil, err
+		}
 	}
 	body, _ := json.Marshal(map[string]string{"code": code})
 	res, err = c.exchange(ctx, http.MethodPost, "login", &Intent{body: body}, 0)
@@ -243,8 +253,10 @@ func Open(ctx context.Context, port int, dir string, saved Target, bind bool) (*
 	}
 	// При входе панель заменяет код именно в выбранном каталоге.
 	// Предварительная проверка сама по себе не связывает порт и каталог.
-	if next, e := t.code(); e != nil || next == code {
-		return nil, ErrChanged
+	if !c.noteOnly {
+		if next, e := t.code(); e != nil || next == code {
+			return nil, ErrChanged
+		}
 	}
 	cookies := res.Cookies()
 	if len(cookies) != 1 || len(res.Header.Values("Set-Cookie")) != 1 ||
@@ -299,6 +311,9 @@ func (c *Client) Close() {
 }
 
 func (c *Client) local() error {
+	if c.noteOnly {
+		return nil
+	}
 	if target, err := Load(); err != nil || target != c.saved || !c.target.sameDir() {
 		return ErrChanged
 	}
@@ -317,6 +332,13 @@ func (c *Client) reflected(values ...string) bool {
 }
 
 func (c *Client) exchange(ctx context.Context, method, path string, cmd *Intent, cursor int64) (*http.Response, error) {
+	if c.noteOnly {
+		switch method + " " + path {
+		case "GET session", "DELETE session", "POST login", "POST notes":
+		default:
+			return nil, ErrDenied
+		}
+	}
 	if err := c.local(); err != nil {
 		return nil, err
 	}
@@ -401,7 +423,7 @@ func (c *Client) verify(ctx context.Context, action string) error {
 	if err != nil {
 		return err
 	}
-	if t != c.target || p.CSRF != c.profile.CSRF {
+	if t != c.target || p.CSRF != c.profile.CSRF || (c.noteOnly && p.Build != c.profile.Build) {
 		return ErrChanged
 	}
 	if !p.permits(action) {

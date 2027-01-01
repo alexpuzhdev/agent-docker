@@ -4,3 +4,5 @@
 /v2/compose.vm-*.local.yaml
 /agd
 __pycache__/
+/dist/atrice-desktop-*.tar.gz
+/dist/atrice-desktop-*.tar.gz.sha256

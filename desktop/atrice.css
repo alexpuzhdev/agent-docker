@@ -1,0 +1,54 @@
+window, dialog, viewport, scrolledwindow { background: #f5f6fa; color: #202539; }
+window { font: 14px Sans; }
+label { color: inherit; }
+button, entry, menubutton {
+  border: 1px solid #d6dbeb; border-radius: 9px; box-shadow: none;
+  background: #fff; color: #2d344b; padding: 7px 13px; min-height: 20px;
+  text-shadow: none; font-weight: 600;
+}
+button:hover { background: #edeaff; border-color: #c2b9fc; color: #3e2ba8; }
+button.primary { background: #5841ca; color: white; border-color: #5841ca; }
+button.primary:hover, button.active { background: #432db2; color: white; }
+button:disabled, button.primary:disabled { background: #e5e7f0; color: #666d82; border-color: #e5e7f0; }
+entry { font-weight: normal; }
+entry:focus { border-color: #6049d3; box-shadow: 0 0 0 1px #6049d3; }
+button:focus, row:focus, textview:focus, entry:focus {
+  outline-color: #8a6bff; outline-offset: -3px; outline-style: solid; outline-width: 2px;
+}
+textview, textview text { background: #ffffff; color: #1d263b; }
+textview text selection, entry selection, label selection { background: #6049d3; color: white; }
+.title { font-size: 21px; font-weight: bold; }
+.subhead { font-size: 16px; font-weight: bold; }
+.caption { font-size: 13px; font-weight: bold; color: #555e75; }
+.body { color: #36405b; }
+.muted { font-size: 13px; color: #566078; }
+.eyebrow { font-size: 11px; font-weight: bold; letter-spacing: 1.5px; color: #6252ba; }
+.nav, .nav viewport, .nav list, .nav scrolledwindow { background: #1d243b; color: #f5f6ff; }
+.nav .muted, .nav .eyebrow { color: #bdc7e1; }
+.nav row { padding: 10px 12px; border-radius: 9px; color: #e4e7f8; }
+.nav row:hover { background: #303c57; }
+.nav row:selected { background: #5141aa; color: white; }
+.nav row:focus, .nav button:focus { outline-color: #ad9dff; }
+.nav button { background: #303a54; color: #fff; border-color: #47516c; }
+.nav button:hover { background: #424e6a; }
+.nav button:disabled { color: #b2bacf; }
+.nav .plus { min-height: 16px; min-width: 18px; padding: 3px 6px; }
+.titlebar-area { background: #ffffff; border-bottom: 1px solid #dfe2ee; padding: 18px 23px; }
+.panel, .side viewport, .side, .side scrolledwindow { background: #fff; }
+.side { border-left: 1px solid #dde2ee; }
+.card, .composer {
+  padding: 15px; border: 1px solid #dce1ed; border-radius: 13px; background: #fff;
+}
+.card button { padding: 3px 10px; min-height: 17px; font-size: 12px; color: #4c37ac; }
+.card .body { font-size: 15px; }
+.composer scrolledwindow, .composer viewport { background: white; }
+.composer { padding: 11px; }
+.identity, .notice {
+  padding: 10px; background: #f0f0fa; color: #403487; border-radius: 8px;
+  font: 12px Monospace;
+}
+.notice { background: #e1f6f1; color: #0e544c; font: bold 14px Sans; }
+.statusline { font-size: 13px; color: #384b66; }
+.hero { font-size: 27px; font-weight: bold; }
+.danger { color: #9e233c; }
+popover, popover box { color: #21283c; background: white; }

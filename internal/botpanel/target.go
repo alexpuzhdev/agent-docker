@@ -37,7 +37,11 @@ type Target struct {
 }
 
 func (t Target) valid() bool {
-	return t.Port >= 1 && t.Port <= 65535 && validDir(t.Directory) && t.Inode != 0 &&
+	return t.validIdentity() && validDir(t.Directory) && t.Inode != 0
+}
+
+func (t Target) validIdentity() bool {
+	return t.Port >= 1 && t.Port <= 65535 &&
 		instanceID.MatchString(t.Instance) && validVersion(t.Epoch) && revisionID.MatchString(t.Revision)
 }
 
