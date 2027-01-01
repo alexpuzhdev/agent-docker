@@ -1415,8 +1415,11 @@ class DirectSessionTest(unittest.TestCase):
         command = next(line.removeprefix('ExecStart=') for line in unit.splitlines()
                        if line.startswith('ExecStart='))
         tmux, flag, _, *arguments = shlex.split(command)
+        self.assertEqual(tmux, '/usr/bin/tmux')
         socket_path = str(self.state / 'atrice')
-        server = [shutil.which(tmux), flag, socket_path]
+        # Путь в гостевом юните проверен выше. На стенде tmux может быть
+        # установлен в домашнем каталоге без прав root.
+        server = [shutil.which('tmux'), flag, socket_path]
         self.addCleanup(subprocess.run, [*server, 'kill-server'], check=False,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         subprocess.run([*server, *arguments], check=True, timeout=5)

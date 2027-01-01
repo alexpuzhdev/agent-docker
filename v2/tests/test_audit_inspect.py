@@ -340,7 +340,8 @@ def alive(pid: int) -> bool:
     try:
         with open(f'/proc/{pid}/stat') as stat:
             return stat.read().rsplit(')', 1)[1].split()[0] != 'Z'
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Процесс может исчезнуть между открытием /proc/<pid>/stat и чтением.
         return False
 
 
