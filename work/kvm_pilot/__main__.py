@@ -12,6 +12,8 @@ import subprocess
 
 import pilot_host
 import pilot_lab
+import pilot_loader
+from pilot_machine import manifest
 from pilot_review import decide
 from pilot_spec import OUTSTANDING, Denied, canonical, plan, record, require, verify
 
@@ -36,6 +38,18 @@ def host(review):
 def dispatch(args):
     if args == ['plan']:
         return 0, dict(**plan(), outstanding=OUTSTANDING)
+    if args == ['loader-plan']:
+        return 0, dict(**manifest(), outstanding=OUTSTANDING)
+    if args == ['loader-check']:
+        failed, facts = pilot_host.inspect(loader=True)
+        if failed or not facts:
+            return 3, dict(host='blocked', failed_checks=failed or ['incomplete_preflight'])
+        return 4, dict(host='candidate', staging='checked_only', dispatch='disabled',
+                       loader_sha256=facts['loader_sha256'], outstanding=OUTSTANDING)
+    if (len(args) == 2 and args[0] in ('loader-test', 'loader-status', 'loader-withdraw')
+            and not args[1].startswith('-')):
+        response = pilot_loader.local(*args)
+        return (0 if response['state'] in ('verified', 'withdraw_requested') else 3), response
     if args in (['preflight'], ['review']):
         return host(args == ['review'])
     if args == ['compare']:
@@ -50,7 +64,8 @@ def dispatch(args):
         result = (pilot_lab.rehearse if args[0] == 'rehearse' else pilot_lab.recover)(args[1])
         return (0 if result['state'] == 'verified' else 3), result
     return 2, dict(error='usage', commands=['plan', 'preflight', 'review', 'compare',
-                                             'rehearse NEW_DIR', 'recover DIR'])
+                                            'rehearse NEW_DIR', 'recover DIR', 'loader-plan', 'loader-check',
+                                            'loader-test STAGE', 'loader-status STAGE', 'loader-withdraw STAGE'])
 
 
 def main(args):
@@ -63,6 +78,8 @@ def main(args):
         code, result = 3, dict(error='state_exists')
     except subprocess.TimeoutExpired:
         code, result = 3, dict(error='worker_timeout')
+    except KeyboardInterrupt:
+        code, result = 3, dict(error='interrupted')
     except Exception:
         code, result = 3, dict(error='unavailable')
     print(json.dumps(dict(result, gate='closed', pilot_ready=False, synthetic=True),

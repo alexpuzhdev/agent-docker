@@ -18,7 +18,6 @@ def terminal():
 
 def decide(card, *, rehearsal):
     terminal()
-    challenge = secrets.token_hex(4)
     verb = 'REHEARSE' if rehearsal else 'REVIEW'
     scope = ('Синтетическая репетиция. Одна локальная копия, один тест, только предложение патча.'
              if rehearsal else 'Просмотр готовности отдельного хоста. Запуск и выдача прав закрыты.')
@@ -38,9 +37,32 @@ def decide(card, *, rehearsal):
         print('Привязка машины', card['binding'], file=sys.stderr)
         print('SHA-256 QEMU', card['qemu_sha256'], file=sys.stderr)
         print('SHA-256 образа', card['image_sha256'], file=sys.stderr)
+        if 'loader_sha256' in card:
+            print('SHA-256 загрузчика', card['loader_sha256'], file=sys.stderr)
+            print('SHA-256 прошивки', card['bios_sha256'], file=sys.stderr)
     print('SHA-256 проекта и ограничений', card['plan_sha256'], file=sys.stderr)
     print('Срок до', datetime.fromtimestamp(card['expires_at'], timezone.utc).isoformat(), file=sys.stderr)
     print('Отпечаток карточки', sha(canonical(card)), file=sys.stderr)
+    return confirm(verb)
+
+
+def simulate_card(card):
+    terminal()
+    print('Atrice · Только модель QEMU. Образ не исполняется. Нет ВМ, сети, моделей ИИ и публикации.',
+          file=sys.stderr)
+    print('Проект retry-fixture · проверка retry.json · только предложение патча', file=sys.stderr)
+    print('Попытка', card['trial'], '· поколение 1 · fence 1', file=sys.stderr)
+    print('Диск 16 МиБ · подставной процесс 64 МиБ, 5 с · профиль ВМ 1 vCPU, 512 МиБ, 120 с',
+          file=sys.stderr)
+    print('Срок до', datetime.fromtimestamp(card['expires_at'], timezone.utc).isoformat(), file=sys.stderr)
+    for key in ('instance', 'plan_sha256', 'loader_sha256', 'image_sha256'):
+        print(key, card[key], file=sys.stderr)
+    print('Отпечаток карточки', sha(canonical(card)), file=sys.stderr)
+    return confirm('SIMULATE')
+
+
+def confirm(verb):
+    challenge = secrets.token_hex(4)
     print(f'В течение {DECISION_S} с введите {verb} {challenge} или REJECT {challenge}.',
           file=sys.stderr, flush=True)
     start = time.monotonic()

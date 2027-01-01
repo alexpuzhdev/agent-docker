@@ -1,6 +1,7 @@
 """Локальная проверка кандидата. Не запускает QEMU, не открывает сокеты и не создаёт ВМ."""
 
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import hashlib
 import os
@@ -9,12 +10,14 @@ import re
 import stat
 import time
 
+from pilot_machine import IMAGE, LIMITS, MOCK_ROM, command, deliver, manifest, media
 from pilot_spec import Denied, PROFILE, canonical, opened, plan, record, require, sha, small_file
 
 POOL = Path('/var/lib/atrice-pilot')
 BIN = Path('/usr/bin')
 KVM = '/dev/kvm'
 QEMU = 'qemu-system-x86_64'
+GROUP = Path('/sys/fs/cgroup/atrice-pilot.slice')
 MIB = 1024 * 1024
 WINDOW = 1800
 CHECKS = ('linux_x86_64', 'unprivileged_uid', 'management_isolation', 'kvm_device',
@@ -100,12 +103,14 @@ def system_directory(path):
 
 
 def check_permit(grant, now):
-    expected = dict(version='atrice.pilot.preflight/1', uid=os.getuid(), gid=os.getgid(),
-                    boot_sha256=boot(), plan_sha256=plan()['plan_sha256'])
+    expected = dict(version='atrice.pilot.preflight/2', uid=os.getuid(), gid=os.getgid(),
+                    boot_sha256=boot(), plan_sha256=plan()['plan_sha256'], image_sha256=IMAGE,
+                    loader_sha256=manifest()['loader_sha256'])
     require(grant.keys() == expected.keys() | {'not_before', 'expires_at', 'nonce',
-                                              'image_sha256', 'qemu_sha256'}, 'permit_scope')
+                                              'bios_sha256', 'qemu_sha256'}, 'permit_scope')
     require(canonical({k: grant[k] for k in expected}) == canonical(expected), 'permit_scope')
-    for name, length in (('nonce', 32), ('image_sha256', 64), ('qemu_sha256', 64)):
+    require(grant['bios_sha256'] != sha(MOCK_ROM), 'mock_firmware')
+    for name, length in (('nonce', 32), ('bios_sha256', 64), ('qemu_sha256', 64)):
         value = grant[name]
         require(isinstance(value, str) and len(value) == length and re.fullmatch('[0-9a-f]+', value),
                 'permit_scope')
@@ -121,28 +126,50 @@ def owner_file(fd, mode):
     require(info.st_gid == os.getgid() and stat.S_IMODE(info.st_mode) == mode, 'permit_permissions')
 
 
+def check_executable(fd):
+    # Только x86-64 ELF, без интерпретации скриптов и дополнительных файловых capabilities.
+    header = os.pread(fd, 64, 0)
+    require(len(header) == 64 and header[:7] == b'\x7fELF\x02\x01\x01'
+            and header[16:18] in (b'\x02\x00', b'\x03\x00') and header[18:20] == b'\x3e\x00',
+            'invalid_vmm')
+    try:
+        os.getxattr(fd, 'security.capability')
+    except OSError as exc:
+        require(exc.errno == errno.ENODATA, 'unknown_capabilities')
+    else:
+        raise Denied('privileged_vmm')
+
+
 def check_asset(parent, filename, expected, image=False):
     with opened(filename, parent=parent) as fd:
         before = os.fstat(fd)
         trusted(before)
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
-                and 0 < before.st_size <= (1024 if image else 128) * MIB, 'invalid_asset')
+                and 0 < before.st_size <= (1 if image else 128) * MIB, 'invalid_asset')
         if image:
             owner_file(fd, 0o440)
-            require(before.st_size % 512 == 0, 'invalid_asset')
+            if filename == 'base.raw':
+                require(before.st_size == 512 and expected == IMAGE, 'invalid_asset')
+            else:
+                require(filename == 'bios.bin' and before.st_size % 65536 == 0, 'invalid_asset')
         else:
             require(not before.st_mode & (stat.S_ISUID | stat.S_ISGID)
                     and os.access(filename, os.X_OK, dir_fd=parent, follow_symlinks=False), 'invalid_asset')
+            check_executable(fd)
         digest = hashlib.sha256()
         left = before.st_size
+        data = bytearray()
         while left:
             part = os.read(fd, min(MIB, left))
             require(part, 'invalid_asset')
             digest.update(part)
+            if image:
+                data.extend(part)
             left -= len(part)
         after = os.fstat(fd)
         require(not os.read(fd, 1) and before.st_ctime_ns == after.st_ctime_ns and
                 digest.hexdigest() == expected, 'asset_changed')
+        return bytes(data)
 
 
 def scratch(pool):
@@ -175,7 +202,31 @@ def check_api():
         os.close(fd)
 
 
-def inspect():
+def empty_group():
+    """Только чтение. Эти значения не доказывают членство будущего процесса."""
+    with system_directory(GROUP) as group:
+        def read(name):
+            with opened(name, parent=group) as fd:
+                trusted(os.fstat(fd))
+                require(not os.access(name, os.W_OK, dir_fd=group), 'manager_access')
+                data = os.read(fd, 4097)
+                require(len(data) <= 4096 and not os.read(fd, 1), 'cgroup_unavailable')
+                return data.decode('ascii').strip()
+
+        require(read('cgroup.type') == 'domain' and not read('cgroup.procs')
+                and 'populated 0' in read('cgroup.events').splitlines()
+                and read('cgroup.freeze') == '0', 'cgroup_busy')
+        require(all(read(k) == v for k, v in LIMITS.items()), 'cgroup_limits')
+        stop = os.stat('cgroup.kill', dir_fd=group, follow_symlinks=False)
+        trusted(stop)
+        require(stat.S_ISREG(stop.st_mode) and not os.access('cgroup.kill', os.W_OK, dir_fd=group),
+                'manager_access')
+        with os.scandir(group) as children:
+            require(not any(e.is_dir(follow_symlinks=False) for e in children), 'cgroup_busy')
+        return os.fstat(group).st_ino
+
+
+def inspect(*, loader=False):
     facts = inventory()
     reasons = [key for key in CHECKS if facts.get(key) is not True]
     try:
@@ -186,12 +237,21 @@ def inspect():
             workspace = scratch(pool)
             with system_directory(BIN) as binaries:
                 check_asset(binaries, QEMU, permit['qemu_sha256'])
-            check_asset(pool, 'base.raw', permit['image_sha256'], image=True)
+            image = check_asset(pool, 'base.raw', permit['image_sha256'], image=True)
+            firmware = check_asset(pool, 'bios.bin', permit['bios_sha256'], image=True)
+            binding = sha(canonical([permit, workspace]))
+            if loader:
+                inode = empty_group()
+                with media(firmware, image, bytes.fromhex(binding)) as fds:
+                    command(*fds)  # Собрать и проверить носители, без запуска и без записи в cgroup.
+                    deliver(fds, bytes.fromhex(binding))
+                require(empty_group() == inode, 'host_changed')
             # За время чтения образа полномочия и каталог могли измениться.
             require(authority(pool) == permit and scratch(pool) == workspace, 'host_changed')
             check_api()
-            return [], dict(binding=sha(canonical([permit, workspace])),
-                            expires_at=permit['expires_at'], image_sha256=permit['image_sha256'],
+            return [], dict(binding=binding, loader_sha256=permit['loader_sha256'],
+                            bios_sha256=permit['bios_sha256'], expires_at=permit['expires_at'],
+                            image_sha256=permit['image_sha256'],
                             qemu_sha256=permit['qemu_sha256'])
     except FileNotFoundError:
         reasons.append('host_files_missing')

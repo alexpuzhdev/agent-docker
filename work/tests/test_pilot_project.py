@@ -111,7 +111,8 @@ class WorkBoundaryTest(StandCase):
         description = self.client.result(DISCOVER)
         self.assertEqual(description['methods'], ['describe', 'prepare', 'submit', 'lookup',
                                                   'status', 'requestCancel', 'result'])
-        for name in ('preflight', 'rehearse', 'review', 'recover', 'compare', 'plan', 'run'):
+        for name in ('preflight', 'rehearse', 'review', 'recover', 'compare', 'plan', 'run',
+                     'loader-plan', 'loader-test', 'loader-check', 'loader-status', 'loader-withdraw'):
             self.client.call(dict(DISCOVER, method=name), 'unsupported_method')
         for fields in (dict(profile='kvm.offline'), dict(capability='pilot.run'), dict(network='proxy'),
                        dict(effects=['workspace.write'])):

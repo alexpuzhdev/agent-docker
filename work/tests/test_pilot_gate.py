@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import time
 from unittest.mock import patch
 
-from pilot_helpers import PilotTest, entry
+from pilot_helpers import PilotTest, build_image, entry
 import pilot_host as host
+from pilot_machine import LIMITS, MOCK_ROM, manifest
 from pilot_spec import Denied, canonical, plan, sha
 
 
@@ -22,14 +23,19 @@ class HostGateTest(PilotTest):
         self.scratch = self.pool / 'scratch'
         self.scratch.mkdir(mode=0o700)
         self.image = self.pool / 'base.raw'
-        self.image.write_bytes(b'x' * 512)
+        self.image.write_bytes(build_image())
         self.image.chmod(0o440)
+        self.rom = self.pool / 'bios.bin'
+        self.rom.write_bytes(b'fixture'.ljust(65536, b'0'))
+        self.rom.chmod(0o440)
         self.binary = self.base / host.QEMU
-        self.binary.write_bytes(b'inert bytes, never executed')
+        self.binary.write_bytes(b'\x7fELF\x02\x01\x01'.ljust(16, b'\0') +
+                                b'\x03\x00\x3e\x00' + bytes(44))  # Только заголовок, без кода.
         self.binary.chmod(0o750)
         self.permit = self.pool / 'permit.json'
         now = int(time.time())
-        self.grant = dict(version='atrice.pilot.preflight/1', uid=os.getuid(), gid=os.getgid(),
+        self.grant = dict(version='atrice.pilot.preflight/2', uid=os.getuid(), gid=os.getgid(),
+                          loader_sha256=manifest()['loader_sha256'], bios_sha256=sha(self.rom.read_bytes()),
                           boot_sha256='a' * 64, plan_sha256=plan()['plan_sha256'], nonce='1' * 32,
                           not_before=now - 1, expires_at=now + 600, image_sha256=sha(self.image.read_bytes()),
                           qemu_sha256=sha(self.binary.read_bytes()))
@@ -51,12 +57,12 @@ class HostGateTest(PilotTest):
         self.addCleanup(value.stop)
         return value.start()
 
-    def probe(self, expected=3, review=False):
+    def probe(self, expected=3, review=False, loader=False):
         output = io.StringIO()
         mask = os.umask(0o077)
         try:
             with redirect_stdout(output):
-                code = entry.main(['review' if review else 'preflight'])
+                code = entry.main(['loader-check' if loader else 'review' if review else 'preflight'])
         finally:
             os.umask(mask)
         self.assertEqual(code, expected, output.getvalue())
@@ -141,6 +147,8 @@ class HostGateTest(PilotTest):
         now = int(time.time())
         for changes in (dict(uid=True), dict(uid=os.getuid() + 1), dict(gid=os.getgid() + 1),
                         dict(nonce='short'), dict(version='future'), dict(boot_sha256='b' * 64),
+                        dict(version='atrice.pilot.preflight/1'), dict(loader_sha256='b' * 64),
+                        dict(bios_sha256=sha(MOCK_ROM)), dict(bios_sha256='f' * 64),
                         dict(plan_sha256='b' * 64), dict(qemu_sha256='b' * 64), dict(image_sha256='b' * 64),
                         dict(expires_at=now), dict(expires_at=now + 135), dict(not_before=now + 10),
                         dict(expires_at=now + host.WINDOW + 1), dict(not_before=False),
@@ -157,7 +165,7 @@ class HostGateTest(PilotTest):
         self.api.assert_not_called()
 
     def test_no_unsafe_media_scratch_or_permissions(self):
-        for path in (self.permit, self.image, self.scratch, self.binary):
+        for path in (self.permit, self.image, self.rom, self.scratch, self.binary):
             mode = stat.S_IMODE(path.stat().st_mode)
             path.chmod(0o777 if path.is_dir() else 0o600)
             self.probe()
@@ -216,3 +224,76 @@ class HostGateTest(PilotTest):
                 self.image.chmod(0o440)
                 (self.scratch / 'new').unlink(missing_ok=True)
                 self.checks['unprivileged_uid'] = True
+
+    def test_even_owner_permit_cannot_substitute_a_different_image_or_the_fake_rom(self):
+        self.image.chmod(0o600)
+        self.image.write_bytes(b'wrong'.ljust(512, b'\0'))
+        self.image.chmod(0o440)
+        self.permit.write_bytes(canonical(dict(self.grant, image_sha256=sha(self.image.read_bytes()))))
+        self.assertIn('permit_scope', self.probe()['failed_checks'])
+        self.rom.chmod(0o600)
+        self.rom.write_bytes(MOCK_ROM)
+        self.rom.chmod(0o440)
+        self.permit.write_bytes(canonical(dict(self.grant, bios_sha256=sha(MOCK_ROM))))
+        self.assertIn('mock_firmware', self.probe()['failed_checks'])
+        self.api.assert_not_called()
+
+    def test_reject_script_and_privileged_file_even_when_pinned(self):
+        with patch.object(host.os, 'getxattr', return_value=b'fixture'):
+            self.assertIn('privileged_vmm', self.probe()['failed_checks'])
+        with patch.object(host.os, 'getxattr', side_effect=PermissionError):
+            self.assertIn('unknown_capabilities', self.probe()['failed_checks'])
+        self.binary.write_bytes(b'#!fixture\n'.ljust(64))
+        self.permit.write_bytes(canonical(dict(self.grant, qemu_sha256=sha(self.binary.read_bytes()))))
+        self.assertIn('invalid_vmm', self.probe()['failed_checks'])
+        self.api.assert_not_called()
+
+    def group(self):
+        group = self.base / 'cgroup'
+        group.mkdir()
+        self.mock(host, 'GROUP', new=group)
+        for name, value in {**LIMITS, 'cgroup.type': 'domain', 'cgroup.freeze': '0', 'cgroup.procs': '',
+                            'cgroup.events': 'populated 0\nfrozen 0', 'cgroup.kill': ''}.items():
+            (group / name).write_text(value)
+            (group / name).chmod(0o400)
+        return group
+
+    def test_full_staged_candidate_does_not_execute_or_authorize(self):
+        group = self.group()
+        with patch.object(entry.subprocess, 'Popen') as spawn:
+            result = self.probe(4, loader=True)
+        self.assertEqual(result['dispatch'], 'disabled')
+        self.assertEqual(result['staging'], 'checked_only')
+        self.assertEqual(result['loader_sha256'], self.grant['loader_sha256'])
+        self.assertEqual((group / 'cgroup.procs').read_bytes(), b'')
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.api.assert_called_once_with()
+        spawn.assert_not_called()
+
+    def test_limits_group_or_medium_cannot_be_assumed(self):
+        group = self.group()
+        for name, invalid in (('cgroup.procs', '1'), ('cgroup.events', 'populated 1'),
+                              ('cgroup.freeze', '1'), ('cgroup.type', 'threaded'),
+                              ('cpu.max', 'max 100000'), ('memory.max', 'max'),
+                              ('memory.swap.max', '1'), ('pids.max', 'max')):
+            with self.subTest(name=name):
+                path = group / name
+                before = path.read_bytes()
+                path.chmod(0o600)
+                path.write_text(invalid)
+                path.chmod(0o400)
+                self.assertEqual(self.probe(loader=True)['host'], 'blocked')
+                path.chmod(0o600)
+                path.write_bytes(before)
+                path.chmod(0o400)
+        (group / 'cgroup.kill').chmod(0o600)
+        self.assertIn('manager_access', self.probe(loader=True)['failed_checks'])
+        (group / 'cgroup.kill').chmod(0o400)
+        (group / 'sibling').mkdir()
+        self.assertIn('cgroup_busy', self.probe(loader=True)['failed_checks'])
+        (group / 'sibling').rmdir()
+        with patch.object(host, 'empty_group', side_effect=[1, 2]):
+            self.assertIn('host_changed', self.probe(loader=True)['failed_checks'])
+        with patch.object(host.os, 'memfd_create', side_effect=OSError('never-reveal')):
+            self.assertEqual(self.probe(loader=True)['host'], 'blocked')
+        self.api.assert_not_called()
