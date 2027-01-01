@@ -5,6 +5,7 @@ import json
 import re
 
 VERSION = 'atrice.work/1.0'
+LIFECYCLE = 'lifecycle/1'
 CAPABILITY = 'synthetic.check'
 CASES = ('baseline', 'replay')
 TTL = 60
@@ -21,6 +22,17 @@ FIELDS = {
     'submit': INTENT | {'key', 'digest'},
     'lookup': PINNED | {'key', 'digest'},
     'status': PINNED | {'task'},
+}
+ASSIGNMENT = {'assignment', 'generation', 'fence', 'extension'}
+BOUND = PINNED | ASSIGNMENT | {'task', 'digest'}
+EXTENDED = {
+    'describe': BASE | {'extension'},
+    'prepare': PREPARE | ASSIGNMENT,
+    'submit': FIELDS['submit'] | ASSIGNMENT,
+    'lookup': FIELDS['lookup'] | ASSIGNMENT | {'for_method'},
+    'status': BOUND,
+    'requestCancel': BOUND | {'key', 'seen_version'},
+    'result': BOUND | {'if_version'},
 }
 
 
@@ -63,22 +75,36 @@ def parse(line):
     require(type(req) is dict)
     require(req.get('contract') == VERSION, 'unsupported_version')
     method = req.get('method')
-    require(isinstance(method, str) and method in FIELDS, 'unsupported_method')
+    schema = FIELDS
+    if 'extension' in req:
+        require(req['extension'] == LIFECYCLE, 'unsupported_extension')
+        schema = EXTENDED
+    require(isinstance(method, str) and method in schema, 'unsupported_method')
     if 'trace' in req:
         require(matches(req.pop('trace'), r'[a-zA-Z0-9._-]{1,64}'))
     if 'attempt' in req:
         require(integer(req.pop('attempt'), 1, 65535))
-    require(req.keys() == FIELDS[method])
+    require(req.keys() == schema[method])
     if method == 'describe':
         return req
     require(matches(req['subject'], r'cus_[0-9a-f]{32}'))
     require(matches(req['instance'], r'ins_[0-9a-f]{32}'))
     require(integer(req['epoch'], 1))
     require(matches(req['target'], r'[a-z][a-z0-9-]{0,31}'))
-    if method in ('lookup', 'submit'):
+    if schema is EXTENDED:
+        require(matches(req['assignment'], r'job_[a-zA-Z0-9._-]{1,64}'))
+        require(integer(req['generation'], 1) and integer(req['fence'], 1))
+        if method == 'lookup':
+            require(req['for_method'] in ('submit', 'requestCancel'))
+        if method == 'requestCancel':
+            require(integer(req['seen_version'], 1))
+        if method == 'result':
+            require(integer(req['if_version'], 1))
+    if 'key' in req:
         require(matches(req['key'], r'[a-zA-Z0-9._-]{1,128}'))
+    if 'digest' in req:
         require(matches(req['digest'], r'sha256-v1:[0-9a-f]{64}'))
-    if method == 'status':
+    if 'task' in req:
         require(matches(req['task'], r'task_[0-9a-f]{32}'))
     if method == 'submit':
         require(matches(req['snapshot_ref'], r'view_[0-9a-f]{32}'))
@@ -95,11 +121,20 @@ def parse(line):
     return req
 
 
-def digest(command):
-    """Только проверенные поля submit. Ключ адресует квитанцию отдельно."""
-    body = {name: command[name] for name in INTENT}
+def fingerprint(body):
     raw = json.dumps(body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
     return 'sha256-v1:' + hashlib.sha256(raw).hexdigest()
+
+
+def digest(command):
+    """Только проверенные поля submit. Ключ адресует квитанцию отдельно."""
+    fields = INTENT | ASSIGNMENT if 'extension' in command else INTENT
+    return fingerprint({name: command[name] for name in fields})
+
+
+def cancel_digest(command):
+    # digest исходного submit обязательно участвует в отпечатке отмены.
+    return fingerprint({name: command[name] for name in EXTENDED['requestCancel'] - {'key'}})
 
 
 def check_mode(req, target):
