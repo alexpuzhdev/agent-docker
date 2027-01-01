@@ -80,6 +80,11 @@ jobs:
           go test -race -count=1 ./...
           go build -trimpath -o "$RUNNER_TEMP/atrice" ./cli
           "$RUNNER_TEMP/atrice" version
+      - name: Synthetic work intake, independent digest and lost reply
+        run: |
+          node --test work/tests/digest.cjs
+          /usr/bin/python3 -I -B -W error -m unittest discover -s work/tests -v
+          /usr/bin/python3 -I -B work/demo.py
       - name: Host, PTY and simulated guests
         run: |
           export PATH="/usr/bin:$PATH"

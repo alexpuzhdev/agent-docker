@@ -6,3 +6,8 @@
 __pycache__/
 /dist/atrice-desktop-*.tar.gz
 /dist/atrice-desktop-*.tar.gz.sha256
+
+# Private synthetic work stand state (normally outside the checkout).
+atrice-work.db
+atrice-work.db-*
+customer-[ab].cap

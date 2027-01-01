@@ -383,8 +383,8 @@ func TestMenuHelpListsCommands(t *testing.T) {
 		t.Fatal("выход должен называться командой /quit")
 	}
 	if !strings.Contains(helpText, "/settings [VM]") || !strings.Contains(helpText, "Прежние /git, /vm и /proxy") ||
-		!strings.Contains(helpText, "atrice bot") || !strings.Contains(text, "/bot") || version != "0.1.24" {
-		t.Fatal("справка CLI и версия должны описывать 0.1.24")
+		!strings.Contains(helpText, "atrice bot") || !strings.Contains(text, "/bot") || version != "0.1.25" {
+		t.Fatal("справка CLI и версия должны описывать 0.1.25")
 	}
 }
 
