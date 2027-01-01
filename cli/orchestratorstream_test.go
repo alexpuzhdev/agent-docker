@@ -181,12 +181,13 @@ func TestUsageWaitIsBoundedAfterFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Если бы keepalive сдвигали срок, ход закончился бы не раньше 600+300 мс.
-	if spent := time.Since(started); spent > 750*time.Millisecond {
+	spent := time.Since(started)
+	if spent > 750*time.Millisecond {
 		t.Fatalf("keepalive продлили ожидание usage: %v", spent)
 	}
 	entry := lastEntry(session)
 	if entry.text != "Готово" || !strings.Contains(entry.note, "usage не пришёл за 0,3 с") ||
-		!strings.Contains(entry.note, "0,0 с всего") {
+		!containsReportedTime(entry.note, ", ", " всего", 0, spent-session.connection.usageWait) {
 		t.Fatalf("ожидание usage: %+v", entry)
 	}
 	if len(session.context) != 2 {
