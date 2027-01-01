@@ -18,6 +18,42 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Linux desktop test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 librsvg2-common \
+            xvfb xauth xdotool dbus-x11 at-spi2-core libatk-adaptor xfwm4 \
+            desktop-file-utils adwaita-icon-theme fonts-dejavu-core
+      - name: Local projects, permissions and CLI draft protocol
+        run: /usr/bin/python3 -I -B -m unittest discover -s desktop/tests -v
+      - name: Verify the desktop release toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          file=go1.27.5.linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+            "https://go.dev/dl/$file" --output "$file"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $file" | sha256sum -c -
+          mkdir desktop-sdk
+          tar -C desktop-sdk -xzf "$file"
+      - name: Build twice, install, drive GTK and open draft in the real terminal
+        run: |
+          export GOROOT="$RUNNER_TEMP/desktop-sdk/go"
+          export PATH="$GOROOT/bin:$PATH"
+          test "$(go env GOVERSION)" = "go1.27.5"
+          go build -trimpath -o "$RUNNER_TEMP/atrice" ./cli
+          bash desktop/package.sh "$RUNNER_TEMP/one"
+          bash desktop/package.sh "$RUNNER_TEMP/two"
+          cmp "$RUNNER_TEMP/one/"*.tar.gz "$RUNNER_TEMP/two/"*.tar.gz
+          bash desktop/tests/gui.sh "$RUNNER_TEMP/one/"*.tar.gz "$RUNNER_TEMP/atrice"
+
   regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -38,7 +74,7 @@ jobs:
           test -x /usr/lib/git-core/git-http-backend
       - name: Terminal, protocol and race detector
         run: |
-          test -z "$(gofmt -l cli internal)"
+          test -z "$(gofmt -l cli internal desktop/broker)"
           go vet ./...
           go test -count=1 ./...
           go test -race -count=1 ./...

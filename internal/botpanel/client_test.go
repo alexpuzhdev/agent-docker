@@ -65,6 +65,8 @@ func (s *stand) profile() map[string]any {
 		record["actions"] = []string{"approval.decide", "run.read"}
 	case "bad":
 		record["build"] = "other"
+	case "upgraded":
+		record["build"] = "0.1.33"
 	case "readonly":
 		record["writable"] = false
 	case "revoked":
