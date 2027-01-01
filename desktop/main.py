@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from handoff import Handoff
-from notebook import Invalid, Store, check_text
+from notebook import Invalid, Store
 from panel import Panel
 from widgets import (Gdk, GLib, Gtk, Pango, box, brand, button, edit, label, put,
                      scrolled, status, style, theme)
@@ -268,11 +268,14 @@ class Desktop:
         self.count.set_text(f"{len(value.encode())} Б")
         self.export.set_sensitive(bool(value.strip()))
         self.save.set_sensitive(bool(value.strip()))
+        self.cancel_timer()
+        if self.store.dialog and value != self.store.dialog["draft"]:
+            self.timer = GLib.timeout_add(750, self.persist)
+
+    def cancel_timer(self):
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = None
-        if self.store.dialog and value != self.store.dialog["draft"]:
-            self.timer = GLib.timeout_add(750, self.persist)
 
     def persist(self):
         self.timer = None
@@ -283,6 +286,8 @@ class Desktop:
         if self.busy and action not in ("edit", "save"):
             self.notice.set_text("Дождитесь квитанции Bot.")
             return False
+        if action == "edit":
+            self.cancel_timer()
         try:
             self.store.change(action, value, draft=self.text())
         except (Invalid, OSError) as err:
@@ -325,8 +330,11 @@ class Desktop:
     def handoff(self):
         if not self.store.project or not self.text().strip():
             return
+        # Flush before entering GTK's nested dialog loop. Otherwise a fast
+        # handoff can have its result overwritten by the pending autosave.
+        if not self.change("edit"):
+            return
         try:
-            check_text(self.text())
             dlg, page = popup(self.window, "Черновик для CLI", "Проверить цель")
             put(page, label("Введите абсолютный путь к каталогу состояния одной ВМ. "
                             "Остановите редактирование её нового чата в терминале.", wrap=True))
@@ -422,9 +430,7 @@ class Desktop:
         if self.busy:
             self.notice.set_text("Дождитесь квитанции Bot перед выходом.")
             return True
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
+        self.cancel_timer()
         if self.store.dialog and not self.change("edit"):
             if not confirm(self.window, "Закрыть без сохранения?", self.notice.get_text(), "Закрыть"):
                 return True

@@ -168,10 +168,13 @@ def exercise(port):
     fill("Каталог ВМ", str(vm))
     hotkey("Return")
     widget("Записать")
+    assert json.loads(archive.read_text())["projects"][0]["dialogs"][1]["draft"] == "Pending local draft"
     assert not (vm / "new-claude-chat").exists()
     click("Записать")
-    widget("Готово. Проверьте новый чат в CLI. Отправки не было.")
+    eventually(lambda: (vm / "new-claude-chat").is_file(), "new CLI draft")
     assert (vm / ("draft-claude-" + (vm / "new-claude-chat").read_text())).read_text() == "Pending local draft"
+    time.sleep(0.85)  # Check after the former 750 ms autosave deadline.
+    widget("Готово. Проверьте новый чат в CLI. Отправки не было.")
     focus()
     hotkey("ctrl+shift+b")
     widget("Окно Bot недоступно. Проверьте установку и сеанс D-Bus.")
