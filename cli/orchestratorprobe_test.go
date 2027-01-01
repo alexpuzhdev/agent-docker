@@ -247,11 +247,25 @@ func TestAccessCheckTimeout(t *testing.T) {
 	}
 }
 
+// Сверяем десятые доли секунды с измеренным интервалом. Время локального
+// HTTP и TLS под -race нельзя приравнять к нулю.
+func containsReportedTime(text, before, after string, low, high time.Duration) bool {
+	const step = 100 * time.Millisecond
+	for d := low.Round(step); d <= high.Round(step); d += step {
+		if strings.Contains(text, before+seconds(d)+after) {
+			return true
+		}
+	}
+	return false
+}
+
 // Пробный запрос: лимит вывода всегда передаётся, время измеряется отдельно.
 func TestProbeSendsOutputLimit(t *testing.T) {
 	fake := newScriptedLiteLLM(t)
 	fake.chatDelay = 300 * time.Millisecond
+	started := time.Now()
 	result := fake.connection(t).probe(context.Background())
+	elapsed := time.Since(started)
 	gets, posts := fake.recorded()
 	if !result.ok() || gets != 0 || len(posts) != 1 {
 		t.Fatalf("итог %v, GET %d, POST %d", result.state, gets, len(posts))
@@ -260,7 +274,7 @@ func TestProbeSendsOutputLimit(t *testing.T) {
 		posts[0]["stream"] != false {
 		t.Fatalf("тело пробного запроса: %v", posts[0])
 	}
-	if text := strings.Join(result.lines, " "); !strings.Contains(text, "ответила за 0,3 с") ||
+	if text := strings.Join(result.lines, " "); !containsReportedTime(text, "ответила за ", " (", fake.chatDelay, elapsed) ||
 		!strings.Contains(text, "max_completion_tokens=32") {
 		t.Fatalf("итог: %q", text)
 	}

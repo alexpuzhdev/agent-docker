@@ -14,10 +14,14 @@ const statusFormat = `{{.Label "com.docker.compose.project"}}	{{.Label "com.dock
 // statuses возвращает состояние контейнеров по имени VM и сервису.
 // Один вызов docker обслуживает весь список, поэтому ls не замедляется с
 // ростом числа гостей.
-func statuses(prefix string) (map[string]map[string]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func statuses(parent context.Context, prefix, target string) (map[string]map[string]string, error) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", "ps", "--all", "--no-trunc", "--format", statusFormat).Output()
+	args := []string{"ps", "--all", "--no-trunc", "--format", statusFormat}
+	if target != "" {
+		args = append(args, "--filter", "label=com.docker.compose.project="+prefix+"-"+target)
+	}
+	output, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if ctx.Err() != nil {
 		return nil, errors.New("docker не ответил на запрос состояния контейнеров")
 	}

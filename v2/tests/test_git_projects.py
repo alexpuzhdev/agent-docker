@@ -149,21 +149,25 @@ class ProjectsStand(unittest.TestCase):
                extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {**self.env, 'VM': self.VM, **(extra or {})}
         pass_fds: tuple[int, ...] = ()
+        command = ['bash', str(self.project / 'v2/manage.sh'), target, *arguments]
         reader = None
         if token is not None:
             reader, writer = os.pipe()
             os.write(writer, (token + '\n').encode())
             os.close(writer)
             env['GIT_TOKEN_FD'] = '7'
-            os.dup2(reader, 7)
-            pass_fds = (7,)
+            # Дескриптор 7 у самого unittest может использовать соседний поток.
+            # Переносим канал только в дочернем процессе, до запуска manage.sh.
+            pass_fds = (reader,)
+            if reader != 7:
+                command = ['bash', '-c', 'exec 7<&"$1"- || exit 1; shift; exec "$@"',
+                           'pipe-to-7', str(reader), *command]
         try:
-            return subprocess.run(['bash', str(self.project / 'v2/manage.sh'), target, *arguments], env=env,
+            return subprocess.run(command, env=env,
                                   input=stdin, capture_output=True, text=True, timeout=300, pass_fds=pass_fds)
         finally:
             if reader is not None:
                 os.close(reader)
-                os.close(7)
 
     def settings(self, *arguments: str, request: dict[str, object] | None = None,
                  token: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:

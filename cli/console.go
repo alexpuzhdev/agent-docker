@@ -211,6 +211,8 @@ func (d *consoleDesk) tool(cmd string) error {
 		return d.teamAction(cmd)
 	}
 	switch cmd {
+	case "/bot":
+		return openBot(d.feed, d.console)
 	case "/chats":
 		return d.picker()
 	case "/vm":
@@ -255,6 +257,9 @@ func (d *consoleDesk) enter() error {
 		}
 		if cmd == "/search" && d.team == nil {
 			return d.chat.runTool(cmd, arg, d.feed, d.console)
+		}
+		if cmd == "/bot" && arg != "" {
+			return errBotArguments
 		}
 		return d.tool(cmd)
 	}

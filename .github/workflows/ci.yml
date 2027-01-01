@@ -1,0 +1,59 @@
+name: Atrice CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GOPROXY: "off"
+  GOTELEMETRY: "off"
+  GIT_TERMINAL_PROMPT: "0"
+  DOCKER_HOST: unix:///nonexistent/atrice-ci.sock
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check test tools
+        run: |
+          if ! command -v tmux || ! /usr/bin/python3 -c 'import cryptography'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tmux python3-cryptography
+          fi
+          go version
+          tmux -V
+          node --version
+          /usr/bin/python3 -V
+          test -x /usr/lib/git-core/git-http-backend
+      - name: Terminal, protocol and race detector
+        run: |
+          test -z "$(gofmt -l cli internal)"
+          go vet ./...
+          go test -count=1 ./...
+          go test -race -count=1 ./...
+          go build -trimpath -o "$RUNNER_TEMP/atrice" ./cli
+          "$RUNNER_TEMP/atrice" version
+      - name: Host, PTY and simulated guests
+        run: |
+          export PATH="/usr/bin:$PATH"
+          /usr/bin/python3 -m unittest discover -s v2/tests -v
+      - name: Gateway and shell fixtures
+        run: |
+          git ls-files -z '*.cjs' | xargs -0 -n1 node --check
+          node --test v2/tests/test_*.cjs
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+          for script in v2/tests/test_*.sh; do
+            echo "Testing $script"
+            bash "$script"
+          done

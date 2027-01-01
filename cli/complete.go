@@ -6,12 +6,15 @@ import "strings"
 // agd, поэтому разбор и проверки у них общие.
 var slashCommands = []string{"/go", "/claude", "/shell", "/auth", "/logout", "/ls", "/status",
 	"/up", "/stop", "/new", "/setup", "/rm", "/git", "/logs", "/profile", "/proxy",
-	"/menu", "/help", "/quit"}
+	"/menu", "/bot", "/help", "/quit"}
 
 // completions подбирает продолжение введённой строки. Первое слово дополняется
 // именем команды, остальные — именами гостей.
 func completions(text string, vms []VM) (string, []string) {
 	head, prefix := splitCompletion(text)
+	if strings.TrimSpace(head) == "/bot" {
+		return text, nil
+	}
 	var candidates []string
 	if head == "" && strings.HasPrefix(prefix, "/") {
 		candidates = matching(slashCommands, prefix)

@@ -9,6 +9,10 @@ for tool in node script setsid; do command -v "$tool" >/dev/null || { echo "Дл
 
 mkdir -p "$work/project" "$work/bin" "$work/state/vm-02"
 cp -R "$source_root/Makefile" "$source_root/.env.example" "$source_root/v2" "$work/project/"
+# В копии для подставного Docker проверяем тип файла на доступном символьном
+# устройстве. Не запрашиваем доступ к KVM на машине с тестами.
+grep -qF 'test -c /dev/kvm ' "$work/project/v2/manage.sh"
+sed -i 's|test -c /dev/kvm |test -c /dev/null |' "$work/project/v2/manage.sh"
 printf '1 512 4\n' > "$work/state/vm-02/resources"
 printf 'http://proxy.invalid:3128\n' > "$work/state/vm-02/upstream"
 config=$work/state/vm-02/git/repository.json

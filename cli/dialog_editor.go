@@ -71,7 +71,7 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 	}
 	cmd, arg, _ := strings.Cut(text, " ")
 	switch cmd {
-	case "/review", "/team", "/git", "/kaiten", "/help", "/details", "/retry", "/stop", "/search":
+	case "/review", "/team", "/git", "/kaiten", "/help", "/details", "/retry", "/stop", "/search", "/bot":
 	default:
 		return errors.New("нет такой команды · /help")
 	}
@@ -83,6 +83,11 @@ func (chat *inlineDialog) command(feed *keyFeed, console streams) error {
 
 func (chat *inlineDialog) runTool(cmd, arg string, feed *keyFeed, console streams) error {
 	switch cmd {
+	case "/bot":
+		if arg != "" {
+			return errBotArguments
+		}
+		return openBot(feed, console)
 	case "/review":
 		return chat.review(feed, console)
 	case "/team":

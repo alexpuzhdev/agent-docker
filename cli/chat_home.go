@@ -14,6 +14,7 @@ var chatToolsMenu = []choiceItem{
 	{"/review", "PR, MR, замечания и CI", "/review"},
 	{"/kaiten", "Карточка и сводка", "/kaiten"},
 	{"/help", "Команды чата", "/help"},
+	{"/bot", "Личные диалоги AtriceBot", "/bot"},
 }
 
 func chooseChatTool(vm string, feed *keyFeed, console streams) (string, error) {
