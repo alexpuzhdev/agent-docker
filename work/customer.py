@@ -3,7 +3,10 @@
 import hashlib
 import time
 
-from contract import CAPABILITY, CASES, FIELDS, TTL, VERSION, check_mode, digest, require
+import lifecycle
+from contract import (CAPABILITY, CASES, EXTENDED, FIELDS, LIFECYCLE, TTL, VERSION,
+                      cancel_digest, check_mode, digest, require)
+from evidence import MAX_REPORT
 from storage import opaque, transaction
 
 MAX_PENDING = 32
@@ -51,16 +54,33 @@ def accept(db, req, key_hash, now):
     return db.execute('SELECT * FROM tasks WHERE task=?', (task,)).fetchone()
 
 
-def receipt(db, req, target):
+def receipt(db, req, target, access):
     method = req['method']
-    if method == 'status':
+    live = 'extension' in req
+    key_hash = cancel_record = by_key = None
+    if 'key' in req:
+        key_hash = hashlib.sha256(req['key'].encode('ascii')).digest()
+        by_key = db.execute('SELECT * FROM tasks WHERE subject=? AND key_hash=?',
+                            (req['subject'], key_hash)).fetchone()
+        cancel_record = lifecycle.cancellation(db, req['subject'], key_hash)
+    if method in ('status', 'requestCancel', 'result'):
+        require(by_key is None, 'key_conflict')
+        if cancel_record:
+            require(cancel_record['digest'] == cancel_digest(req), 'key_conflict')
         row = db.execute('SELECT * FROM tasks WHERE subject=? AND alias=? AND task=?',
                          (req['subject'], req['target'], req['task'])).fetchone()
         require(row is not None, 'task_not_found')
+    elif req.get('for_method') == 'requestCancel':
+        require(by_key is None, 'key_conflict')
+        require(cancel_record is not None, 'not_found')
+        require(cancel_record['digest'] == req['digest'], 'key_conflict')
+        row = db.execute('SELECT * FROM tasks WHERE subject=? AND task=?',
+                         (req['subject'], cancel_record['task'])).fetchone()
+        require(row is not None, 'unavailable')
+        require(row['alias'] == req['target'], 'key_conflict')
     else:
-        key_hash = hashlib.sha256(req['key'].encode('ascii')).digest()
-        row = db.execute('SELECT * FROM tasks WHERE subject=? AND key_hash=?',
-                         (req['subject'], key_hash)).fetchone()
+        require(cancel_record is None, 'key_conflict')
+        row = by_key
         if row is not None:
             require(row['epoch'] == req['epoch'], 'stale_epoch')
             require(row['alias'] == req['target'] and row['digest'] == req['digest'], 'key_conflict')
@@ -70,23 +90,35 @@ def receipt(db, req, target):
             require(method == 'submit', 'not_found')
             check_mode(req, target)
             row = accept(db, req, key_hash, int(time.time()))
+            if live:
+                lifecycle.register(db, row, req, access)
+                row = db.execute('SELECT * FROM tasks WHERE task=?', (row['task'],)).fetchone()
 
     # Повтор читает ту же квитанцию и не продлевает право запуска.
     require(row['epoch'] == req['epoch'], 'stale_epoch')
     require(row['revision'] == target['revision'], 'stale_revision')
     require(row['policy_rev'] == target['policy_rev'], 'stale_policy')
+    extension = row['extension'] if 'extension' in row.keys() else None
+    require(extension == req.get('extension'), 'extension_mismatch')
+    if live:
+        return lifecycle.query(db, req, row['task'], key_hash, cancel_record, target)
     return {'task': row['task'], 'target': row['alias'], 'digest': row['digest'],
             'version': 1, 'at': row['accepted_at'], 'state': 'accepted', 'synthetic': True,
             'operator_required': False, 'effect': 'not_started', 'outcome': None}
 
 
 def handle(root, fd, req):
-    with transaction(root, fd) as (db, subject):
+    with transaction(root, fd) as (db, subject, access):
         identity = db.execute('SELECT instance, epoch FROM identity WHERE singleton=1').fetchone()
         require(identity is not None, 'unavailable')
         pins = dict(identity, subject=subject, contract=VERSION)
+        if 'extension' in req:
+            pins['extension'] = LIFECYCLE
         if req['method'] == 'describe':
             result = describe(db, subject)
+            if 'extension' in req:
+                result.update(methods=list(EXTENDED), approval='local_human',
+                              max_report_bytes=MAX_REPORT, cancel='durable_intent')
         else:
             require(req['subject'] == subject, 'forbidden')
             require(req['instance'] == pins['instance'], 'wrong_instance')
@@ -96,8 +128,10 @@ def handle(root, fd, req):
             require(target is not None, 'forbidden')
             if req['method'] == 'prepare':
                 check_mode(req, target)
+                if 'extension' in req:
+                    lifecycle.check_assignment(db, req)
                 result = prepare(db, req, int(time.time()))
             else:
-                result = receipt(db, req, target)
+                result = receipt(db, req, target, access)
     # Только после COMMIT.
     return dict(pins, ok=True, result=result)

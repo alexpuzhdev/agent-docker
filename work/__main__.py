@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 
-from contract import FRAME, VERSION, Refusal, parse
+from contract import FRAME, VERSION, Refusal, matches, parse
 from customer import handle
 from storage import initialize
 
@@ -34,7 +34,19 @@ def main(args):
         fd = int(args[2])
         if 3 <= fd <= 2**31 - 1:
             return serve(Path(args[1]).absolute(), fd)
-    print('usage: python3 -I -B work init DIR | serve DIR FD', file=sys.stderr)
+    if len(args) in (3, 5) and args[0] in ('review', 'fixture') and matches(args[2], r'task_[0-9a-f]{32}'):
+        from local_owner import fixture, review
+        root = Path(args[1]).absolute()
+        if len(args) == 3 and args[0] == 'review':
+            job = review(root, args[2])
+        elif len(args) == 5 and args[0] == 'fixture' and matches(args[3], r'[1-9][0-9]{0,8}'):
+            job = fixture(root, args[2], int(args[3]), args[4])
+        else:
+            return 2
+        print(json.dumps({name: job[name] for name in ('task', 'version', 'state')}))
+        return 0
+    print('usage: python3 -I -B work init DIR | serve DIR FD | review DIR TASK | '
+          'fixture DIR TASK VERSION ACTION', file=sys.stderr)
     return 2
 
 
@@ -43,5 +55,7 @@ if __name__ == '__main__':
         sys.exit(main(sys.argv[1:]))
     except BrokenPipeError:
         os._exit(1)  # Ответ мог потеряться после фиксации. Никаких повторов или отмены.
+    except Refusal as exc:
+        sys.exit(str(exc))
     except Exception:
         sys.exit('work stand unavailable')

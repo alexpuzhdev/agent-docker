@@ -12,6 +12,7 @@ from contract import MAX_INT, Refusal, require
 DATABASE = 'atrice-work.db'
 MAGIC = b'AW01'
 SCHEMA_VERSION = 1
+LIFECYCLE_VERSION = 2
 FIXTURES = {'customer-a.cap': ('sample', 'shared'), 'customer-b.cap': ('other', 'shared')}
 SCHEMA = """
 CREATE TABLE identity (
@@ -80,18 +81,21 @@ def credential(root, fd):
             if os.path.samestat(opened, info):
                 token = os.pread(fd, 32, 0)
                 require(len(token) == 32, 'forbidden')
-                return hashlib.sha256(token).digest()
+                return name, hashlib.sha256(token).digest()
     except OSError:
         pass
     raise Refusal('forbidden')
 
 
-@contextmanager
-def transaction(root, fd):
+def check_root(root):
     folder = root.lstat()
     require(stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.geteuid()
             and stat.S_IMODE(folder.st_mode) == 0o700, 'unavailable')
-    token_hash = credential(root, fd)
+
+
+@contextmanager
+def locked(root):
+    check_root(root)
     path = root / DATABASE
     require(private_file(path.lstat()), 'unavailable')
     with path.open('rb') as file:
@@ -103,9 +107,62 @@ def transaction(root, fd):
         db.execute('PRAGMA foreign_keys = ON')
         db.execute('PRAGMA synchronous = EXTRA')
         db.execute('BEGIN IMMEDIATE')
+        schema = db.execute('PRAGMA user_version').fetchone()[0]
+        require(schema in (SCHEMA_VERSION, LIFECYCLE_VERSION), 'unavailable')
+        if schema == LIFECYCLE_VERSION:
+            db.execute('SELECT extension FROM tasks, work_jobs, work_cancels LIMIT 0')
+        yield db
+
+
+@contextmanager
+def transaction(root, fd):
+    check_root(root)
+    access = credential(root, fd)
+    with locked(root) as db:
         # Во время ожидания записи владелец мог отозвать доступ.
-        require(token_hash == credential(root, fd), 'forbidden')
-        require(db.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION, 'unavailable')
-        customer = db.execute('SELECT subject FROM customers WHERE token_hash=?', (token_hash,)).fetchone()
+        require(access == credential(root, fd), 'forbidden')
+        customer = db.execute('SELECT subject FROM customers WHERE token_hash=?', (access[1],)).fetchone()
         require(customer is not None, 'forbidden')
-        yield db, customer['subject']
+        yield db, customer['subject'], access
+
+
+def check_issued_access(root, job):
+    """Владелец повторно проверяет ровно ту выдачу, с которой принято поручение."""
+    require(job['slot'] in FIXTURES, 'forbidden')
+    try:
+        fd = os.open(root / job['slot'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            require(credential(root, fd) == (job['slot'], job['auth']), 'forbidden')
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Refusal('forbidden') from None
+
+
+def extended(db):
+    return db.execute('PRAGMA user_version').fetchone()[0] == LIFECYCLE_VERSION
+
+
+def enable_lifecycle(db):
+    """Первый расширенный submit. Все DDL вместе с задачей, без executescript и его COMMIT."""
+    if extended(db):
+        return
+    db.execute('ALTER TABLE tasks ADD COLUMN extension TEXT')
+    db.execute("""CREATE TABLE work_jobs (
+        task TEXT PRIMARY KEY REFERENCES tasks(task), subject TEXT NOT NULL REFERENCES customers,
+        instance TEXT NOT NULL, slot TEXT NOT NULL, auth BLOB NOT NULL,
+        assignment TEXT NOT NULL, generation INTEGER NOT NULL, fence INTEGER NOT NULL,
+        current_generation INTEGER NOT NULL, current_fence INTEGER NOT NULL,
+        snapshot_ref TEXT UNIQUE NOT NULL, expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL, version INTEGER NOT NULL, changed_at INTEGER NOT NULL,
+        effect TEXT NOT NULL DEFAULT 'not_started', outcome TEXT, stopped_at INTEGER,
+        decision TEXT, decided_at INTEGER, decision_binding TEXT,
+        delivery TEXT UNIQUE, sent_at INTEGER, delivered_at INTEGER, run_before INTEGER,
+        report TEXT, stop_proof TEXT, UNIQUE(subject, assignment)
+    )""")
+    db.execute("""CREATE TABLE work_cancels (
+        subject TEXT NOT NULL REFERENCES customers, key_hash BLOB NOT NULL, digest TEXT NOT NULL,
+        task TEXT UNIQUE NOT NULL REFERENCES work_jobs, version INTEGER NOT NULL,
+        disposition TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(subject, key_hash)
+    )""")
+    db.execute('PRAGMA user_version = %d' % LIFECYCLE_VERSION)
