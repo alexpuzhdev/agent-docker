@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -94,7 +95,7 @@ func inventoryStates(root string, console streams) ([]VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	found, err := statuses(projectPrefix())
+	found, err := statuses(context.Background(), projectPrefix(), "")
 	if err != nil {
 		fmt.Fprintln(console.errors, err)
 		return vms, nil
@@ -123,18 +124,11 @@ func showList(root string, console streams) int {
 }
 
 func showStatus(root, name string, console streams) int {
-	vms, err := inventory(root, console)
-	if err != nil {
-		fmt.Fprintln(console.errors, err)
-		return 1
+	if vm, ok := menuVM(root, name, console, true); ok {
+		fmt.Fprint(console.output, renderStatus(vm))
+		return 0
 	}
-	for _, vm := range vms {
-		if vm.Name == name {
-			fmt.Fprint(console.output, renderStatus(vm))
-			return 0
-		}
-	}
-	fmt.Fprintf(console.errors, "%s не найдена. Создайте её: atrice new %s\n", name, name)
+	fmt.Fprintf(console.errors, "%s не найдена или изменилась. Проверьте список: atrice ls\n", name)
 	return 1
 }
 

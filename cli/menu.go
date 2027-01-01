@@ -1060,27 +1060,45 @@ func menuVM(root, name string, quiet streams, probe bool) (VM, bool) {
 }
 
 func menuVMContext(ctx context.Context, root, name string, quiet streams, probe bool) (VM, bool) {
-	vms, err := inventoryStates(root, quiet)
-	if err != nil {
+	// Для одной цели не читаем даже назначения Git у соседей. Сменившийся
+	// каталог с тем же именем не должен получить результат прежнего опроса.
+	if !validName(name) {
 		return VM{}, false
 	}
-	for index := range vms {
-		vm := &vms[index]
-		if vm.Name != name {
-			continue
-		}
-		now := time.Now()
-		if probe && vm.Running() {
-			vm.Live = liveReport(ctx, root, name)
-			if ctx.Err() == nil {
-				channelCache.remember(root, name, vm.Live, time.Now())
-			}
-		} else if vm.Running() {
-			vm.Live, _ = channelCache.lookup(root, name, now)
-		}
-		return *vm, true
+	dir := filepath.Join(stateRoot(root), name)
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return VM{}, false
 	}
-	return VM{}, false
+	current := func() bool {
+		check, err := os.Lstat(dir)
+		_, removed := os.Lstat(filepath.Join(dir, "removed"))
+		return ctx.Err() == nil && err == nil && os.SameFile(info, check) && os.IsNotExist(removed)
+	}
+	if !current() {
+		return VM{}, false
+	}
+	vms := []VM{loadVM(dir, name)}
+	found, err := statuses(ctx, projectPrefix(), name)
+	if err != nil {
+		fmt.Fprintln(quiet.errors, err)
+	} else {
+		applyStatuses(vms, found)
+	}
+	vm := vms[0]
+	if !current() {
+		return VM{}, false
+	}
+	if vm.Running() && probe {
+		vm.Live = liveReport(ctx, root, name)
+		if !current() {
+			return VM{}, false
+		}
+		channelCache.remember(root, name, vm.Live, time.Now())
+	} else if vm.Running() {
+		vm.Live, _ = channelCache.lookup(root, name, time.Now())
+	}
+	return vm, true
 }
 
 // outside выполняет действие в обычном режиме терминала и возвращает меню
