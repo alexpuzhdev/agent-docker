@@ -29,6 +29,8 @@ func execute(args []string, console streams) int {
 		return 2
 	}
 	switch act.kind {
+	case kindBot:
+		return runBot(console)
 	case kindHelp:
 		fmt.Fprint(console.output, helpText)
 		return 0

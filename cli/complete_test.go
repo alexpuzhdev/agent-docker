@@ -29,6 +29,9 @@ func TestCompletionsForCommands(t *testing.T) {
 
 func TestCompletionsForGuests(t *testing.T) {
 	vms := []VM{{Name: "vm-01"}, {Name: "vm-02"}, {Name: "vm-10"}}
+	if got, choices := completions("/bot ", vms); got != "/bot " || len(choices) != 0 {
+		t.Fatal("у Bot не может быть адресата среди ВМ")
+	}
 	completed, candidates := completions("/go vm-1", vms)
 	if completed != "/go vm-10 " || len(candidates) != 1 {
 		t.Fatalf("получено %q %v", completed, candidates)
@@ -67,7 +70,7 @@ func TestSlashCommandsMatchSubcommands(t *testing.T) {
 		name := strings.TrimPrefix(command, "/")
 		// Команды без имени гостя и git, который требует хотя бы --repo,
 		// проверяются отдельно в тестах разбора аргументов.
-		if name == "quit" || name == "menu" || name == "ls" || name == "help" || name == "git" {
+		if name == "quit" || name == "menu" || name == "bot" || name == "ls" || name == "help" || name == "git" {
 			continue
 		}
 		arguments := shellArgs(command + " vm-01")
@@ -85,7 +88,7 @@ func TestChangesStateOnlyForCommandsThatChangeIt(t *testing.T) {
 			t.Fatalf("после %q список нужно обновить", text)
 		}
 	}
-	keeps := []string{"/logs vm-01", "/status vm-01", "/profile vm-01", "/help",
+	keeps := []string{"/logs vm-01", "/status vm-01", "/profile vm-01", "/help", "/bot",
 		"/git status vm-01", "", "/quit"}
 	for _, text := range keeps {
 		if changesState(text) {

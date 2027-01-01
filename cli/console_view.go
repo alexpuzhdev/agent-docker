@@ -7,6 +7,7 @@ type consoleCommand struct{ name, hint string }
 var consoleCommands = []consoleCommand{
 	{"/team", "Создать или выбрать задачу"}, {"/git", "Репозитории и ветки"}, {"/review", "Замечания и CI"}, {"/kaiten", "Привязать карточку"},
 	{"/chats", "Выбрать диалог"}, {"/new", "Новый чат"}, {"/vm", "Выбрать ВМ"}, {"/to", "Кому отправить"}, {"/add", "Новый участник"},
+	{"/bot", "Личные диалоги AtriceBot на хосте"},
 	{"/mode", "Разделение, сравнение или ревью"}, {"/actions", "Действия задачи и передача коммитов"}, {"/private", "Личный чат"},
 	{"/settings", "Настройки ВМ"}, {"/help", "Справка"}, {"/details", "Сведения о диалоге"}, {"/search", "Поиск по сообщениям"},
 	{"/stop", "Прервать ход"}, {"/retry", "Проверить состояние"}, {"/quit", "Выйти из Atrice"},
@@ -57,9 +58,9 @@ func (d *consoleDesk) frame(w, h int) string {
 		header = append(header, truncate("Задача   "+name+"   ·   "+mode, w))
 	}
 	if h >= 12 {
-		tools := "/team  /git  /review  /kaiten  /chats"
+		tools := "/team  /git  /review  /kaiten  /chats  /bot"
 		if w >= 75 {
-			tools = "/team команда   /git ветки   /review ревью   /kaiten карточка   /chats чаты"
+			tools = "/team команда   /git ветки   /review ревью   /kaiten карточка   /bot"
 		}
 		if d.team != nil {
 			tools = "/add  /mode  /actions  /git  /kaiten"
@@ -136,6 +137,7 @@ func (d *consoleDesk) frame(w, h int) string {
 		}
 	case c.help:
 		body = wrapText([]string{"/chats выбор диалога · /new новый чат · /vm смена ВМ · /settings управление ВМ",
+			"/bot личные диалоги AtriceBot на хосте, без передачи контекста",
 			"/team задача · /add участник · /to адресат · /mode план · /actions действия · /private личный чат",
 			"/git ветки · /kaiten карточка · /review PR и CI · /details сведения · /search поиск",
 			"Enter отправить · Alt+Enter строка · Ctrl+T инструменты · Ctrl+R обновить · Ctrl+P разрешения · Esc назад"}, w)

@@ -61,7 +61,13 @@ func runShell(root string, console streams) int {
 				state = state.reset()
 				continue
 			}
-			state = state.remember(text)
+			args := shellArgs(text)
+			bot := len(args) != 0 && args[0] == "bot"
+			if bot {
+				state = state.reset()
+			} else {
+				state = state.remember(text)
+			}
 			done, err := runShellCommand(screen, root, text, console)
 			if err != nil {
 				fmt.Fprintln(console.errors, err)
@@ -70,7 +76,9 @@ func runShell(root string, console streams) int {
 			if done {
 				return 0
 			}
-			vms, _ = inventory(root, quiet)
+			if !bot && (len(args) == 0 || args[0] != "status") {
+				vms, _ = inventory(root, quiet)
+			}
 			if changesState(text) {
 				showPanel(vms, root, console)
 			}

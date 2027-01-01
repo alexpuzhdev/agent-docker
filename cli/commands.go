@@ -18,6 +18,7 @@ var decimal = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})$`)
 // CLI не дублирует его проверки, а только собирает для него окружение.
 const (
 	kindSubmit  = "submit"
+	kindBot     = "bot"
 	kindManage  = "manage"
 	kindList    = "list"
 	kindStatus  = "status"
@@ -56,6 +57,11 @@ func parseArgs(args []string) (action, error) {
 		return bare(kindMenu, name, rest)
 	case "cmd":
 		return bare(kindShell, name, rest)
+	case "bot":
+		if len(rest) != 0 {
+			return action{}, errors.New("atrice bot не принимает аргументы · настройка в терминале")
+		}
+		return action{kind: kindBot}, nil
 	case "go", "resume":
 		vm, err := singleVM(name, rest)
 		return action{kind: kindResume, vm: vm}, err

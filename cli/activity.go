@@ -200,12 +200,12 @@ func runActivity(feed *keyFeed, output io.Writer, draw func(string) string, canc
 	go feed.watch(stop, keys)
 	// Чтение клавиш останавливается до возврата: после действия ввод
 	// принадлежит экрану целиком.
-	defer func() {
+	defer func(remaining <-chan menuKey) {
 		close(stop)
-		for event := range keys {
+		for event := range remaining {
 			feed.queue = append(feed.queue, event)
 		}
-	}()
+	}(keys) // При EOF ветка select отключает чтение, присваивая keys = nil.
 	output.Write([]byte(clearFrame + draw(state.line(time.Now()))))
 	var tick <-chan time.Time
 	if screenMotion {

@@ -424,6 +424,11 @@ func startMenu(root string, console streams, screen menuTerminal, chats bool) in
 				action = actionHelp
 			case "/orchestrator":
 				action = actionOrchestrator
+			case "/bot":
+				if err := botScreen(console); err != nil {
+					return 0
+				}
+				continue
 			case "/sessions", "/chats":
 				enter = true
 			}
