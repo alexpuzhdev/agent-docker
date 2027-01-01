@@ -34,8 +34,20 @@ jobs:
             desktop-file-utils adwaita-icon-theme fonts-dejavu-core
       - name: Local projects, permissions and CLI draft protocol
         run: /usr/bin/python3 -I -B -m unittest discover -s desktop/tests -v
+      - name: Verify the desktop release toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          file=go1.27.5.linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+            "https://go.dev/dl/$file" --output "$file"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $file" | sha256sum -c -
+          mkdir desktop-sdk
+          tar -C desktop-sdk -xzf "$file"
       - name: Build twice, install, drive GTK and open draft in the real terminal
         run: |
+          export GOROOT="$RUNNER_TEMP/desktop-sdk/go"
+          export PATH="$GOROOT/bin:$PATH"
+          test "$(go env GOVERSION)" = "go1.27.5"
           go build -trimpath -o "$RUNNER_TEMP/atrice" ./cli
           bash desktop/package.sh "$RUNNER_TEMP/one"
           bash desktop/package.sh "$RUNNER_TEMP/two"
