@@ -67,12 +67,11 @@ def validate(book):
                 require(row["text"].strip())
 
 
-class Store:
-    """One writer per data directory, including simultaneous login sessions."""
+class PrivateArchive:
+    """One writer per private data directory. Subclasses own the file and schema."""
 
-    def __init__(self, path=None):
-        if path is None:
-            path = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "atrice-desktop"
+    def __init__(self, path, filename, validate, empty):
+        self.filename, self.validate, self.empty = filename, validate, empty
         if not path.is_absolute():
             raise Invalid("Нужен абсолютный путь к данным.")
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -93,7 +92,7 @@ class Store:
 
     def _stamp(self):
         try:
-            info = os.stat("projects.json", dir_fd=self.fd, follow_symlinks=False)
+            info = os.stat(self.filename, dir_fd=self.fd, follow_symlinks=False)
         except FileNotFoundError:
             return None
         self._private(info)
@@ -103,18 +102,18 @@ class Store:
 
     def _load(self):
         if self.stamp is None:
-            return {"schema": 1, "active": -1, "projects": []}
-        fd = os.open("projects.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+            return self.empty()
+        fd = os.open(self.filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         with os.fdopen(fd, "rb") as src:
             info = os.fstat(fd)
             if (info.st_dev, info.st_ino, info.st_ctime_ns) != self.stamp:
                 raise Invalid("Архив изменился.")
             data = json.loads(src.read(MAX_FILE + 1).decode(), object_pairs_hook=unique)
-        validate(data)
+        self.validate(data)
         return data
 
     def _write(self, data):
-        validate(data)
+        self.validate(data)
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         if len(raw) > MAX_FILE:
             raise Invalid("Архив достиг 8 МиБ. Сократите текст или удалите ненужные диалоги.")
@@ -127,13 +126,24 @@ class Store:
                 os.fsync(fd)
             if self.stamp != self._stamp():
                 raise Invalid("Архив изменён вне приложения. Откройте Atrice заново.")
-            os.replace(name, "projects.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            os.replace(name, self.filename, src_dir_fd=self.fd, dst_dir_fd=self.fd)
         except Exception:
             os.unlink(name, dir_fd=self.fd)
             raise
         self.book = data
         self.stamp = self._stamp()
         os.fsync(self.fd)
+
+    def close(self):
+        os.close(self.fd)
+
+
+class Store(PrivateArchive):
+    def __init__(self, path=None):
+        if path is None:
+            path = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "atrice-desktop"
+        super().__init__(path, "projects.json", validate,
+                         lambda: {"schema": 1, "active": -1, "projects": []})
 
     @property
     def project(self):
@@ -184,6 +194,16 @@ class Store:
             project["active"] = min(project["active"], len(dialogs) - 1)
         elif action == "pick_project":
             data["active"] = value
+        elif action == "pick_chat":
+            # Direct navigation from the grouped sidebar is a single durable
+            # operation, including the draft from the previously active chat.
+            i, j = value
+            if type(i) is not int or not 0 <= i < len(projects):
+                raise Invalid("Проект недоступен.")
+            if type(j) is not int or not 0 <= j < len(projects[i]["dialogs"]):
+                raise Invalid("Диалог недоступен.")
+            data["active"] = i
+            projects[i]["active"] = j
         elif action == "pick_dialog":
             project["active"] = value
         elif action == "save":
@@ -197,6 +217,3 @@ class Store:
             raise Invalid("Неизвестное действие.")
         if data != self.book:
             self._write(data)
-
-    def close(self):
-        os.close(self.fd)

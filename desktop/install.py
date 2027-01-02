@@ -13,6 +13,8 @@ import tempfile
 SOURCE = Path(__file__).resolve().parent
 APP = SOURCE / "app"
 FILES = {"main.py", "notebook.py", "handoff.py", "panel.py", "consent.py",
+         "desk_app.py", "desk_demo.py", "desk_panes.py", "desk_widgets.py", "desk_git.py", "desk_local.py", "desk_model.py",
+         "desk_pty.py", "desk_terminal.py", "desk_view.py", "desk_window.py", "desk.css",
          "widgets.py", "share.py", "atrice.css", "atrice.svg", "atrice-note"}
 
 
@@ -23,7 +25,8 @@ def require(condition, text):
 
 def verify():
     checks = (SOURCE / "MANIFEST.sha256").read_text().splitlines()
-    expected = {"install.py", "install.sh", "README.md"} | {"app/" + name for name in FILES}
+    expected = {"install.py", "install.sh", "README.md", "WORKSPACE.md", "DESKTOP_DEMO.md"}
+    expected |= {"app/" + name for name in FILES}
     for line in checks:
         digest, _, name = line.partition("  ")
         path = SOURCE / name

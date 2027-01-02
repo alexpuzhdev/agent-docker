@@ -12,14 +12,15 @@ trap 'rm -rf -- "$tmp"' EXIT
 stage=$tmp/$name
 mkdir -p "$stage/app"
 install -m 755 desktop/install.sh "$stage"
-install -m 644 desktop/{install.py,README.md} "$stage"
+install -m 644 desktop/{install.py,README.md,WORKSPACE.md,DESKTOP_DEMO.md} "$stage"
 install -m 644 desktop/{main,notebook,handoff,panel,consent,widgets,share}.py desktop/atrice.{css,svg} "$stage/app"
+install -m 644 desktop/desk_{app,demo,git,local,model,panes,pty,terminal,view,widgets,window}.py desktop/desk.css "$stage/app"
 GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off \
     go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$stage/app/atrice-note" ./desktop/broker
 chmod 755 "$stage/app/atrice-note" "$stage" "$stage/app"
 (
     cd "$stage"
-    LC_ALL=C sha256sum install.py install.sh README.md app/* > MANIFEST.sha256
+    LC_ALL=C sha256sum install.py install.sh README.md WORKSPACE.md DESKTOP_DEMO.md app/* > MANIFEST.sha256
     chmod 644 MANIFEST.sha256
 )
 tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner \

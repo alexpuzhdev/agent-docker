@@ -1,0 +1,147 @@
+.desk {
+  background: @atr_bg;
+  color: @atr_fg;
+  font: 14px "Inter", "Cantarell", "Noto Sans", "DejaVu Sans", sans-serif;
+}
+.desk viewport, .desk scrolledwindow, .desk stack, .desk popover, popover.desk,
+popover.desk box, .desk box { background: transparent; color: inherit; }
+popover.desk, popover.desk box, .desk .canvas, .desk .inspector,
+.desk .desk-head, dialog.desk { background: @atr_bg; color: @atr_fg; }
+.desk button, .desk entry {
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  text-shadow: none;
+  color: @atr_sub;
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 13px;
+  font-weight: normal;
+  min-height: 20px;
+  min-width: 0;
+  transition: none;
+}
+.desk button:hover { background: @atr_hover; color: @atr_fg; border-color: transparent; }
+.desk button:disabled { color: @atr_muted; background: transparent; }
+.desk button:focus, .desk entry:focus {
+  outline: 1px solid @atr_brand; outline-offset: -1px;
+}
+.desk textview:focus { outline: none; }
+.desk button.tool, .desk button.tiny { padding: 4px; min-width: 20px; min-height: 20px; }
+.desk button.tiny { padding: 2px; min-width: 17px; min-height: 17px; }
+.desk button.flat, .desk button.quiet, .desk button.small-action, .desk button.link {
+  padding: 3px 6px; min-height: 19px; font-size: 12.5px;
+}
+.desk button.link, .desk button.small-action { color: @atr_brand; font-weight: 600; }
+.desk button.outline, .desk button.danger { border-color: @atr_line; color: @atr_fg; font-weight: 500; }
+.desk button.primary, .desk button.submit {
+  color: @atr_bg; background: @atr_fg; font-weight: 600;
+}
+.desk button.primary:hover, .desk button.submit:hover { background: @atr_sub; }
+.desk button.primary:disabled, .desk button.submit:disabled {
+  background: @atr_stroke; color: @atr_muted; border-color: transparent;
+}
+.desk button.submit { border-radius: 18px; min-height: 20px; min-width: 20px; padding: 5px; }
+.desk button.danger { color: @atr_minus; }
+.desk button.danger:hover { background: @atr_removed; }
+.desk button.outline:disabled, .desk button.danger:disabled {
+  color: @atr_muted; border-color: @atr_stroke; background: transparent;
+}
+.desk button.chosen, .desk button.chosen:hover { background: @atr_chosen; color: @atr_fg; }
+.desk .glyph, .desk button image { color: inherit; }
+.desk separator { background: @atr_stroke; min-height: 1px; min-width: 1px; }
+.desk paned > separator { background: @atr_stroke; min-height: 1px; min-width: 1px; }
+.desk paned > separator:hover { background: @atr_brand; }
+.desk .body, .desk .heading, .desk .strong, .desk .message, .desk .title, .desk .subhead { color: @atr_fg; }
+.desk .title { font-size: 19px; font-weight: 600; }
+.desk .heading, .desk .strong { font-size: 14px; font-weight: 600; }
+.desk .subhead { font-size: 16px; font-weight: 600; }
+.desk .muted { color: @atr_sub; font-size: 13px; }
+.desk .note, .desk .phase, .desk .agent-name { font-size: 12px; color: @atr_hint; }
+.desk .faded, .desk .idle { color: @atr_muted; }
+.desk .live, .desk button.active-pty { color: @atr_blue; }
+.desk .old { color: @atr_gold; }
+.desk .added { color: @atr_plus; }
+.desk .removed { color: @atr_minus; }
+.desk .brand-ink { color: @atr_brand; }
+.desk .mono, .desk .identity { font: 12px Monospace; color: @atr_sub; }
+.desk .identity, .desk .quote { background: @atr_surface; border-radius: 8px; padding: 12px; }
+.desk .statusline { color: @atr_minus; font-size: 12px; }
+.desk .demo-tag { font-size: 11px; font-weight: 600; padding: 3px 7px; background: @atr_accent; color: @atr_brand; border-radius: 6px; }
+.desk entry {
+  font-size: 13px; font-weight: normal; padding: 6px 10px;
+  color: @atr_fg; background: @atr_input; border-color: @atr_line;
+}
+.desk entry placeholder, .desk .placeholder { color: @atr_hint; }
+.desk entry image { color: @atr_hint; margin-right: 5px; }
+.desk textview, .desk textview text { background: @atr_bg; color: @atr_fg; caret-color: @atr_fg; }
+.desk textview text selection, .desk entry selection, .desk label selection { background: @atr_brand; color: @atr_bg; }
+.desk .rail, .desk .rail viewport, .desk .rail scrolledwindow {
+  background: @atr_rail; color: @atr_fg;
+}
+.desk .rail { border-right: 1px solid @atr_stroke; }
+.desk .rail-top { padding: 10px 12px 7px; }
+.desk .brandbar { padding: 2px 2px 14px 5px; }
+.desk .wordmark { color: @atr_fg; font-size: 16px; font-weight: bold; }
+.desk button.new-task {
+  background: @atr_input; color: @atr_fg; border-color: @atr_stroke;
+  padding: 7px 11px; border-radius: 9px; font-weight: 500;
+  box-shadow: 0 1px 2px alpha(black,.04);
+}
+.desk button.new-task:hover { background: @atr_hover; }
+.desk .rail entry { border-color: transparent; background: transparent; padding: 7px 8px; }
+.desk .rail entry:focus { background: @atr_input; }
+.desk .rail-section { padding: 8px 16px 4px 19px; }
+.desk .rail-section .note { font-weight: 500; }
+.desk .project-list { padding: 0 10px; }
+.desk button.project { padding: 5px 1px; }
+.desk .project-name { font-size: 13px; font-weight: 600; color: @atr_fg; }
+.desk button.chat-row { padding: 6px 8px 6px 20px; }
+.desk .chat-name { font-size: 13px; color: @atr_sub; }
+.desk button.chosen .chat-name, .desk button:hover .chat-name { color: @atr_fg; }
+.desk .rail-bottom { padding: 9px 12px 11px; }
+.desk button.rail-action { padding: 4px 6px; font-size: 12px; }
+.desk .desk-head { padding: 10px 15px 9px 20px; }
+.desk .desk-head .phase { margin: 0 4px; }
+.desk .desk-head .demo-tag { margin-right: 7px; }
+.desk button.diff-link { padding: 3px 5px; font-size: 12px; }
+.desk .messages { padding: 24px 23px 30px; }
+.desk .bubble { padding: 11px 15px; background: @atr_surface; color: @atr_fg; border-radius: 17px; font-size: 15px; }
+.desk .speaker { margin: 7px 0 0; }
+.desk .message { font-size: 15px; }
+.desk .activity { padding: 9px 0 5px; border-top: 1px solid @atr_stroke; margin-top: 5px; }
+.desk .activity button { font-size: 13px; }
+.desk .form { padding: 0 20px 16px; }
+.desk .greeting { padding: 0 0 19px; }
+.desk .welcome-title { font-size: 25px; font-weight: 600; color: @atr_fg; }
+.desk .prompt {
+  border-radius: 19px; background: @atr_input; color: @atr_fg;
+  border: 1px solid @atr_line; box-shadow: 0 3px 12px alpha(black,.06);
+  padding: 14px 12px 10px;
+}
+.desk .prompt textview, .desk .prompt textview text, .desk .prompt scrolledwindow {
+  background: @atr_input; color: @atr_fg; font-size: 15px;
+}
+.desk .prompt textview { padding: 0; }
+.desk .placeholder { font-size: 15px; padding: 1px 4px 1px 7px; }
+.desk .inline-actions { padding: 0 3px; }
+.desk .below button { color: @atr_hint; font-size: 12px; }
+.desk .below button:hover { color: @atr_fg; }
+.desk .tabbar, .desk .terminal-head { padding: 6px 10px; border-bottom: 1px solid @atr_stroke; }
+.desk button.tab { padding: 5px 8px; font-size: 12.5px; }
+.desk button.tab.current { background: @atr_surface; color: @atr_fg; font-weight: 600; }
+.desk .file-tree { padding: 1px 10px 9px; }
+.desk .pane-scope { padding: 5px 13px 2px; }
+.desk button.file-row { padding: 4px 9px; font-size: 12px; }
+.desk .filename { color: @atr_fg; font-size: 13px; }
+.desk .source { border-top: 1px solid @atr_stroke; border-bottom: 1px solid @atr_stroke; }
+.desk .source textview, .desk .source textview text { font: 13px Monospace; }
+.desk .review-footer { padding: 9px 14px 14px; }
+.desk .terminal-drawer { background: @atr_bg; }
+.desk .console, .desk .offline { background: #191b25; color: #bbbdc9; }
+.desk .console vte-terminal { padding: 7px 12px; }
+.desk progressbar trough { min-height: 5px; background: @atr_stroke; border: none; }
+.desk progressbar progress { min-height: 5px; background: @atr_brand; border: none; }
+.desk.compact .desk-head { padding: 7px; }
+.desk.compact .form { padding: 0 9px 8px; }
+.desk.compact .messages { padding: 16px 12px; }

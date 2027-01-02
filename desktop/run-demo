@@ -1,0 +1,8 @@
+#!/bin/sh
+# A separate, non-installing entry point. No project, shell or target arguments.
+set -eu
+[ "$#" -eq 0 ] || exit 2
+cd -- "$(dirname -- "$0")"
+umask 077
+/usr/bin/sha256sum --quiet -c MANIFEST.sha256
+exec /usr/bin/python3 -I -B "$PWD/app/desk_app.py"
