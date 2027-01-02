@@ -6,15 +6,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from desk_demo import Demo
-from desk_window import Workspace, theme
-from widgets import Gdk, GLib, Gtk, theme as base_theme
-
-
-def size(window):
-    display = Gdk.Display.get_default()
-    monitor = display.get_primary_monitor() or display.get_monitor(0)
-    area = monitor.get_workarea()
-    return min(1310, area.width - 24), min(825, area.height - 70)
+from desk_terminal import DemoTerminal, Vte
+from desk_window import Workspace, theme, window_size
+from widgets import GLib, Gtk, theme as base_theme
 
 
 def activate(app):
@@ -35,8 +29,9 @@ def activate(app):
         error.destroy()
         return
     window = Gtk.ApplicationWindow(application=app, title="Atrice · Учебный стенд")
-    window.set_default_size(*size(window))
-    desk = Workspace(window, demo, tasks=demo, bot=demo.bot)
+    window.set_default_size(*window_size())
+    desk = Workspace(window, demo, tasks=demo, bot=demo.bot,
+                     terminal=DemoTerminal if Vte else None)
     window.add(desk.widget)
     window.connect("key-press-event", lambda _, event: desk.hotkeys(event))
     window.connect("delete-event", lambda *_: not desk.close())

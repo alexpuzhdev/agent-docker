@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
 from desk_demo import Demo
 from desk_model import Phase, Session
-from desk_terminal import Vte
+from desk_terminal import DemoTerminal, Vte
 from desk_window import Workspace, theme
 from notebook import Invalid
 from widgets import Gdk, GLib, Gtk, theme as base_theme
@@ -76,7 +76,7 @@ def exercise(root):
     db = Demo(root)
     window = Gtk.Window(title="Atrice GTK exercise")
     window.set_default_size(1310, 825)
-    desk = Workspace(window, db, tasks=db, bot=db.bot)
+    desk = Workspace(window, db, tasks=db, bot=db.bot, terminal=DemoTerminal)
     window.add(desk.widget)
     window.connect("key-press-event", lambda _, event: desk.hotkeys(event))
     window.show_all()
@@ -108,7 +108,12 @@ def exercise(root):
         assert not db.bot.history(desk.state.session)
     with patch("desk_window.dialog", return_value=True):
         click(desk.bot_area, "Предпросмотр…")
-    assert db.bot.history(desk.state.session) == (expected,)
+    assert db.bot.history(desk.state.session)[0].text == expected
+    question = next(c for c in desk.bot_area.get_children() if isinstance(c, Gtk.Entry))
+    question.set_text("Что доступно в учебном режиме?")
+    click(desk.bot_area, "Задать вопрос")
+    assert len(db.bot.history(desk.state.session)) == 2
+    assert "Что доступно" not in (root / "demo.json").read_text()
     capture(window, "04-bot")
     click(desk.bot_area, "Отозвать доступ")
     assert not db.bot.history(desk.state.session)
@@ -140,6 +145,14 @@ def exercise(root):
     click(desk.summary_area, "Отозвать согласие")
     assert desk.state.task.phase == Phase.REVOKED
     desk.show_page(0)
+    desk.buffer.set_text("Новая проверка SHA")
+    desk.submit()
+    click(desk.summary_area, "Ответ стенда")
+    desk.buffer.set_text("Черновик во время проверки SHA")
+    with (Path(desk.state.tree.location) / "test_invoice.py").open("ab") as out:
+        out.write(b"# Modified externally\n")
+    wait(lambda: desk.state.task.phase == Phase.STALE, "background SHA refresh")
+    assert desk.text() == "Черновик во время проверки SHA"
     click(desk.projects, "Орбита")
     capture(window, "05-agent")
     initial_task = desk.state.task

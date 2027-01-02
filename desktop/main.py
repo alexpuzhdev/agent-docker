@@ -80,6 +80,7 @@ class Desktop:
         self.window.connect("delete-event", self.close)
         self.window.connect("key-press-event", self.hotkeys)
         self.workspace = None
+        self.workspace_requested = app.start_workspace
         self.root = root = box(row=True)
         self.window.add(root)
         self.nav = put(root, box(css="nav"))
@@ -161,9 +162,8 @@ class Desktop:
     def open_workspace(self):
         if self.busy or not self.store.project or self.workspace or not self.change("edit"):
             return
-        from desk_app import size
         from desk_local import Local
-        from desk_window import Workspace, theme as desk_theme
+        from desk_window import Workspace, theme as desk_theme, window_size
 
         self.panel.disconnect()
         if self.panel.widget.get_visible():
@@ -173,7 +173,8 @@ class Desktop:
         self.workspace = Workspace(self.window, local, back=self.back_to_notes, new_project=local.new_project)
         self.window.remove(self.root)
         self.window.add(self.workspace.widget)
-        self.window.resize(*size(self.window))
+        self.workspace_requested = False
+        self.window.resize(*window_size())
         self.workspace.focus()
 
     def back_to_notes(self):
@@ -340,7 +341,8 @@ class Desktop:
             initial = self.project_name() if kind.endswith("project") else self.store.dialog["name"]
         value = named(self.window, kind, initial)
         if value is not None and value != initial:
-            self.change(kind, value)
+            if self.change(kind, value) and self.workspace_requested:
+                self.open_workspace()
 
     def remove(self, project):
         name = self.project_name() if project else self.store.dialog["name"]

@@ -69,7 +69,7 @@ class Fixtures(Temp):
     def setUp(self):
         super().setUp()
         self.db = Demo(self.root)
-        self.addCleanup(lambda: self.db.close())
+        self.addCleanup(lambda: self.db and self.db.close())
         self.first = self.db.read()
         self.task = Path(self.first.tree.location)
         self.owner = self.task.parent / "owner"
@@ -130,6 +130,8 @@ class Fixtures(Temp):
     def test_exact_review_binding_revocation_and_no_inferred_consent(self):
         key = self.first.task.review
         self.assertIn(key.digest, review_text(key))
+        with self.assertRaises(TypeError):
+            replace(key.session, generation=True)
         for changed in (replace(key, task_id="other"), replace(key, digest="f"*64),
                         replace(key, base="f"*40), replace(key, alias="other"),
                         replace(key, executor="other"), replace(key, session=replace(key.session, generation=2))):
@@ -191,6 +193,23 @@ class Fixtures(Temp):
         with self.assertRaises(Invalid):
             self.db.approve(key)
 
+    def test_observed_change_expires_approval_even_from_a_sibling_chat(self):
+        key = self.first.task.review
+        self.db.approve(key)
+        other = self.first.projects[0].chats[1].scope
+        self.db.select(other, "")
+        messages = self.db.read().messages
+        file = self.task / EXAMPLES[0].testname
+        old = file.read_bytes()
+        file.write_bytes(old + b"# change\n")
+        self.assertEqual(self.db.read().messages, messages)
+        file.write_bytes(old)
+        self.db.select(self.first.current.scope, "")
+        self.reopen()
+        self.assertEqual(self.db.read().task.phase, Phase.STALE)
+        with self.assertRaises(Invalid):
+            self.db.handoff(key)
+
     def test_one_writer_cancel_is_not_confirmation(self):
         other = self.first.projects[0].chats[1].scope
         self.db.select(other, "draft")
@@ -227,7 +246,11 @@ class Fixtures(Temp):
         bot.allow_once(fragment)
         with self.assertRaises(Invalid):
             bot.allow_once(fragment)
-        self.assertEqual(bot.history(self.first.session), (fragment.text,))
+        self.assertEqual(bot.history(self.first.session)[0].text, fragment.text)
+        self.assertTrue(bot.history(self.first.session)[0].from_selection)
+        bot.ask(self.first.session, "Только мой вопрос")
+        self.assertFalse(bot.history(self.first.session)[1].from_selection)
+        self.assertNotIn("Только мой вопрос", (self.root / "demo.json").read_text())
         self.assertNotIn(fragment.text, (self.root / "demo.json").read_text())
         self.db.select(self.first.projects[1].selected, "")
         self.assertFalse(bot.history(self.db.read().session))
@@ -248,3 +271,29 @@ class Fixtures(Temp):
         with self.assertRaises(Invalid):
             self.db.select(Scope("mayak", "spaces"), "")
         self.assertEqual(self.first, self.db.read())
+
+    def test_missing_or_damaged_record_never_replaces_existing_trees(self):
+        record = self.root / "demo.json"
+        draft = self.task / EXAMPLES[0].testname
+        draft.write_text("Мои изменения")
+        previous = self.owner / "draft.txt"
+        before = previous.read_bytes()
+        self.db.close()
+        self.db = None
+        with patch("subprocess.Popen", side_effect=AssertionError):
+            for content in (b"{}", b"{", b'{"active":1,"active":2}'):
+                record.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    Demo(self.root)
+                self.assertEqual(record.read_bytes(), content)
+            record.unlink()
+            # Even a partial profile containing only the second fixture
+            # must fail before Git is invoked for the first one.
+            moved = self.root / "moved"
+            (self.root / "mayak").rename(moved)
+            with self.assertRaises(Invalid):
+                Demo(self.root)
+            self.assertFalse((self.root / "mayak").exists())
+            self.assertFalse(record.exists())
+            self.assertEqual((moved / "owner/draft.txt").read_bytes(), before)
+            self.assertEqual((moved / "pay-42" / draft.name).read_text(), "Мои изменения")

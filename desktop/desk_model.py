@@ -17,6 +17,11 @@ class Session:
     session_id: str
     generation: int
 
+    def __post_init__(self):
+        # A bool would otherwise compare equal to generation 0 or 1.
+        if type(self.generation) is not int:
+            raise TypeError("Expected an integer session generation.")
+
 
 @dataclass(frozen=True)
 class Chat:
@@ -144,12 +149,20 @@ class Fragment:
     text: str
 
 
+@dataclass(frozen=True)
+class BotTurn:
+    text: str
+    reply: str
+    from_selection: bool
+
+
 class Bot(Protocol):
+    def ask(self, session: Session, text: str) -> None: ...
     def preview(self, fragment: Fragment) -> None: ...
     def discard_preview(self) -> None: ...
     def allow_once(self, fragment: Fragment) -> None: ...
     def revoke(self) -> None: ...
-    def history(self, session: Session) -> tuple[str, ...]: ...
+    def history(self, session: Session) -> tuple[BotTurn, ...]: ...
 
 
 class Terminal(Protocol):

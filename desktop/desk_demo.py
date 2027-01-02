@@ -10,7 +10,7 @@ import secrets
 import time
 
 from desk_git import EXAMPLES, seed, snapshot
-from desk_model import (Chat, Desk, Fragment, Message, Phase, Project, Reading, Review,
+from desk_model import (BotTurn, Chat, Desk, Fragment, Message, Phase, Project, Reading, Review,
                         Scope, Session, Task, Tree, can_submit)
 from notebook import Invalid, PrivateArchive, check_text, title
 
@@ -119,6 +119,14 @@ class Demo(PrivateArchive):
                 raise
 
     def _seed(self):
+        # A lost archive is not permission to repair, reset or partially seed
+        # an old profile. Check every declared directory before starting Git.
+        for pid in PROJECTS:
+            try:
+                os.stat(pid, dir_fd=self.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise Invalid("В профиле уже есть учебные деревья. Файлы оставлены на месте.")
         chats = _initial()
         book = {"schema": 1, "active": "mayak", "projects": {}, "sampled": int(time.time())}
         for example in EXAMPLES:
@@ -152,16 +160,24 @@ class Demo(PrivateArchive):
             snap = snapshot(self.fd, example, base)
         except (OSError, ValueError):
             snap = None
+        # All chats in this project share one tree. A mismatch observed in a
+        # different chat must also revoke an earlier approval for that tree.
+        stale = [i for i, item in enumerate(current["chats"])
+                 if item["task"] and Phase[item["task"]["phase"]] in (Phase.REVIEW, Phase.APPROVED)
+                 and (not snap or item["task"]["review"]["digest"] != snap.digest)]
+        if stale:
+            book = deepcopy(self.book)
+            for i in stale:
+                affected = book["projects"][scope.project]["chats"][i]
+                affected["task"]["phase"] = Phase.STALE.name
+                _say(affected, "Стенд", "Снимок изменился. Старое согласие недействительно.")
+            self._write(book)
+            scope, current, chat = self._current(book)
         task = None
         if chat["task"]:
             saved = chat["task"]["review"]
             key = _review(scope, base, saved["digest"], saved["task_id"])
             phase = Phase[chat["task"]["phase"]]
-            if phase in (Phase.REVIEW, Phase.APPROVED) and (not snap or snap.digest != key.digest):
-                # An observed mismatch permanently invalidates the consent, even
-                # if the file is subsequently restored to its former bytes.
-                self._transition(key, Phase.STALE, "Снимок изменился. Старое согласие недействительно.")
-                return self.read()
             checks = ()
             if (snap and snap.digest == key.digest and phase in (Phase.REVIEW, Phase.APPROVED)
                     and (snap.files[0].content, snap.files[1].content) == (example.proposed, example.test)):
@@ -173,7 +189,7 @@ class Demo(PrivateArchive):
         first = scope.project == "mayak"
         metrics = (
             Reading("В очереди", 0 if first else 1, "Стенд · очередь", sampled, 3600),
-            Reading("Лимит за 5 ч", 36 if first else None, "Стенд · профиль", sampled, 3600, 100, "%"),
+            Reading("Остаток за 5 ч", 36 if first else None, "Стенд · профиль", sampled, 3600, 100, "%"),
             Reading("Контекст", 18400 if first else 7900, "Стенд · сессия", sampled if first else sampled - 600,
                     300, 128000 if first else 64000),
             Reading("Расход", 22160 if first else None, "Стенд · токены", sampled, 3600),
@@ -304,9 +320,18 @@ class DemoBot:
         pending, self.pending = self.pending, None
         if pending != fragment or fragment.session != self.source.read().session:
             raise Invalid("Предпросмотр устарел.")
-        self.messages.setdefault(fragment.session, []).append(fragment.text)
+        turn = BotTurn(fragment.text, "Получен только отмеченный фрагмент.", True)
+        self.messages.setdefault(fragment.session, []).append(turn)
 
-    def history(self, session: Session) -> tuple[str, ...]:
+    def ask(self, session: Session, text: str):
+        check_text(text)
+        if not text.strip() or len(text.encode()) > 2048 or session != self.source.read().session:
+            raise Invalid("Проверьте чат и введите вопрос до 2 КиБ.")
+        turn = BotTurn(text, "Учебный ответ. Чтобы добавить контекст, выделите отрывок "
+                       "и проверьте его в предпросмотре.", False)
+        self.messages.setdefault(session, []).append(turn)
+
+    def history(self, session: Session) -> tuple[BotTurn, ...]:
         if session != self.source.read().session:
             raise Invalid("Сменился чат.")
         return tuple(self.messages.get(session, []))

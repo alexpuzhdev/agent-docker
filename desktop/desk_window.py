@@ -1,10 +1,11 @@
 """GTK 3 Desktop workspace. The view receives local ports, never shell commands."""
 
 from dataclasses import replace
+from functools import lru_cache
 import time
+from typing import Callable, Protocol
 
-from desk_model import Bot, Fragment, Notebook, Phase, Tasks, can_submit
-from desk_terminal import DemoTerminal, Vte
+from desk_model import Bot, Fragment, Notebook, Phase, Tasks, Terminal, can_submit
 from desk_view import PHASE, changes, gauge, review_text
 from notebook import Invalid, MAX_TEXT
 from widgets import (Gdk, GLib, Gtk, HERE, Pango, box, brand, button, edit, label, put,
@@ -13,6 +14,21 @@ from widgets import (Gdk, GLib, Gtk, HERE, Pango, box, brand, button, edit, labe
 PAGES = ("Чат", "Изменения", "Результат", "Терминал")
 
 
+class TerminalPane(Terminal, Protocol):
+    widget: Gtk.Widget
+    term: Gtk.Widget | None
+
+    def selection(self) -> str: ...
+
+
+def window_size():
+    display = Gdk.Display.get_default()
+    monitor = display.get_primary_monitor() or display.get_monitor(0)
+    area = monitor.get_workarea()
+    return min(1310, area.width - 24), min(825, area.height - 70)
+
+
+@lru_cache(maxsize=1)
 def theme():
     css = Gtk.CssProvider()
     css.load_from_path(str(HERE / "desk.css"))
@@ -39,8 +55,19 @@ def icon(name, size=16):
     return item
 
 
-def action(name, fn, css="ghost", hint=None, symbol=None):
-    item = button(name, fn, css, hint)
+def action(name, fn, css="ghost", hint=None, symbol=None, *, modal=False):
+    def invoke():
+        if not modal:
+            return fn()
+        # Let the AT-SPI action finish before entering a nested GTK dialog loop.
+        # A scope change destroys the old button and cancels its pending action.
+        def show():
+            if item.get_mapped() and item.get_sensitive():
+                fn()
+            return False
+        GLib.idle_add(show)
+
+    item = button(name, invoke, css, hint)
     if symbol:
         item.set_image(icon(symbol))
         item.set_always_show_image(True)
@@ -87,15 +114,17 @@ class Workspace:
     """One view instance per profile. An absent port means no corresponding action."""
 
     def __init__(self, window, source: Notebook, *, tasks: Tasks | None = None,
-                 bot: Bot | None = None, back=None, new_project=None):
+                 bot: Bot | None = None, back=None, new_project=None,
+                 terminal: Callable[[Callable[[str], None]], TerminalPane] | None = None):
         self.window, self.source, self.tasks, self.bot = window, source, tasks, bot
         self.back, self.new_project = back, new_project
         self.demo = tasks is not None
         self.page = 0
         self.file_index = 0
         self.show_file = self.bot_open = self.loading = False
+        self.bot_drafts = {}
         self.timer = self.tick = None
-        self.terminal = None
+        self.terminal = terminal(self._pty_status) if terminal else None
         self.state = source.read()
         self.widget = box(row=True, css="desk")
         self.nav = put(self.widget, box(css="rail"))
@@ -110,7 +139,7 @@ class Workspace:
         self.widget.show_all()
         self.compact = None
         self.allocation = self.window.connect("size-allocate", self._resize)
-        self.tick = GLib.timeout_add_seconds(15, self._refresh_status)
+        self.tick = GLib.timeout_add_seconds(3, self._refresh_status) if self.demo else None
         self.render()
         self.focus()
 
@@ -143,7 +172,7 @@ class Workspace:
             put(head, label(title, "section"), True)
             if callback:
                 name = "Новый проект" if key == "projects" else "Новый чат"
-                plus = put(head, action("+", lambda n=name, f=callback: self.create(n, f), "plus", name))
+                plus = put(head, action("+", lambda n=name, f=callback: self.create(n, f), "plus", name, modal=True))
                 plus.get_accessible().set_name(name)
             group = box(3)
             group.get_accessible().set_name(title.capitalize())
@@ -153,7 +182,7 @@ class Workspace:
                 area.set_max_content_height(144)
                 area.set_propagate_natural_height(True)
                 self.tree_area = put(main, box(6))
-        put(main, action("Клавиши    F1", self.help, "rail-action", symbol="input-keyboard"))
+        put(main, action("Клавиши    F1", self.help, "rail-action", symbol="input-keyboard", modal=True))
         if self.back:
             put(main, action("К черновикам", self.back, "rail-action", symbol="go-previous"))
         else:
@@ -256,8 +285,7 @@ class Workspace:
         self.attach_button = put(bar, action("Подключить", self.attach, "primary"))
         self.detach_button = put(bar, action("Отсоединить", self.detach, "outline"))
         self.detach_button.set_sensitive(False)
-        if self.demo and Vte:
-            self.terminal = DemoTerminal(self._pty_status)
+        if self.terminal:
             put(self.console, self.terminal.widget, True)
             style(self.terminal.widget, "console")
             hint = ("Только четыре учебные сессии. Ввод не исполняется. "
@@ -326,7 +354,7 @@ class Workspace:
             put(self.tree_area, label("РАБОЧЕЕ ДЕРЕВО", "section"))
             put(self.tree_area, action(f"{state.tree.alias}   ·   {state.tree.base[:8]}",
                                        self.tree_info, "tree", "Происхождение и границы рабочего дерева",
-                                       "folder-open"))
+                                       "folder-open", modal=True))
         else:
             put(self.tree_area, label("Дерево не подключено", "rail-muted", wrap=True))
         self.tree_area.show_all()
@@ -412,12 +440,31 @@ class Workspace:
         self._meters()
         put(side, Gtk.Separator())
         put(side, label("Подключения", "caption"))
-        put(side, label("Hub, Gateway и Bot недоступны. Работа с локальными данными доступна.",
-                        "muted", wrap=True))
+        connections = ("Hub, Gateway и Bot не подключены. Доступны учебные примеры." if self.demo
+                       else "Hub, Gateway и Bot не подключены. Локальный архив доступен.")
+        put(side, label(connections, "muted", wrap=True))
         side.show_all()
 
     def _refresh_status(self):
-        if not self.bot_open:
+        # The demo reads only two bounded, declared files. No directory scan or
+        # transport I/O. Preserve the current editor, focus and PTY on a change.
+        try:
+            fresh = self.source.read()
+        except (Invalid, OSError):
+            self.notice.set_text("Снимок недоступен. Проверьте локальный архив.")
+            return True
+        if fresh.snapshot != self.state.snapshot or fresh.task != self.state.task:
+            self.state = fresh
+            self._edited()
+            self._messages()
+            if self.page == 1:
+                self._diff()
+            elif self.page == 2:
+                self._result()
+            if not self.bot_open:
+                self._status()
+            self._default_notice()
+        elif not self.bot_open:
             self._meters()
         return True
 
@@ -441,7 +488,7 @@ class Workspace:
             if phase == Phase.RUNNING:
                 put(area, action("Запросить отмену", lambda: self.run(lambda: self.tasks.cancel(key)), "danger"))
         elif phase == Phase.APPROVED:
-            put(area, action("Сводка передачи…", self.handoff, "primary"))
+            put(area, action("Сводка передачи…", self.handoff, "primary", modal=True))
             key = self.state.task.review
             put(area, action("Отозвать согласие", lambda: self.run(lambda: self.tasks.revoke(key)), "danger"))
         elif phase == Phase.STALE:
@@ -508,7 +555,7 @@ class Workspace:
                 put(bar, action("Результат", lambda: self.show_page(2), "outline"))
                 put(bar, Gtk.Label(), True)
                 put(bar, action("Отклонить", lambda: self.review(False), "danger"))
-                put(bar, action("Одобрить SHA…", lambda: self.review(True), "primary"))
+                put(bar, action("Одобрить SHA…", lambda: self.review(True), "primary", modal=True))
             else:
                 text = PHASE[state.task.phase] if state.task else "В этом чате нет задачи"
                 put(self.diff, label(text + " · Только просмотр дерева", "muted", wrap=True))
@@ -542,7 +589,7 @@ class Workspace:
                 put(area, label("Для этого состояния проверенного отчёта нет.", "muted", wrap=True))
             put(area, action("Сверить файлы и diff", lambda: self.show_page(1), "outline"))
             if task.phase == Phase.APPROVED:
-                put(area, action("Сводка передачи…", self.handoff, "primary"))
+                put(area, action("Сводка передачи…", self.handoff, "primary", modal=True))
         self.result.show_all()
 
     def review(self, approve):
@@ -579,26 +626,41 @@ class Workspace:
             put(area, label("Отдельное приложение и передача названия по A26 доступны "
                             "в окне черновиков.", "muted", wrap=True))
         else:
-            put(area, label("Учебный получатель", "tag"))
+            put(area, label("СТЕНД  ·  БЕЗ МОДЕЛИ", "tag"))
             put(area, compact(self.state.current.name, "caption"))
+            session = self.state.session
+            question = put(area, edit("Вопрос AtriceBot", "Спросить на стенде", 512))
+            question.set_text(self.bot_drafts.get(session, ""))
+            send = put(area, action("Задать вопрос", lambda: self.ask_bot(session, question), "primary"))
+
+            def changed(entry):
+                self.bot_drafts[session] = entry.get_text()
+                send.set_sensitive(bool(entry.get_text().strip()))
+            question.connect("changed", changed)
+            changed(question)
+            put(area, Gtk.Separator())
             put(area, label("Выделите фрагмент сообщения, файла или терминала. "
-                            "Текст виден только в этом окне до отзыва или выхода.",
+                            "Для каждого отрывка нужно отдельное согласие. "
+                            "Отзыв или выход очищает историю панели.",
                             "muted", wrap=True))
-            preview = put(area, action("Предпросмотр…", self.preview, "primary"))
+            preview = put(area, action("Предпросмотр…", self.preview, "outline", modal=True))
             preview.set_focus_on_click(False)
             try:
                 history = self.bot.history(self.state.session)
             except (OSError, Invalid):
                 history = ()
+                question.set_sensitive(False)
+                send.set_sensitive(False)
                 preview.set_sensitive(False)
                 put(area, label("Панель недоступна.", "old"))
             put(area, action("Отозвать доступ", self.revoke_bot, "danger")).set_sensitive(bool(history))
             put(area, Gtk.Separator())
             if not history:
-                put(area, label("Нет согласованных фрагментов.", "muted", wrap=True))
-            for item in history:
-                put(area, selectable(item, "proposal"))
-                put(area, label("Стенд получил один фрагмент. Модель не вызывалась.", "muted", wrap=True))
+                put(area, label("История пуста.", "muted"))
+            for item in reversed(history):
+                put(area, label("Фрагмент" if item.from_selection else "Вопрос", "caption"))
+                put(area, selectable(item.text, "proposal"))
+                put(area, label(item.reply, "muted", wrap=True))
         put(area, action("Скрыть панель", lambda: self.toggle_side(True), "outline"))
         area.show_all()
 
@@ -632,9 +694,17 @@ class Workspace:
             self._bot()
         self.run(show, redraw=False)
 
+    def ask_bot(self, session, entry):
+        def ask():
+            self.bot.ask(session, entry.get_text())
+            self.bot_drafts.pop(session, None)
+            self._bot()
+        self.run(ask, redraw=False)
+
     def revoke_bot(self):
         def forget():
             self.bot.revoke()
+            self.bot_drafts.pop(self.state.session, None)
             self._bot()
         self.run(forget, redraw=False)
 
@@ -791,6 +861,8 @@ class Workspace:
             return True
         if name not in keys:
             name = chr(Gdk.keyval_to_unicode(key.keyval)).translate(str.maketrans("илтйыд", "bknqsl"))
+        if name in ("Return", "KP_Enter", "s") and (self.page != 0 or not self.editor.is_focus()):
+            return False
         if name in keys:
             keys[name]()
             return True
