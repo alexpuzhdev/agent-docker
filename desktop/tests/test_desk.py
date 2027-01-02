@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desk_demo import Demo
 from desk_git import EXAMPLES
 from desk_local import Local
-from desk_model import Fragment, Phase, Reading, Scope, can_submit
-from desk_view import changes, gauge, review_text
+from desk_model import Fragment, Phase, Reading, Scope, can_queue, can_submit
+from desk_view import age, changes, gauge, new_title, overview, prompt_hint, review_text, scope_status, timeline
 from notebook import Invalid, Store
 
 
@@ -27,6 +27,25 @@ class Temp(unittest.TestCase):
 
 
 class LocalTests(Temp):
+    def test_direct_project_and_chat_selection_is_atomic(self):
+        store = Store(self.root)
+        self.addCleanup(store.close)
+        store.change("project", "А")
+        store.change("dialog", "Другой")
+        store.change("project", "Б")
+        local = Local(store)
+        first = local.read().projects[0].chats[0].scope
+        current = local.read().current.scope
+        local.select(first, "Незаконченный текст")
+        self.assertEqual(local.read().current.scope, first)
+        local.rename(first, "Новый заголовок", "Здесь")
+        self.assertEqual(local.read().current.name, "Новый заголовок")
+        with self.assertRaises(Invalid):
+            local.select(Scope("1", "12"), "Не применять")
+        self.assertEqual(local.read().draft, "Здесь")
+        local.select(current, local.read().draft)
+        self.assertEqual(local.read().draft, "Незаконченный текст")
+
     def test_existing_schema_round_trip_no_guest_or_bot(self):
         store = Store(self.root)
         store.change("project", "Личные")
@@ -77,6 +96,87 @@ class Fixtures(Temp):
     def reopen(self):
         self.db.close()
         self.db = Demo(self.root)
+
+    def test_manual_waiting_request_does_not_start_on_release_or_restart(self):
+        self.db.new_chat(new_title(self.first), "Мой текст")
+        ready = self.db.read()
+        self.assertEqual(new_title(ready), "Новая задача 2")
+        self.assertTrue(can_queue(ready))
+        self.assertFalse(can_submit(ready))
+        self.db.enqueue(ready.session, "Подождать")
+        waiting = self.db.read()
+        self.assertEqual(waiting.task.phase, Phase.WAITING)
+        self.assertEqual(waiting.metrics[0].value, 1)
+        self.assertTrue(all(row.value is None for row in waiting.metrics[1:]))
+        self.assertFalse(can_queue(waiting))
+        self.assertFalse(can_submit(waiting))
+        with self.assertRaises(Invalid):
+            self.db.start(waiting.task.review)
+        self.db.select(self.first.current.scope, "")
+        self.assertEqual(self.db.read().task, self.first.task)
+        self.db.reject(self.first.task.review)
+        self.db.select(ready.current.scope, "Мой текст")
+        self.reopen()
+        self.assertEqual(self.db.read().task, waiting.task)
+        self.db.start(waiting.task.review)
+        started = self.db.read()
+        self.assertEqual(started.task.phase, Phase.RUNNING)
+        self.assertEqual(started.task.review, waiting.task.review)
+        self.assertEqual(started.metrics[0].value, 0)
+        with self.assertRaises(Invalid):
+            self.db.start(waiting.task.review)
+
+    def test_waiting_request_can_be_withdrawn_and_never_runs_on_changed_tree(self):
+        self.db.select(self.first.projects[0].chats[1].scope, "")
+        session = self.db.read().session
+        self.db.enqueue(session, "Первый")
+        key = self.db.read().task.review
+        self.db.withdraw(key)
+        self.assertEqual(self.db.read().task.phase, Phase.CANCELLED)
+        self.db.enqueue(session, "Второй")
+        new_key = self.db.read().task.review
+        (self.task / EXAMPLES[0].filename).write_text("# другая версия")
+        with self.assertRaises(Invalid):
+            self.db.start(new_key)
+        self.assertEqual(self.db.read().task.phase, Phase.STALE)
+        self.assertEqual(self.db.read().projects[0].chats[0].phase, Phase.STALE)
+
+    def test_summary_shows_fresh_stale_and_unknown_with_units(self):
+        now = self.first.metrics[2].sampled
+        self.assertIn("Контекст 14%", overview(self.first, now))
+        self.assertIn("Лимит 36%", overview(self.first, now))
+        self.assertIn("устарел", overview(self.first, now + 300))
+        self.assertIn("5 мин", age(self.first.metrics[2], now + 300))
+        self.assertIn("неизвестно", scope_status(replace(self.first, snapshot=None)))
+        self.db.select(self.first.projects[1].selected, "")
+        self.assertIn("Лимит —", overview(self.db.read(), now))
+        self.assertEqual(age(self.db.read().metrics[1], now), "нет замера")
+        self.assertEqual(self.db.read().projects[0].agent, "Codex")
+
+    def test_review_plan_and_editor_hints_follow_the_verified_snapshot(self):
+        self.assertTrue(self.first.task.plan)
+        self.assertIn("проверки", prompt_hint(self.first, False))
+        self.assertIn("заметку", prompt_hint(self.first, True))
+        (self.task / EXAMPLES[0].filename).write_text("Внешние изменения")
+        state = self.db.read()
+        self.assertEqual(state.task.phase, Phase.STALE)
+        self.assertFalse(state.task.checks)
+        self.assertFalse(state.task.plan)
+        self.assertIn("Уточните", prompt_hint(state, False))
+        self.assertIn("недоступны", prompt_hint(replace(state, snapshot=None), False))
+
+    def test_compact_stand_events_preserve_every_turn_and_latest_decision(self):
+        self.db.approve(self.first.task.review)
+        self.db.revoke(self.first.task.review)
+        self.db.save(self.first.current.scope, "Моя заметка")
+        messages = self.db.read().messages
+        turns = timeline(messages)
+        self.assertEqual([t.author for t in turns], ["Вы", "Codex", "Стенд", "Вы"])
+        self.assertEqual(len(turns[1].visible), 2)
+        self.assertEqual(turns[1].events, ())
+        self.assertIn("Одобрен", turns[2].events[0].text)
+        self.assertIn("отозвано", turns[2].visible[0].text)
+        self.assertEqual(tuple(item for turn in turns for item in (*turn.events, *turn.visible)), messages)
 
     def test_two_projects_twenty_switches_four_chats_ten_restarts(self):
         self.assertEqual(len(self.first.projects), 2)

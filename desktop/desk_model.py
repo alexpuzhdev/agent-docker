@@ -1,5 +1,7 @@
 """In-process Desktop ports and immutable snapshots. No GTK, transport or CLI parsing."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Protocol
@@ -27,6 +29,7 @@ class Session:
 class Chat:
     scope: Scope
     name: str
+    phase: Phase | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class Project:
     name: str
     selected: Scope
     chats: tuple[Chat, ...]
+    agent: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,7 @@ class Snapshot:
 
 
 class Phase(Enum):
+    WAITING = auto()
     RUNNING = auto()
     CANCEL_REQUESTED = auto()
     CANCELLED = auto()
@@ -92,6 +97,7 @@ class Task:
     review: Review
     phase: Phase
     checks: tuple[str, ...] = ()
+    plan: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,7 +128,14 @@ class Desk:
 def can_submit(desk: Desk) -> bool:
     return bool(desk.session and desk.snapshot and not desk.blocked_by
                 and (not desk.task or desk.task.phase not in
-                     (Phase.RUNNING, Phase.CANCEL_REQUESTED, Phase.REVIEW)))
+                     (Phase.WAITING, Phase.RUNNING, Phase.CANCEL_REQUESTED, Phase.REVIEW)))
+
+
+def can_queue(desk: Desk) -> bool:
+    """Holding a request is separate from starting a writer."""
+    return bool(desk.session and desk.snapshot and desk.blocked_by
+                and (not desk.task or desk.task.phase not in
+                     (Phase.WAITING, Phase.RUNNING, Phase.CANCEL_REQUESTED, Phase.REVIEW)))
 
 
 class Notebook(Protocol):
@@ -131,10 +144,14 @@ class Notebook(Protocol):
     def save(self, scope: Scope, text: str) -> None: ...
     def select(self, scope: Scope, draft: str) -> None: ...
     def new_chat(self, name: str, draft: str) -> None: ...
+    def rename(self, scope: Scope, name: str, draft: str) -> None: ...
 
 
 class Tasks(Protocol):
     def submit(self, session: Session, text: str) -> None: ...
+    def enqueue(self, session: Session, text: str) -> None: ...
+    def start(self, review: Review) -> None: ...
+    def withdraw(self, review: Review) -> None: ...
     def cancel(self, review: Review) -> None: ...
     def collect(self, review: Review) -> None: ...
     def approve(self, review: Review) -> None: ...
@@ -168,5 +185,6 @@ class Bot(Protocol):
 class Terminal(Protocol):
     """Attach to an existing identity. Deliberately no open, create, shell or cancel."""
 
+    def supports(self, session: Session | None) -> bool: ...
     def attach(self, session: Session) -> None: ...
     def detach(self) -> None: ...

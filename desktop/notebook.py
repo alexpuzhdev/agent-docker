@@ -194,6 +194,16 @@ class Store(PrivateArchive):
             project["active"] = min(project["active"], len(dialogs) - 1)
         elif action == "pick_project":
             data["active"] = value
+        elif action == "pick_chat":
+            # Direct navigation from the grouped sidebar is a single durable
+            # operation, including the draft from the previously active chat.
+            i, j = value
+            if type(i) is not int or not 0 <= i < len(projects):
+                raise Invalid("Проект недоступен.")
+            if type(j) is not int or not 0 <= j < len(projects[i]["dialogs"]):
+                raise Invalid("Диалог недоступен.")
+            data["active"] = i
+            projects[i]["active"] = j
         elif action == "pick_dialog":
             project["active"] = value
         elif action == "save":

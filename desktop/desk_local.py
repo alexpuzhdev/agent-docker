@@ -37,12 +37,14 @@ class Local:
 
     def select(self, scope: Scope, draft: str):
         state = self.read()
-        if scope.project == state.current.scope.project:
-            if any(row.scope == scope for row in state.projects[int(scope.project)].chats):
-                return self.store.change("pick_dialog", int(scope.chat), draft=draft)
-        elif any(row.selected == scope for row in state.projects):
-            return self.store.change("pick_project", int(scope.project), draft=draft)
+        if any(chat.scope == scope for project in state.projects for chat in project.chats):
+            return self.store.change("pick_chat", (int(scope.project), int(scope.chat)), draft=draft)
         raise Invalid("Диалог недоступен.")
+
+    def rename(self, scope: Scope, name: str, draft: str):
+        self._check(scope)
+        if name != self.store.dialog["name"]:
+            self.store.change("rename_dialog", name, draft=draft)
 
     def new_chat(self, name: str, draft: str):
         self.store.change("dialog", name, draft=draft)

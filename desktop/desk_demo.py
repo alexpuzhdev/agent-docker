@@ -11,10 +11,16 @@ import time
 
 from desk_git import EXAMPLES, seed, snapshot
 from desk_model import (BotTurn, Chat, Desk, Fragment, Message, Phase, Project, Reading, Review,
-                        Scope, Session, Task, Tree, can_submit)
+                        Scope, Session, Task, Tree, can_queue, can_submit)
 from notebook import Invalid, PrivateArchive, check_text, title
 
 PROJECTS = {item.project: item for item in EXAMPLES}
+PLANS = {
+    "mayak": ("Сверить расчёт суммы заказа.", "Ограничить итог нулём.",
+              "Сравнить обычную и слишком большую скидки."),
+    "orbita": ("Сравнить регистр букв.", "Убрать повторные пробелы.",
+               "Проверить обычный и пустой запросы."),
+}
 BUSY = {Phase.RUNNING, Phase.CANCEL_REQUESTED, Phase.REVIEW}
 CHANGED = "Изменились задача, сессия или SHA. Проверьте снимок заново."
 
@@ -108,8 +114,9 @@ def _validate(data):
 class Demo(PrivateArchive):
     def __init__(self, path=None):
         data = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
-        self.path = path if path is not None else data / "atrice-desktop-demo"
+        self.path = path if path is not None else data / "atrice-desktop-preview"
         self.bot = DemoBot(self)
+        self.queue_samples = {}
         super().__init__(self.path, "demo.json", _validate, lambda: None)
         if self.book is None:
             try:
@@ -150,10 +157,6 @@ class Demo(PrivateArchive):
         scope, current, chat = self._current(self.book)
         example = PROJECTS[scope.project]
         base = current["base"]
-        projects = tuple(
-            Project(pid, PROJECTS[pid].name, Scope(pid, data["selected"]),
-                    tuple(Chat(Scope(pid, item["id"]), item["name"]) for item in data["chats"]))
-            for pid, data in self.book["projects"].items())
         tree = Tree(example.alias, base, example.executor,
                     str(self.path / scope.project / example.alias))
         try:
@@ -163,7 +166,7 @@ class Demo(PrivateArchive):
         # All chats in this project share one tree. A mismatch observed in a
         # different chat must also revoke an earlier approval for that tree.
         stale = [i for i, item in enumerate(current["chats"])
-                 if item["task"] and Phase[item["task"]["phase"]] in (Phase.REVIEW, Phase.APPROVED)
+                 if item["task"] and Phase[item["task"]["phase"]] in (Phase.WAITING, Phase.REVIEW, Phase.APPROVED)
                  and (not snap or item["task"]["review"]["digest"] != snap.digest)]
         if stale:
             book = deepcopy(self.book)
@@ -173,6 +176,12 @@ class Demo(PrivateArchive):
                 _say(affected, "Стенд", "Снимок изменился. Старое согласие недействительно.")
             self._write(book)
             scope, current, chat = self._current(book)
+        projects = tuple(
+            Project(pid, PROJECTS[pid].name, Scope(pid, data["selected"]),
+                    tuple(Chat(Scope(pid, item["id"]), item["name"],
+                               Phase[item["task"]["phase"]] if item["task"] else None)
+                          for item in data["chats"]), PROJECTS[pid].executor.split(" · ")[0])
+            for pid, data in self.book["projects"].items())
         task = None
         if chat["task"]:
             saved = chat["task"]["review"]
@@ -182,20 +191,28 @@ class Demo(PrivateArchive):
             if (snap and snap.digest == key.digest and phase in (Phase.REVIEW, Phase.APPROVED)
                     and (snap.files[0].content, snap.files[1].content) == (example.proposed, example.test)):
                 checks = example.checks
-            task = Task(key, phase, checks)
+            task = Task(key, phase, checks, PLANS[scope.project] if checks else ())
         blocked = next((c["name"] for c in current["chats"] if c is not chat
                         and c["task"] and Phase[c["task"]["phase"]] in BUSY), "")
         sampled = self.book["sampled"]
         first = scope.project == "mayak"
-        metrics = (
-            Reading("В очереди", 0 if first else 1, "Стенд · очередь", sampled, 3600),
+        queued = sum(bool(c["task"] and c["task"]["phase"] == Phase.WAITING.name)
+                     for c in current["chats"])
+        count, checked = self.queue_samples.get(scope.project, (-1, 0))
+        if count != queued or int(time.time()) - checked >= 30:
+            checked = int(time.time())
+            self.queue_samples[scope.project] = queued, checked
+        # A new conversation can see the tree queue but has no token sample.
+        usage = (
             Reading("Остаток за 5 ч", 36 if first else None, "Стенд · профиль", sampled, 3600, 100, "%"),
             Reading("Контекст", 18400 if first else 7900, "Стенд · сессия", sampled if first else sampled - 600,
                     300, 128000 if first else 64000),
             Reading("Расход", 22160 if first else None, "Стенд · токены", sampled, 3600),
-        ) if task else tuple(Reading(label, None, "Стенд · нет события", None, 0)
-                             for label in ("В очереди", "Лимит", "Контекст", "Расход"))
-        return Desk(projects, Chat(scope, chat["name"]),
+        ) if scope.chat in ("invoice", "spaces") else tuple(
+            Reading(label, None, "Стенд · нет события", None, 0)
+            for label in ("Остаток за 5 ч", "Контекст", "Расход"))
+        metrics = (Reading("В очереди", queued, "Стенд · это дерево", checked, 60), *usage)
+        return Desk(projects, Chat(scope, chat["name"], task.phase if task else None),
                     tuple(Message(**m) for m in chat["messages"]), chat["draft"], metrics,
                     tree, _session(scope), task, snap, blocked)
 
@@ -236,16 +253,42 @@ class Demo(PrivateArchive):
         self._write(book)
         self.bot.discard_preview()
 
+    def rename(self, scope: Scope, name: str, draft: str):
+        book, row, chat = self._copy(scope, draft)
+        if any(c is not chat and c["name"].casefold() == name.casefold() for c in row["chats"]):
+            raise Invalid("Такой чат уже есть в этом проекте.")
+        chat["name"] = title(name)
+        self._write(book)
+
     def submit(self, session: Session, text: str):
+        self._request(session, text, waiting=False)
+
+    def enqueue(self, session: Session, text: str):
+        self._request(session, text, waiting=True)
+
+    def _request(self, session: Session, text: str, *, waiting: bool):
         state = self.read()
-        if session != state.session or not can_submit(state):
+        allowed = can_queue if waiting else can_submit
+        if session != state.session or not allowed(state):
             raise Invalid("Проверьте выбранное дерево и активную задачу.")
         book, _, chat = self._copy(session.scope, "")
         _say(chat, "Вы", text)
-        chat["task"] = _task(session.scope, state.tree.base, state.snapshot.digest, Phase.RUNNING)
-        _say(chat, "Стенд", "Запрос записан локально. Модель не вызывается. "
-             "Можно посмотреть учебный ответ или запросить отмену.")
+        phase = Phase.WAITING if waiting else Phase.RUNNING
+        chat["task"] = _task(session.scope, state.tree.base, state.snapshot.digest, phase)
+        _say(chat, "Стенд", "Запрос сохранён в очереди. Запуск только вручную." if waiting
+             else "Запрос записан локально. Модель не вызывается. "
+                  "Можно посмотреть учебный ответ или запросить отмену.")
         self._write(book)
+
+    def start(self, review: Review):
+        state = self._assert(review, Phase.WAITING)
+        if state.blocked_by or not state.snapshot or state.snapshot.digest != review.digest:
+            raise Invalid("Дерево занято или снимок изменился.")
+        self._transition(review, Phase.RUNNING, "Запрос запущен на стенде. Модель не вызывается.")
+
+    def withdraw(self, review: Review):
+        self._assert(review, Phase.WAITING)
+        self._transition(review, Phase.CANCELLED, "Запрос снят с очереди до запуска.")
 
     def _assert(self, key, phase):
         state = self.read()
