@@ -31,6 +31,6 @@ env -i PATH="$PATH" LANG=C.UTF-8 HOME="$profile/Home Test" TMPDIR="$profile" \
         /usr/bin/python3 -I -B "$2/desk_gtk.py" "$HOME"/.local/lib/atrice-desktop/*
         ./install.sh --remove
         test -s "$XDG_DATA_HOME/atrice-desktop/projects.json"
-        test -s "$XDG_DATA_HOME/atrice-desktop-demo/demo.json"
+        test -s "$XDG_DATA_HOME/atrice-desktop-preview/demo.json"
         kill "$wm"
     ' -- "$archive" "$tests"

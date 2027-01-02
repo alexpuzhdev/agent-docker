@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gui import Atspi, LAUNCHER, MENU, ROOT, click, command, eventually, fill, hotkey, widget
 
 DATA = Path(os.environ["XDG_DATA_HOME"])
-PROFILE = DATA / "atrice-desktop-demo"
+PROFILE = DATA / "atrice-desktop-preview"
 ARCHIVE = DATA / "atrice-desktop/projects.json"
 PORTABLE = ROOT / "atrice-desktop-demo/run-demo"
 
@@ -49,7 +49,7 @@ def local():
         widget("Ранее сохранено", "label")
         widget("Агент не подключён")
         assert not widget("Отправить", "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
-        hotkey("ctrl+n")
+        click("Новый чат")
         fill("Название", "Новый локальный")
         hotkey("Return")
         widget("Новый локальный", "label")
@@ -146,7 +146,7 @@ def portable():
         widget("Подключён · только эхо")
         click("Отсоединить")
         widget("Клиент отсоединён. Задача сохранена.")
-    assert (ROOT / "portable/atrice-desktop-demo/demo.json").is_file()
+    assert (ROOT / "portable/atrice-desktop-preview/demo.json").is_file()
     assert not (ROOT / "portable/atrice-desktop").exists()
     assert saved == (ARCHIVE.read_bytes(), (PROFILE / "demo.json").read_bytes())
     # Tamper solely with the throwaway copy unpacked by desk.sh.

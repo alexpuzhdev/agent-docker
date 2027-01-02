@@ -55,11 +55,15 @@ class DemoTerminal:
         pane.pack_start(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
                                      adjustment=term.get_vadjustment()), False, True, 0)
 
+    @staticmethod
+    def supports(session: Session | None) -> bool:
+        return bool(session and valid(session.session_id, session.generation)
+                    and session.session_id == f"demo-{session.scope.project}-{session.scope.chat}")
+
     def attach(self, session: Session):
         if self.closed or self.term is not None:
             raise Invalid("Канал занят. Сначала отсоедините клиента.")
-        if (not session or not valid(session.session_id, session.generation)
-                or session.session_id != f"demo-{session.scope.project}-{session.scope.chat}"):
+        if not self.supports(session):
             raise Invalid("У этой сессии нет учебного PTY.")
         self.session, self.term = session, self.surface
         self.widget.set_visible_child_name("attached")
@@ -104,7 +108,8 @@ class DemoTerminal:
             self.detach()
         else:
             self.changed("Подключён · только эхо")
-            term.grab_focus()
+            if term.get_mapped():
+                term.grab_focus()
 
     def _destroyed(self, _widget):
         self.closed = True

@@ -45,7 +45,7 @@ def activate(app):
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     GLib.set_application_name("Atrice · Учебный стенд")
-    app = Gtk.Application(application_id="io.github.alexpuzhdev.Atrice.Demo")
+    app = Gtk.Application(application_id="io.github.alexpuzhdev.Atrice.Preview")
     app.failed = False
     app.connect("activate", activate)
     code = app.run(["atrice-desktop-demo"])

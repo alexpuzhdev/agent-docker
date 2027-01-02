@@ -66,6 +66,7 @@ def click(container, name):
         return None
     target = find(container)
     assert target is not None and target.is_sensitive(), name
+    wait(target.get_mapped, "map " + name)
     target.clicked()
     pause(0.04)
 
@@ -87,37 +88,46 @@ def exercise(root):
     print("Display:", Gdk.Display.get_default().__class__.__name__, "GTK", Gtk.get_minor_version(),
           "VTE", Vte.get_minor_version(), flush=True)
     capture(window, "01-chat")
-    click(desk.messages, "Открыть diff")
-    assert desk.page == 1
+    click(desk.messages, "Проверить изменения")
+    assert desk.inspector.kind == "changes"
     capture(window, "02-diff")
-    click(desk.diff, "test_invoice.py  ·  новый")
-    click(desk.diff, "Открыть файл")
-    assert "test_regular_discount" in desk.code.get_buffer().get_text(*desk.code.get_buffer().get_bounds(), True)
+    click(desk.inspector.diff, "test_invoice.py  ·  новый")
+    click(desk.inspector.diff, "Открыть файл")
+    code = desk.inspector.code.get_buffer()
+    start = code.get_text(*code.get_bounds(), True).index("test_regular_discount")
+    end = start + len("test_regular_discount")
+    code.select_range(code.get_iter_at_offset(start), code.get_iter_at_offset(end))
+    desk.open_pane("bot")
+    with patch("desk_window.dialog", return_value=False) as preview:
+        click(desk.inspector.bot_area, "Предпросмотр…")
+        assert preview.call_args.args[-1] == "test_regular_discount"
+        assert not db.bot.history(desk.state.session)
+    assert desk.selected_fragment is None and db.bot.pending is None
     desk.show_page(2)
     capture(window, "03-result")
     desk.show_page(0)
-    desk.toggle_side(True)
+    desk.toggle_pane("bot")
     msg = desk.texts[1]
     expected = "скидка вычиталась"
     start = msg.get_text().index(expected)
     msg.select_region(start, start + len(expected))
     assert desk._selection() == expected, repr(desk._selection())
     with patch("desk_window.dialog", return_value=False) as preview:
-        click(desk.bot_area, "Предпросмотр…")
+        click(desk.inspector.bot_area, "Предпросмотр…")
         assert preview.call_args.args[-1] == expected
         assert not db.bot.history(desk.state.session)
     with patch("desk_window.dialog", return_value=True):
-        click(desk.bot_area, "Предпросмотр…")
+        click(desk.inspector.bot_area, "Предпросмотр…")
     assert db.bot.history(desk.state.session)[0].text == expected
-    question = next(c for c in desk.bot_area.get_children() if isinstance(c, Gtk.Entry))
+    question = desk.inspector.question
     question.set_text("Что доступно в учебном режиме?")
-    click(desk.bot_area, "Задать вопрос")
+    click(desk.inspector.bot_area, "Задать вопрос")
     assert len(db.bot.history(desk.state.session)) == 2
     assert "Что доступно" not in (root / "demo.json").read_text()
     capture(window, "04-bot")
-    click(desk.bot_area, "Отозвать доступ")
+    click(desk.inspector.bot_area, "Отозвать доступ")
     assert not db.bot.history(desk.state.session)
-    desk.toggle_side(True)
+    desk.toggle_pane("bot")
     for i in range(20):
         target = desk.state.projects[(i + 1) % 2]
         desk.buffer.set_text("черновик " + desk.state.current.scope.chat)
@@ -126,11 +136,11 @@ def exercise(root):
         if i:
             assert desk.text() == "черновик " + target.selected.chat
         desk.show_page(1)
-        assert desk.file_index == 0 and not desk.show_file
+        assert desk.inspector.file_index == 0 and not desk.inspector.show_file
         desk.show_page(0)
     assert desk.state.current.scope.chat == "invoice"
     desk.show_page(1)
-    click(desk.diff, "Отклонить")
+    click(desk.inspector.diff, "Отклонить")
     assert desk.text() == "черновик invoice"
     desk.show_page(0)
     desk.buffer.set_text("Проверь изменения повторно")
@@ -139,11 +149,21 @@ def exercise(root):
     click(desk.summary_area, "Ответ стенда")
     desk.show_page(1)
     with patch("desk_window.dialog", return_value=True) as approval:
-        click(desk.diff, "Одобрить SHA…")
+        click(desk.inspector.diff, "Одобрить SHA…")
         assert desk.state.task.review.digest in approval.call_args.args[-1]
     assert desk.state.task.phase == Phase.APPROVED
+    with patch("desk_window.dialog", return_value=False) as handoff:
+        click(desk.summary_area, "Сводка передачи…")
+        assert handoff.call_count == 1
+    with patch("desk_window.dialog", return_value=True) as handoff:
+        click(desk.summary_area, "Сводка передачи…")
+        assert handoff.call_count == 2
+        assert desk.state.task.review.digest in handoff.call_args.args[-1]
     click(desk.summary_area, "Отозвать согласие")
     assert desk.state.task.phase == Phase.REVOKED
+    # The previous decision is expandable, the current one stays visible.
+    click(desk.messages, "Ход задачи · 3")
+    assert any("Одобрен учебный" in m.get_text() and m.get_mapped() for m in desk.texts)
     desk.show_page(0)
     desk.buffer.set_text("Новая проверка SHA")
     desk.submit()
@@ -153,6 +173,17 @@ def exercise(root):
         out.write(b"# Modified externally\n")
     wait(lambda: desk.state.task.phase == Phase.STALE, "background SHA refresh")
     assert desk.text() == "Черновик во время проверки SHA"
+    desk.show_page(0)
+    desk.buffer.set_text("Длинная заметка\n" * 35)
+    desk.save_note()
+    pause()
+    scroll = desk.transcript.get_vadjustment()
+    assert scroll.get_value() > 0 and desk.follow
+    scroll.set_value(0)
+    desk.show_page(3)
+    pause()
+    assert not desk.follow and scroll.get_value() == 0
+    desk.show_page(0)
     click(desk.projects, "Орбита")
     capture(window, "05-agent")
     initial_task = desk.state.task
@@ -185,6 +216,12 @@ def exercise(root):
     except Invalid:
         assert client.pid == pid
     term = client.term
+    desk.set_drawer(False)
+    pause()
+    assert not desk.console.get_mapped() and client.pid == pid and desk.editor.is_focus()
+    desk.set_drawer(True)
+    wait(lambda: term.is_focus() and term.get_mapped(), "restore terminal focus")
+    assert client.pid == pid and term is client.term
     if x11:
         key("a")
         key("b")
@@ -212,9 +249,9 @@ def exercise(root):
     assert not marker.exists() and title != "untrusted-title"
     assert term.get_vadjustment().get_upper() > term.get_vadjustment().get_page_size()
     with patch.object(db.bot, "history", side_effect=OSError):
-        desk.toggle_side(True)
+        desk.toggle_pane("bot")
         assert client.pid == pid
-        desk.toggle_side(True)
+        desk.toggle_pane("bot")
     detach(pid)
     for _ in range(20):
         detach(connect())

@@ -11,7 +11,7 @@ stage=$temp/$name
 mkdir -p "$stage/app"
 install -m 755 desktop/run-demo "$stage"
 install -m 644 desktop/DESKTOP_DEMO.md "$stage/README.md"
-install -m 644 desktop/desk_{app,demo,git,model,pty,terminal,view,window}.py \
+install -m 644 desktop/desk_{app,demo,git,model,panes,pty,terminal,view,widgets,window}.py \
     desktop/{widgets,consent,notebook}.py desktop/atrice.{css,svg} desktop/desk.css "$stage/app"
 chmod 755 "$stage" "$stage/app"
 (
