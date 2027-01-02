@@ -1,0 +1,158 @@
+"""In-process Desktop ports and immutable snapshots. No GTK, transport or CLI parsing."""
+
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Protocol
+
+
+@dataclass(frozen=True)
+class Scope:
+    project: str
+    chat: str
+
+
+@dataclass(frozen=True)
+class Session:
+    scope: Scope
+    session_id: str
+    generation: int
+
+
+@dataclass(frozen=True)
+class Chat:
+    scope: Scope
+    name: str
+
+
+@dataclass(frozen=True)
+class Project:
+    key: str
+    name: str
+    selected: Scope
+    chats: tuple[Chat, ...]
+
+
+@dataclass(frozen=True)
+class Message:
+    author: str
+    text: str
+    at: str
+
+
+@dataclass(frozen=True)
+class Tree:
+    alias: str
+    base: str
+    executor: str
+    location: str
+
+
+@dataclass(frozen=True)
+class File:
+    name: str
+    content: str
+    patch: str
+    untracked: bool
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    digest: str
+    files: tuple[File, ...]
+
+
+class Phase(Enum):
+    RUNNING = auto()
+    CANCEL_REQUESTED = auto()
+    CANCELLED = auto()
+    REVIEW = auto()
+    REJECTED = auto()
+    APPROVED = auto()
+    REVOKED = auto()
+    STALE = auto()
+
+
+@dataclass(frozen=True)
+class Review:
+    session: Session
+    task_id: str
+    alias: str
+    base: str
+    executor: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class Task:
+    review: Review
+    phase: Phase
+    checks: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Reading:
+    label: str
+    value: int | None
+    source: str
+    sampled: int | None
+    ttl: int
+    total: int | None = None
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class Desk:
+    projects: tuple[Project, ...]
+    current: Chat
+    messages: tuple[Message, ...]
+    draft: str
+    metrics: tuple[Reading, ...]
+    tree: Tree | None = None
+    session: Session | None = None
+    task: Task | None = None
+    snapshot: Snapshot | None = None
+    blocked_by: str = ""
+
+
+def can_submit(desk: Desk) -> bool:
+    return bool(desk.session and desk.snapshot and not desk.blocked_by
+                and (not desk.task or desk.task.phase not in
+                     (Phase.RUNNING, Phase.CANCEL_REQUESTED, Phase.REVIEW)))
+
+
+class Notebook(Protocol):
+    def read(self) -> Desk: ...
+    def edit(self, scope: Scope, text: str) -> None: ...
+    def save(self, scope: Scope, text: str) -> None: ...
+    def select(self, scope: Scope, draft: str) -> None: ...
+    def new_chat(self, name: str, draft: str) -> None: ...
+
+
+class Tasks(Protocol):
+    def submit(self, session: Session, text: str) -> None: ...
+    def cancel(self, review: Review) -> None: ...
+    def collect(self, review: Review) -> None: ...
+    def approve(self, review: Review) -> None: ...
+    def reject(self, review: Review) -> None: ...
+    def revoke(self, review: Review) -> None: ...
+    def handoff(self, review: Review) -> Review: ...
+
+
+@dataclass(frozen=True)
+class Fragment:
+    session: Session
+    text: str
+
+
+class Bot(Protocol):
+    def preview(self, fragment: Fragment) -> None: ...
+    def allow_once(self, fragment: Fragment) -> None: ...
+    def revoke(self) -> None: ...
+    def history(self, session: Session) -> tuple[str, ...]: ...
+
+
+class Terminal(Protocol):
+    """Attach to an existing identity. Deliberately no open, create, shell or cancel."""
+
+    def attach(self, session: Session) -> None: ...
+    def detach(self) -> None: ...
