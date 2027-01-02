@@ -79,7 +79,8 @@ class Desktop:
         self.window.set_default_size(min(1090, area.width - 20), min(716, area.height - 56))
         self.window.connect("delete-event", self.close)
         self.window.connect("key-press-event", self.hotkeys)
-        root = box(row=True)
+        self.workspace = None
+        self.root = root = box(row=True)
         self.window.add(root)
         self.nav = put(root, box(css="nav"))
         self.nav.set_size_request(235, -1)
@@ -149,12 +150,39 @@ class Desktop:
             menu.popdown()
             fn()
 
+        put(options, button("Рабочая область", lambda: action(self.open_workspace)))
         for key in ("rename_project", "rename_dialog"):
             put(options, button(NAMES[key], lambda key=key: action(lambda: self.create(key))))
         put(options, button("Удалить диалог", lambda: action(lambda: self.remove(False)), "danger"))
         put(options, button("Удалить проект", lambda: action(lambda: self.remove(True)), "danger"))
         options.show_all()
         self.toggle = put(bar, button("AtriceBot", self.toggle_panel, hint="Панель Bot  ·  Ctrl+B"))
+
+    def open_workspace(self):
+        if self.busy or not self.store.project or self.workspace or not self.change("edit"):
+            return
+        from desk_app import size
+        from desk_local import Local
+        from desk_window import Workspace, theme as desk_theme
+
+        self.panel.disconnect()
+        if self.panel.widget.get_visible():
+            self.toggle_panel()
+        desk_theme()
+        local = Local(self.store)
+        self.workspace = Workspace(self.window, local, back=self.back_to_notes, new_project=local.new_project)
+        self.window.remove(self.root)
+        self.window.add(self.workspace.widget)
+        self.window.resize(*size(self.window))
+        self.workspace.focus()
+
+    def back_to_notes(self):
+        if self.workspace.close():
+            self.workspace.widget.destroy()
+            self.workspace = None
+            self.window.add(self.root)
+            self.render()
+            self.focus()
 
     def create_welcome(self):
         page = box(17, pad=20)
@@ -399,6 +427,8 @@ class Desktop:
         dlg.destroy()
 
     def hotkeys(self, _window, key):
+        if self.workspace:
+            return self.workspace.hotkeys(key)
         mods = key.state & Gtk.accelerator_get_default_mod_mask()
         if key.keyval == Gdk.KEY_F1:
             self.help()
@@ -427,6 +457,11 @@ class Desktop:
         return True
 
     def close(self, *_args):
+        if self.workspace:
+            if not self.workspace.close():
+                return True
+            self.store.close()
+            return False
         if self.busy:
             self.notice.set_text("Дождитесь квитанции Bot перед выходом.")
             return True
@@ -446,6 +481,8 @@ def activate(app):
     theme()
     try:
         app.desktop = Desktop(app)
+        if app.start_workspace:
+            app.desktop.open_workspace()
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
         error = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE,
                                   text="Не удалось открыть локальные проекты Atrice.")
@@ -458,10 +495,14 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--version"]:
         print("Atrice Desktop", VERSION)
         sys.exit(0)
-    if len(sys.argv) != 1:
+    if sys.argv[1:] == ["--demo"]:
+        import desk_app
+        sys.exit(desk_app.main())
+    if sys.argv[1:] not in ([], ["--workspace"]):
         sys.exit(2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     GLib.set_application_name("Atrice")
     app = Gtk.Application(application_id=APP_ID)
+    app.start_workspace = sys.argv[1:] == ["--workspace"]
     app.connect("activate", activate)
     sys.exit(app.run(["atrice-desktop"]))

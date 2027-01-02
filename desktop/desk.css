@@ -1,0 +1,95 @@
+.desk, .desk viewport, .desk scrolledwindow, .desk stack {
+  background: #fbfcfe;
+  color: #242a43;
+}
+.desk .rail, .desk .rail viewport, .desk .rail scrolledwindow {
+  background: #1b2036;
+  color: #eff0fa;
+}
+.desk .brandbar { padding: 8px 4px 11px; }
+.desk .wordmark { font-size: 22px; font-weight: bold; color: #ffffff; }
+.desk .environment, .desk .tag {
+  background: #39365e;
+  color: #e0d9ff;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 1.1px;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+.desk .tag { background: #efebff; color: #533ea8; }
+.desk .rail entry {
+  background: #252d47; color: #ffffff;
+  padding: 7px 10px; border-color: #3a4360; font-size: 13px;
+}
+.desk .rail entry image { color: #b7c1df; margin-right: 6px; }
+.desk .rail entry placeholder { color: #bbc4df; }
+.desk .rail .section {
+  color: #b1bbd9; font-size: 11px; letter-spacing: 1.3px; font-weight: bold; padding: 6px 5px 2px;
+}
+.desk .rail button {
+  color: #dce2f7; border: 0; background: transparent;
+  padding: 9px 10px; border-radius: 8px; font-size: 13px; font-weight: normal;
+}
+.desk .rail .rail-text { color: inherit; }
+.desk .rail .rail-muted { color: #afbadb; font-size: 12px; }
+.desk .rail button:hover, .desk .rail button.tree { background: #2b3451; }
+.desk .rail button.tree { color: #d3ddff; font: 13px Monospace; }
+.desk .rail button.tree:hover { background: #364260; }
+.desk .rail button.chosen { background: #5242a8; font-weight: bold; color: white; }
+.desk .rail .chosen .rail-muted { color: #f0eeff; }
+.desk .rail button.plus { font-size: 18px; padding: 0 6px; }
+.desk .rail button:focus, .desk .rail entry:focus { outline-color: #b4a7ff; }
+.desk .desk-head { background: white; padding: 17px 19px 10px; }
+.desk .desk-head .title { color: #191f38; font-size: 21px; }
+.desk .tabs { background: white; border-bottom: 1px solid #e1e4ef; padding: 0 17px; }
+.desk button.ghost, .desk button.tab {
+  background: transparent; border: 0; color: #626b81; font-size: 13px; padding: 9px 10px;
+}
+.desk button.tab { border-bottom: 2px solid transparent; border-radius: 0; padding: 11px 12px; }
+.desk button.tab.current { color: #533ac7; border-bottom-color: #654ce5; }
+.desk button.ghost:hover, .desk button.tab:hover { background: #f1effe; color: #533ac7; }
+.desk button.outline, .desk button.primary, .desk button.danger, .desk button.selected-file {
+  font-size: 13px; padding: 7px 12px;
+}
+.desk button.selected-file { background: #ece9ff; border-color: #cac2fe; color: #5037b7; }
+.desk button.danger { color: #a52e43; }
+.desk button.primary:disabled { background: #e9e9f4; color: #686e83; }
+.desk .author { color: #222b46; font-size: 14px; font-weight: bold; }
+.desk .time { color: #6b748b; font-size: 12px; }
+.desk .message { color: #303950; font-size: 15px; }
+.desk .user, .desk .agent {
+  border-radius: 10px; font-size: 14px; font-weight: bold;
+  background: #dfe6fe; color: #414e98;
+}
+.desk .agent { background: #d3f4ea; color: #0b6751; }
+.desk .proposal {
+  padding: 13px 15px; background: #f3f5ff; border: 1px solid #dfe2f9; border-radius: 12px;
+  color: #273356;
+}
+.desk .compose {
+  padding: 12px 14px; margin: 0 19px; background: white; border: 1px solid #cfd4e5; border-radius: 13px;
+}
+.desk .compose scrolledwindow { background: white; }
+.desk .compose textview:focus { outline-width: 0; }
+.desk .compose textview { font-size: 15px; }
+.desk .footnote { margin: 5px 21px 14px; font-size: 12px; color: #606a83; }
+.desk .inspector, .desk .inspector viewport, .desk .inspector scrolledwindow,
+.desk .inspector stack { background: #ffffff; }
+.desk .inspector { border-left: 1px solid #e1e4ef; }
+.desk .inspector .agent-title { font-size: 18px; font-weight: bold; color: #222c4a; }
+.desk .inspector .phase { background: #fff2d6; color: #85520c; padding: 8px 12px; border-radius: 8px; }
+.desk .inspector .body, .desk .inspector .caption { font-size: 13px; color: #28314e; }
+.desk .source { color: #657189; font-size: 12px; }
+.desk .old { color: #875918; font-size: 13px; }
+.desk separator { background: #e1e4ef; min-height: 1px; }
+.desk progressbar trough { background: #ebedf7; min-height: 6px; border: 0; border-radius: 4px; }
+.desk progressbar progress { background: #6853cf; min-height: 6px; border: 0; border-radius: 4px; }
+.desk .code { color: #41359c; font: 13px Monospace; }
+.desk .plus-count { color: #087256; font: bold 13px Monospace; }
+.desk .minus-count { color: #a6324b; font: bold 13px Monospace; }
+.desk .console { background: #192139; padding: 12px; border-radius: 10px; }
+.desk textview.monospace { font: 14px Monospace; }
+
+.desk stack.console { background: #192139; }
+.desk .offline { color: #b7c5e0; font: 14px Monospace; }

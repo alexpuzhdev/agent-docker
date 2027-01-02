@@ -13,6 +13,8 @@ import tempfile
 SOURCE = Path(__file__).resolve().parent
 APP = SOURCE / "app"
 FILES = {"main.py", "notebook.py", "handoff.py", "panel.py", "consent.py",
+         "desk_app.py", "desk_demo.py", "desk_git.py", "desk_local.py", "desk_model.py",
+         "desk_pty.py", "desk_terminal.py", "desk_view.py", "desk_window.py", "desk.css",
          "widgets.py", "share.py", "atrice.css", "atrice.svg", "atrice-note"}
 
 

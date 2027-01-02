@@ -44,7 +44,7 @@ def review_text(key: Review) -> str:
     return (f"Проект {scope.project}  ·  Чат {scope.chat}\n"
             f"Дерево {key.alias}  ·  {key.executor}\n"
             f"Сессия {key.session.session_id}  ·  Поколение {key.session.generation}\n"
-            f"Задача {key.task_id}\nБаза Git  {key.base}\nSHA-256 снимка  {key.digest}")
+            f"Задача {key.task_id}\nБаза Git  {key.base}\nSHA-256 снимка\n{key.digest}")
 
 
 def changes(patch: str) -> tuple[int, int]:
