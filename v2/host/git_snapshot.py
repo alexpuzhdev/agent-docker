@@ -13,6 +13,7 @@ from typing import Any
 from chat_contracts import SnapshotCatalog, SnapshotGit, SnapshotOrigin, SnapshotRecord
 from chat_grants import ChatGrants
 from git_audit import GitAuditRepository
+from git_projection import Denied
 from git_projects import AtomicFile, ProjectCatalog, SettingsRefused
 
 
@@ -59,10 +60,12 @@ class SnapshotTransfer:
                 path = self.source.store_public(project.store) / view / 'clean.git'
                 origin = SnapshotOrigin(vm=self.source.vm_state.name, store=project.store,
                                         profile=self.source.fingerprint(project))
+                if project.settings.get('projectionGate'):
+                    origin['projectionGate'] = True
                 result[project.alias] = path, str(project.guest_access()['base']), origin
         for alias, item in self.source.snapshots().items():
             view = self.source.published_view(item['store'])
-            if view and not self.source.disabled_flag.exists():
+            if view and not self.source.disabled_flag.exists() and self.source.snapshot_approved(item):
                 result[alias] = self.source.store_public(item['store']) / view / 'clean.git', 'main', item['origin']
         return result
 
@@ -127,11 +130,19 @@ class SnapshotTransfer:
             raise SettingsRefused('Перенесите прежнее зеркало в каталог через настройки Git.')
         store = secrets.token_hex(8)
         generation = 'view-' + secrets.token_hex(5)
+        reads = sorted(refs.keys() - {'main'})
+        grant = ChatGrants.grant({'read': reads}, {'baseBranch': 'main'}, '', 1, {})
+        access = ChatGrants.access(ChatGrants.settings({}, grant))
+        access['write'] = ['handoff/*']
+        record = SnapshotRecord(store=store, origin=origin, access=access)
         with tempfile.TemporaryDirectory(dir=target.private) as scratch:
             draft = Path(scratch)
             view = draft / generation
             view.mkdir()
             self.git.copy(path, view / 'clean.git', refs)
+            if origin.get('projectionGate'):
+                gate = target.snapshot_gate(origin)
+                record['approval'] = gate.inspect(view / 'clean.git', refs, 'main', access)
             if self.selection(request)[2] != request['revision']:
                 raise SettingsRefused('Ветки изменились при копировании. Повторите выбор.')
             if not target.exists():
@@ -140,11 +151,7 @@ class SnapshotTransfer:
             folder.mkdir(parents=True)
             view.rename(folder / generation)
             (folder / 'current').write_text(generation + '\n')
-        reads = sorted(refs.keys() - {'main'})
-        grant = ChatGrants.grant({'read': reads}, {'baseBranch': 'main'}, '', 1, {})
-        access = ChatGrants.access(ChatGrants.settings({}, grant))
-        access['write'] = ['handoff/*']
-        return SnapshotRecord(store=store, origin=origin, access=access)
+        return record
 
     def run(self, action: str, request: dict[str, Any]) -> dict[str, Any]:
         handlers = {'list': self.listing, 'preview': self.preview, 'share': self.share, 'drop': self.drop}
@@ -167,5 +174,5 @@ if __name__ == '__main__':
         print(json.dumps(service.run(operation, payload), ensure_ascii=False))
     except SettingsRefused as refusal:
         sys.exit(str(refusal))
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+    except (Denied, ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
         sys.exit('Не удалось проверить или передать снимок Git.')

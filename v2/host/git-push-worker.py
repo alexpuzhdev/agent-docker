@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import ClassVar
 
@@ -20,15 +21,27 @@ class PushRequest(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
             self.wfile.write(self.publish())
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             try:
                 self.wfile.write(b'failed\n')
             except OSError:
                 return
 
     @staticmethod
-    def limit_job() -> None:
-        resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024,) * 2)
+    def limit_job(scanner: bool = False) -> None:
+        # У штатного Gitleaks движок RE2/Wasm резервирует 4 ГиБ PROT_NONE.
+        # Лимит данных остаётся жёстким. Только дочерний сканер поднимает
+        # мягкий лимит адресов, для index-pack действует свой более низкий.
+        gib = 1024 ** 3
+        if scanner:
+            maximum = resource.getrlimit(resource.RLIMIT_AS)[1]
+            ceiling = 6 * gib if maximum == resource.RLIM_INFINITY else min(maximum, 6 * gib)
+            resource.setrlimit(resource.RLIMIT_AS, (min(gib, ceiling), ceiling))
+            data = resource.getrlimit(resource.RLIMIT_DATA)[1]
+            limit = gib if data == resource.RLIM_INFINITY else min(gib, data)
+            resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+        else:
+            resource.setrlimit(resource.RLIMIT_AS, (gib, gib))
         resource.setrlimit(resource.RLIMIT_CPU, (400, 400))
 
     def read_request(self, size: int, deadline: float) -> bytes:
@@ -64,12 +77,15 @@ class PushRequest(socketserver.StreamRequestHandler):
             return -1
         if line == b'ping':
             return self.PROBE
-        probe = re.fullmatch(rb'access (repo-[0-9]{2,9}) (view-[a-zA-Z0-9]{10})', line)
+        probe = re.fullmatch(rb'(access) (repo-[0-9]{2,9}) (view-[a-zA-Z0-9]{10})', line)
+        if not probe:
+            probe = re.fullmatch(rb'(projection-access) ([a-z][a-z0-9-]{0,31}) (view-[a-zA-Z0-9]{10}) ([0-9a-f]{64})',
+                                 line)
         if probe:
             if not self.server.slots.acquire(timeout=3):
                 return -1
             try:
-                status = self.run_job([*self.server.command, 'access', *(value.decode() for value in probe.groups())])
+                status = self.run_job([*self.server.command, *(value.decode() for value in probe.groups())])
                 return self.PROBE if status == 0 else -1
             finally:
                 self.server.slots.release()
@@ -106,17 +122,24 @@ class PushRequest(socketserver.StreamRequestHandler):
             if not self.server.slots.acquire(timeout=60):
                 return -1
             try:
+                scanner = False
+                if project:
+                    # Отдельный предел адресов нужен лишь для push в проект
+                    # со сканером. Разрешение на push проверяет сам каталог.
+                    manifest = Path(self.server.scratch).parent / 'git-host-public' / 'projects.json'
+                    entry = json.loads(manifest.read_bytes())['projects'][project]
+                    scanner = isinstance(entry, dict) and 'projection' in entry
                 return self.run_job([*self.server.command, generation, old, new, pack.name,
-                                     *([project, branch] if project else [])])
+                                     *([project, branch] if project else [])], scanner)
             finally:
                 self.server.slots.release()
 
-    def run_job(self, command: list[str]) -> int:
+    def run_job(self, command: list[str], scanner: bool = False) -> int:
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
             # Docker Compose проверяет том под тем же лимитом адресного пространства, что и Git.
             env={**os.environ, 'MALLOC_ARENA_MAX': '2', 'GOMAXPROCS': '2'},
-            preexec_fn=self.limit_job,
+            preexec_fn=partial(self.limit_job, scanner),
         ) as process:
             self.server.track(process.pid, True)
             try:

@@ -298,3 +298,36 @@ func TestGitProjectRulesShowAccessOnlyWithWriter(t *testing.T) {
 		t.Fatal("Нет доступа к записи")
 	}
 }
+
+func TestSettingsGitProjectionGate(t *testing.T) {
+	keys := append(toGitItem(), "\t")
+	keys = append(keys, repeatKey("\x1b[B", 11)...)
+	keys = append(keys, "\r", "\r")
+	run, calls := projectsMenu(t, true, gitProjectsBranchFixture, append(keys, "\r", "\x1b")...)
+	if !strings.Contains(run.output, "Включить проверку проекции для backend") || strings.Contains(calls, " update ") {
+		t.Fatal("Проверку нельзя менять без подтверждения")
+	}
+	save := append(keys, "\x1b[B", "\r", "\x1b")
+	run, calls = projectsMenu(t, true, gitProjectsBranchFixture, save...)
+	if strings.Count(calls, "vm-git-projects update backend VM=vm-01") != 1 ||
+		!strings.Contains(run.output, "Синхронизируйте зеркала для применения проверки") {
+		t.Fatal("Не сохранён явный выбор проекта")
+	}
+	stored := strings.Replace(gitProjectsBranchFixture, "\"alias\": \"backend\"",
+		"\"alias\": \"backend\", \"projectionGate\": true", 1)
+	run, calls = projectsMenu(t, true, stored, append(keys, "\x1b", "\x1b")...)
+	if !strings.Contains(run.output, "проверка проекции: обязательна") ||
+		!strings.Contains(run.output, "Отключить проверку проекции для backend") || strings.Contains(calls, " update ") {
+		t.Fatal("Не видно сохранённого состояния или не работает отмена отключения")
+	}
+	list, err := parseGitProjects([]byte(stored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	list.WriterRunning = &stopped
+	lines := strings.Join(gitProjectLines(list), "\n")
+	if !strings.Contains(lines, "для чтения нужен обработчик хоста") || strings.Contains(lines, "гостю: только чтение") {
+		t.Fatal("Остановленный обработчик не даёт доступ к проверяемому проекту")
+	}
+}

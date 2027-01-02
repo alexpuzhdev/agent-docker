@@ -576,7 +576,12 @@ git_projects_migration_ready() {
 }
 
 # git_projects вызывает контракт каталога Git-проектов на хосте.
-git_projects() { python3 "$root/v2/host/git_projects.py" --state "$VM_STATE" "$@"; }
+git_projects() {
+    local -a deadline=()
+    # Включает построение списка старых деревьев, правила хоста и сканер.
+    if [[ $1 = projection ]]; then deadline=(timeout -k 5 180); fi
+    "${deadline[@]}" python3 "$root/v2/host/git_projects.py" --state "$VM_STATE" "$@"
+}
 git_projects_enabled() { test -f "$VM_STATE/git-host-private/projects.json"; }
 
 # host_git_sync_store обновляет и публикует одно хранилище: прежнее
@@ -588,8 +593,8 @@ git_projects_enabled() { test -f "$VM_STATE/git-host-private/projects.json"; }
 # Обращение движка к upstream ограничено GIT_HOST_SYNC_TIMEOUT секундами.
 # Коды выхода: 3 — провайдер подтвердил отказ, проект снят с выдачи; 4 —
 # временный сбой upstream (сеть, тайм-аут, TLS), он уже отмечен в каталоге и
-# гостю остаётся последняя проверенная копия только для чтения; прочие — сбой
-# публикации на хосте.
+# гостю без обязательной проверки остаётся последняя копия только для чтения.
+# Код 9 — проекция отклонена. Прочие — сбой публикации на хосте.
 host_git_sync_store() (
     local config=$1 private=$2 public=$3 lock_mode=$4 store=$5 approvals_store=${6:-$5}
     local -a approvals=()
@@ -601,7 +606,7 @@ host_git_sync_store() (
     fi
     git_switch_recover "$private" "$public" || exit 1
     if [[ -n $store ]]; then
-        git_projects materialize "$store" || fail 'Проект снят с назначения или его настройка не читается.'
+        git_projects materialize "$store" --begin-sync || fail 'Проект снят с назначения или его настройка не читается.'
     fi
     work=$(mktemp -d "$private/job.XXXXXXXXXX")
     draft=
@@ -644,7 +649,7 @@ host_git_sync_store() (
         approvals=(--approvals "$work/visual-approvals.json" --store "$approvals_store")
     fi
     location=$(env -u GIT_MIRROR_REMOTE -u GIT_MIRROR_UPSTREAM \
-        GIT_HOST_DIRECT=1 GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_CA_FILE="$ca" \
+        GIT_HOST_DIRECT=1 GIT_HOST_STORE="$approvals_store" GIT_HOST_CONTENT_POLICY="$filter" GIT_HOST_CA_FILE="$ca" \
         GIT_MIRROR_ROOT="$private/engine" GIT_MIRROR_CONFIG="$work/repository.json" \
         timeout -k 10 "${GIT_HOST_SYNC_TIMEOUT:-600}" python3 "$root/v2/git-mirror.py" sync) || engine_status=$?
     if (( engine_status == 3 )); then
@@ -681,6 +686,13 @@ host_git_sync_store() (
     elif test -f "$private/ca.pem"; then
         fail 'Доверенный CA изменился во время синхронизации. Повторите команду.'
     fi
+    # Только подготовленный снимок после переименования веток чата. При
+    # отказе не передаём его в отчёт прежнего аудита с путями и авторами.
+    local -a gate=(projection "$approvals_store" "$work/repository.json" "$private/engine/$location"
+                   "$draft/clean.git" "$work/projection.json")
+    if [[ -n $approvals_store ]]; then
+        git_projects "${gate[@]}" || exit 9
+    fi
     if ! python3 "$root/v2/host/git_audit.py" "$public" "$work/repository.json" \
         "$audit" "$private/audit-candidate.json" --candidate "$draft/clean.git" "${approvals[@]}"; then
         fail "Новая копия не опубликована: аудит публикации не пройден. Отчёт: $private/audit-candidate.json"
@@ -703,6 +715,12 @@ host_git_sync_store() (
     current=${draft##*/}
     [[ $(stat -c %d "$draft") = "$(stat -c %d "$public")" ]] ||
         fail 'Для публикации приватный и публичный каталоги должны находиться на одной файловой системе.'
+    if [[ -n $approvals_store ]]; then
+        git_projects "${gate[@]}" --verify || exit 9
+        if [[ -z $store && -f $work/projection.json ]]; then
+            cp -- "$work/projection.json" "$private/projection-rebuild.json"
+        fi
+    fi
     mv -T -- "$draft" "$public/$current"
     pointer=$(mktemp "$public/.current.XXXXXXXXXX")
     printf '%s\n' "$current" > "$pointer"
@@ -710,7 +728,7 @@ host_git_sync_store() (
     draft=
     pointer=
     if [[ -n $store ]]; then
-        git_projects record "$store" ok --config "$work/repository.json" ||
+        git_projects record "$store" ok --config "$work/repository.json" --approval "$work/projection.json" ||
             fail 'Копия опубликована, но не отмечена в каталоге. Повторите синхронизацию.'
     fi
     for view in "$public"/view-*; do
@@ -728,8 +746,8 @@ host_git_sync_store() (
 # GIT_HOST_SYNC_JOBS одновременно. У каждого проекта своё хранилище, своя
 # блокировка и свой тайм-аут обращения к upstream, поэтому зависший или
 # отказавший upstream не задерживает и не затрагивает остальные. Временный
-# сбой оставляет последнюю проверенную копию только для чтения,
-# подтверждённый отказ провайдера снимает проект с выдачи.
+# сбой оставляет в обычном режиме последнюю копию только для чтения.
+# При обязательной проверке и при отказе провайдера выдача закрывается.
 host_git_projects_sync() (
     local listing id alias status failures=0 jobs pid
     local -A aliases=() stores=()
@@ -748,14 +766,25 @@ host_git_projects_sync() (
         failures=$((failures + 1))
         case $status in
             3) printf '%s: проект %s снят с выдачи: провайдер подтвердил отказ в доступе.\n' "$VM_NAME" "$alias" >&2 ;;
-            4) printf '%s: проект %s не обновлён; гостю остаётся последняя проверенная копия только для чтения.\n' \
-                "$VM_NAME" "$alias" >&2 ;;
+            4)
+                if test -f "$VM_STATE/git-host-public/projects/$id/.projection-required"; then
+                    printf '%s: проект не обновлён. До следующей успешной проверки выдача закрыта.\n' "$VM_NAME" >&2
+                else
+                    printf '%s: проект %s не обновлён. Если есть последняя проверенная копия только для чтения, она доступна. Проверьте статус выдачи.\n' \
+                        "$VM_NAME" "$alias" >&2
+                fi ;;
+            9)
+                (
+                    flock 9
+                    git_projects record "$id" failed --reason projection
+                ) 9>"$VM_STATE/git-host-private/projects/$id/publish.lock" || true
+                printf '%s: проект не прошёл проверку проекции. Выдача закрыта.\n' "$VM_NAME" >&2 ;;
             *)
                 (
                     flock 9
                     git_projects record "$id" failed --reason publish
                 ) 9>"$VM_STATE/git-host-private/projects/$id/publish.lock" || true
-                printf '%s: проект %s не обновлён: сбой публикации на хосте; гостю остаётся последняя проверенная копия.\n' \
+                printf '%s: проект %s не обновлён: сбой публикации на хосте. Проверьте статус выдачи.\n' \
                     "$VM_NAME" "$alias" >&2
                 ;;
         esac
@@ -925,8 +954,8 @@ git_switch_guard() {
 #
 # Прежнее зеркало не удаляется: его движок, снимки и bundle всех опубликованных
 # веток (в том числе коммитов гостя) переносятся в retired/<метка>. Откат —
-# vm-git-host-rebuild-rollback. Сбой до переключения указателя ничего не
-# меняет: гостю продолжает выдаваться прежняя копия.
+# vm-git-host-rebuild-rollback. При обязательной проверке откат запрещён,
+# выдача закрывается до успешной пересборки или синхронизации.
 host_git_rebuild() (
     configured
     local -a paths
@@ -934,12 +963,14 @@ host_git_rebuild() (
     (( ${#paths[@]} == 4 )) || exit 1
     local config=${paths[0]} private=${paths[1]} public=${paths[2]} store=${paths[3]}
     local stamp stage retired old= new= pointer status=0 name journal="$private/switch.journal"
+    local previous='Прежняя копия выдаётся без изменений.'
     local -a isolated_git=(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git)
     mkdir -p "$private" "$public"
     exec 9>"$private/publish.lock"
     flock 9
     git_switch_guard "$private" "$public"
-    if [[ -n $store ]]; then git_projects materialize "$store" || fail 'Проект снят с назначения.'; fi
+    if [[ -n $store ]]; then git_projects materialize "$store" --begin-sync || fail 'Проект снят с назначения.'; fi
+    if test -f "$public/.projection-required"; then previous='До успешной проверки выдача закрыта.'; fi
     test -f "$config" || fail 'Настройка хранилища не найдена.'
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     retired="$private/retired/$stamp"
@@ -947,7 +978,7 @@ host_git_rebuild() (
     stage=$(mktemp -d "$private/rebuild.XXXXXXXXXX")
     # Ловушка сначала откатывает незавершённое переключение этой пересборки.
     trap 'git_switch_exit $? "$private" "$public" "$new" \
-        "Не удалось переключить выдачу на пересобранную копию. Прежняя копия выдаётся без изменений." \
+        "Не удалось переключить выдачу на пересобранную копию. $previous" \
         "$stage" || exit $?' EXIT
     mkdir -p "$stage/private" "$stage/public"
     cp -- "$config" "$stage/private/repository.json"
@@ -962,9 +993,9 @@ host_git_rebuild() (
         # Отчёт содержит только пути, строки и правила, без значений.
         if test -f "$stage/private/audit-candidate.json"; then
             cp -- "$stage/private/audit-candidate.json" "$private/audit-rebuild-candidate.json"
-            fail "Пересборка не опубликована: аудит не пройден. Отчёт: $private/audit-rebuild-candidate.json. Гостю по-прежнему выдаётся прежняя копия."
+            fail "Пересборка не опубликована: аудит не пройден. Отчёт: $private/audit-rebuild-candidate.json. $previous"
         fi
-        fail "Пересборка не опубликована (код $status). Гостю по-прежнему выдаётся прежняя копия."
+        fail "Пересборка не опубликована (код $status). $previous"
     fi
     read -r new < "$stage/public/current"
     [[ $new =~ ^view-[a-zA-Z0-9]{10}$ ]] || fail 'Пересборка не дала снимка.'
@@ -981,6 +1012,9 @@ host_git_rebuild() (
     printf 'target\t%s\nscratch\t%s\ndrop\t%s\nretire\t%s\n' "$new" "$stage" "$retired" "$retired/views" > "$journal"
     mkdir -p "$retired/views"
     cp -p -- "$stage/private/audit-candidate.json" "$retired/audit-rebuilt.json"
+    if test -f "$stage/private/projection-rebuild.json"; then
+        cp -- "$stage/private/projection-rebuild.json" "$retired/projection-rebuild.json"
+    fi
     if test -f "$public/current"; then read -r old < "$public/current"; fi
     if [[ -n $old ]]; then
         [[ $old =~ ^view-[a-zA-Z0-9]{10}$ ]] || fail 'Указатель прежней копии повреждён.'
@@ -1008,11 +1042,15 @@ host_git_rebuild() (
     # Зафиксировано: прежние снимки уходят в retired/<метка>/views.
     git_switch_recover "$private" "$public"
     if [[ -n $store ]]; then
-        git_projects record "$store" ok --config "$config" ||
+        git_projects record "$store" ok --config "$config" --approval "$retired/projection-rebuild.json" ||
             fail 'Копия пересобрана, но не отмечена в каталоге. Повторите синхронизацию.'
     fi
     printf '%s: обезличенное зеркало пересобрано и опубликовано после аудита всей истории.\n' "$VM_NAME"
-    printf 'Прежняя копия сохранена: %s. Откат: vm-git-host-rebuild-rollback REBUILD=%s.\n' "$retired" "$stamp"
+    if test -f "$public/.projection-required"; then
+        printf 'Прежняя копия сохранена в %s. Возврат без проверки запрещён.\n' "$retired"
+    else
+        printf 'Прежняя копия сохранена: %s. Откат: vm-git-host-rebuild-rollback REBUILD=%s.\n' "$retired" "$stamp"
+    fi
     printf 'SHA изменились: гостю нужен свежий клон; неопубликованные коммиты сохраните перед этим (git bundle).\n'
 )
 
@@ -1030,6 +1068,7 @@ host_git_rebuild_rollback() (
     exec 9>"$private/publish.lock"
     flock 9
     git_switch_guard "$private" "$public"
+    if [[ -n $store ]]; then git_projects check-rollback "$store" || exit 1; fi
     if [[ -z $stamp ]]; then
         stamp=$(find "$private/retired" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
             -regex '.*/[0-9]{8}T[0-9]{6}Z' -printf '%f\n' 2>/dev/null | sort | tail -n 1)
@@ -1257,6 +1296,7 @@ host_git_activate() (
         probe=--host-projects
         if git_projects list | grep -F '"branchRules":' >/dev/null; then probe=--host-branches; fi
         if test -f "$VM_STATE/git-host-private/chat.json"; then probe=--host-chat; fi
+        if git_projects list | grep -F '"projectionGate": true' >/dev/null; then probe=--host-projection; fi
     else
         test -f "$VM_STATE/git-host-public/current" || fail 'Сначала обновите зеркало через atrice git host-sync.'
     fi
@@ -1609,6 +1649,10 @@ fi
 
 if [[ $target = vm-git-host-receive ]]; then
     set_name "${VM:?}"
+    if [[ $# = 5 && $2 = projection-access ]]; then
+        git_projects projection-access "$3" "$4" "$5"
+        exit
+    fi
     if [[ ${ATRICE_HANDOFF_ONLY:-} = 1 && $2 != access && ! ${6:-} =~ ^snap-[a-f0-9]{16}$ ]]; then
         fail 'Обработчик обмена не принимает публикации в upstream.'
     fi

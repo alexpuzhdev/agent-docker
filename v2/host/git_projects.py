@@ -56,12 +56,13 @@ from urllib.parse import urlsplit
 # каталогом v2/host в sys.path — по имени модуля. Цикла импорта нет:
 # git_audit не импортирует каталог проектов.
 try:
-    from . import git_audit
-    from .chat_contracts import Claims, SnapshotCatalog, SnapshotRecord
+    from . import git_audit, git_projection
+    from .chat_contracts import Claims, SnapshotCatalog, SnapshotOrigin, SnapshotRecord
     from .chat_grants import ChatGrants
 except ImportError:
     import git_audit
-    from chat_contracts import Claims, SnapshotCatalog, SnapshotRecord
+    import git_projection
+    from chat_contracts import Claims, SnapshotCatalog, SnapshotOrigin, SnapshotRecord
     from chat_grants import ChatGrants
 
 V2 = Path(__file__).resolve().parents[1]
@@ -70,6 +71,20 @@ GUEST_BASE = 'http://git.agent-docker.test'
 
 class SettingsRefused(Exception):
     """Отказ в изменении настроек с понятным оператору объяснением."""
+
+
+def public_proof(approval: dict[str, Any] | None) -> dict[str, str]:
+    if not approval:
+        raise SettingsRefused('Не подтверждена проверка проекции.')
+    return {key: approval[key] for key in ('generation', 'refsSha256')}
+
+
+def request_digest(alias: str, store: str, proof: dict[str, str], access: dict[str, object],
+                   write: bool, dedicated: bool) -> str:
+    """Те же поля и порядок, что у projectionProbe в git-gateway.cjs."""
+    data = [alias, store, proof['generation'], proof['refsSha256'], write, dedicated,
+            access['base'], access['read'], access['write'], access['taskBranch'], access['workspace']]
+    return git_projection.digest(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode())
 
 
 class MirrorEngine:
@@ -149,7 +164,7 @@ class Project:
     def settings_from_request(cls, request: dict[str, object], token: str) -> dict[str, object]:
         """Переводит запрос интерфейса в формат repository.json прежнего режима."""
         allowed = {'alias', 'provider', 'origin', 'repository', 'write', 'writeBranch', 'readBranches', 'baseBranch'}
-        allowed.update(('branchRules', 'profile', 'workspace', 'taskBranch'))
+        allowed.update(('branchRules', 'profile', 'workspace', 'taskBranch', 'projectionGate'))
         if set(request) - allowed:
             raise SettingsRefused('Разрешены поля: ' + ', '.join(sorted(allowed)) + '.')
         provider = request.get('provider', 'github')
@@ -173,6 +188,8 @@ class Project:
             raise SettingsRefused('Провайдер может быть github или gitlab.')
         if not isinstance(write, bool):
             raise SettingsRefused('Поле write принимает true или false.')
+        if not isinstance(request.get('projectionGate', False), bool):
+            raise SettingsRefused('Поле projectionGate принимает true или false.')
         if write and request.get('branchRules') is None and (
                 not isinstance(branch, str) or len(branch) > 120 or branch in ('main', 'master') or
                 not cls.BRANCH.fullmatch(branch)):
@@ -186,6 +203,8 @@ class Project:
         }
         if request.get('branchRules') is not None:
             settings['branchRules'] = request['branchRules']
+        if request.get('projectionGate'):
+            settings['projectionGate'] = True
         if request.get('profile'):
             settings['profile'] = request['profile']
         if reads:
@@ -279,7 +298,7 @@ class Project:
             'alias': self.alias, 'provider': self.provider, 'origin': self.origin, 'repository': self.repository,
             'write': self.writable, 'writeBranch': self.settings.get('writeBranch') if self.writable else '',
             'readBranches': reads, 'baseBranch': self.settings.get('baseBranch', ''),
-            **{key: self.settings[key] for key in ('branchRules', 'profile') if key in self.settings},
+            **{key: self.settings[key] for key in ('branchRules', 'profile', 'projectionGate') if key in self.settings},
             **{key: self.settings[key] for key in ('workspace', 'taskBranch') if key in self.settings},
             'guestUrl': f'{GUEST_BASE}/{self.alias}.git',
         }
@@ -301,13 +320,14 @@ class StoreStatus:
     STATES = ('pending', 'ok', 'stale', 'failed', 'revoked')
     # Причина последней неудачи: сеть или ответ 5xx, тайм-аут, проверка
     # сертификата, подтверждённый отказ провайдера, шаг публикации на хосте.
-    REASONS = ('', 'network', 'timeout', 'tls', 'denied', 'publish', 'branch')
+    REASONS = ('', 'network', 'timeout', 'tls', 'denied', 'publish', 'branch', 'projection')
 
     state: str = 'pending'
     view_digest: str = ''
     last_success: str = ''
     last_attempt: str = ''
     reason: str = ''
+    approval: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, path: Path) -> 'StoreStatus':
@@ -320,12 +340,14 @@ class StoreStatus:
         values = [saved.get(key, '') for key in ('viewDigest', 'lastSuccess', 'lastAttempt', 'reason')]
         if not all(isinstance(value, str) for value in values) or values[3] not in cls.REASONS:
             return cls()
-        return cls(saved['state'], *values)
+        approval = saved.get('approval')
+        return cls(saved['state'], *values, approval if isinstance(approval, dict) else None)
 
     def save(self, path: Path) -> None:
         AtomicFile.write_json(path, {
             'state': self.state, 'viewDigest': self.view_digest,
             'lastSuccess': self.last_success, 'lastAttempt': self.last_attempt, 'reason': self.reason,
+            **({'approval': self.approval} if self.approval else {}),
         })
 
     @property
@@ -647,6 +669,32 @@ class ProjectCatalog(SnapshotCatalog):
                 raise SettingsRefused('Не удалось проверить сохранённые снимки Git.')
         return items
 
+    def snapshot_gate(self, origin: SnapshotOrigin) -> git_projection.Gate:
+        """Для производной копии нужны исходный профиль и его действующие правила."""
+        folder = self.vm_state.parent / origin['vm']
+        if (not re.fullmatch(r'vm-[0-9]{2,3}', origin['vm']) or folder.is_symlink() or
+                not folder.is_dir() or (folder / 'removed').exists()):
+            raise SettingsRefused('Источник снимка недоступен.')
+        source = ProjectCatalog(folder)
+        for project, status, served, _ in source.entries():
+            if (served and project.store == origin['store'] and project.settings.get('projectionGate')
+                    and source.fingerprint(project) == origin['profile']):
+                return git_projection.Gate(project.settings, source.store_private(project.store), status.view_digest)
+        raise SettingsRefused('Исходная проверяемая проекция отозвана или изменилась.')
+
+    def snapshot_approved(self, record: SnapshotRecord) -> bool:
+        if 'projectionGate' not in record['origin']:
+            return 'approval' not in record
+        try:
+            view = self.published_view(record['store'])
+            if not view or record['origin']['projectionGate'] is not True:
+                return False
+            gate = self.snapshot_gate(record['origin'])
+            return git_projection.approved(self.store_public(record['store']) / view / 'clean.git',
+                                           record.get('approval', {}), gate.policy, record['access'])
+        except (SettingsRefused, OSError, ValueError, KeyError, TypeError, git_projection.Denied):
+            return False
+
     def check(self, projects: list[Project]) -> None:
         snapshots = self.snapshots()
         if len(projects) + len(snapshots) > self.LIMIT:
@@ -686,7 +734,7 @@ class ProjectCatalog(SnapshotCatalog):
         return self.store_private(store) / 'status.json'
 
     def content_digest(self, settings: dict[str, object], store: str) -> str:
-        """Отпечаток всего, что определяет содержимое снимка. Токен в него не входит.
+        """Отпечаток настроек снимка. В обязательном режиме учитывает и смену токена.
 
         Снимок выдаётся гостю только под тем отпечатком, с которым он собран.
         Поэтому любое изменение назначения, веток или правил фильтрации и
@@ -704,6 +752,12 @@ class ProjectCatalog(SnapshotCatalog):
             rules[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ''
         visible['rules'] = rules
         visible['auditVersion'] = 2
+        if settings.get('projectionGate'):
+            visible['gate'] = git_projection.implementation()
+            visible['workspace'] = settings.get('workspace')
+            visible['taskBranch'] = settings.get('taskBranch')
+            # Текущий токен входит в запрещённые значения правил аудита.
+            visible['protectedToken'] = hashlib.sha256(str(settings['token']).encode()).hexdigest()
         return hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
 
     # Изменение настроек.
@@ -724,6 +778,7 @@ class ProjectCatalog(SnapshotCatalog):
                 raise SettingsRefused('Для ВМ настроен прежний Git-шлюз /project.git. Сначала перенесите его '
                                       'командой vm-git-projects migrate, затем добавляйте проекты.')
             projects = self.load()
+            previous = {p.store: p.settings.get('projectionGate', False) for p in projects}
             yield projects
             self.check(projects)
             with WriteClaims(self.vm_state).locked():
@@ -732,6 +787,9 @@ class ProjectCatalog(SnapshotCatalog):
                     self.store_private(project.store).mkdir(parents=True, exist_ok=True)
                     self.store_public(project.store).mkdir(parents=True, exist_ok=True)
                 self.save(projects)
+                for project in projects:
+                    if project.store in previous and previous[project.store] != project.settings.get('projectionGate', False):
+                        StoreStatus().save(self.status_path(project.store))
             self.write_manifest()
 
     def add(self, request: dict[str, object], token: str | None) -> Project:
@@ -958,11 +1016,17 @@ class ProjectCatalog(SnapshotCatalog):
 
     # Синхронизация и публикация.
 
-    def materialize(self, store: str) -> Path:
+    def materialize(self, store: str, begin_sync: bool = False) -> Path:
         """Записывает настройку хранилища для движка. Вызывается под блокировкой хранилища."""
         project = next((item for item in self.active() if item.store == store), None)
         if project is None:
             raise SettingsRefused('У проекта нет действующего назначения.')
+        if begin_sync and project.settings.get('projectionGate'):
+            # Даже SIGKILL во время проверки не должен оставить прежнюю выдачу.
+            status = StoreStatus.load(self.status_path(store))
+            status.state, status.approval, status.reason = 'pending', None, ''
+            status.save(self.status_path(store))
+            self.publish()
         path = self.store_private(store) / 'repository.json'
         AtomicFile.write_json(path, project.settings)
         return path
@@ -973,7 +1037,32 @@ class ProjectCatalog(SnapshotCatalog):
                 return project
         raise SettingsRefused('Проект снят с назначения.')
 
-    def record(self, store: str, outcome: str, config: Path | None = None, reason: str = '') -> None:
+    def projection(self, store: str, config: Path, engine: Path, candidate: Path, approval: Path,
+                   verify: bool) -> None:
+        settings = json.loads(config.read_bytes())
+        project = next((p for p in self.active() if p.store == store), None)
+        if project is None or settings != project.settings:
+            raise SettingsRefused('Назначение изменилось. Синхронизируйте заново.')
+        if not settings.get('projectionGate'):
+            return
+        policy = self.content_digest(settings, store)
+        refs, sources = git_projection.projected_heads(engine, settings, verify)
+        access = [project.alias, project.guest_access()]
+        if verify:
+            result = json.loads(approval.read_bytes())
+            if (not git_projection.approved(candidate, result, policy, access) or sources != result['sources']
+                    or git_projection.Repository(candidate).refs()[1] != refs):
+                raise git_projection.Denied('revision')
+            return
+        gate = git_projection.Gate(settings, self.store_private(store), policy)
+        base = settings['baseBranch'] if 'branchRules' in settings and 'chatRefs' not in settings else 'main'
+        result = gate.inspect(candidate, refs, base, access)
+        if policy != self.content_digest(settings, store):
+            raise git_projection.Denied('policy')
+        AtomicFile.write_json(approval, {**result, 'sources': sources})
+
+    def record(self, store: str, outcome: str, config: Path | None = None, reason: str = '',
+               approval: Path | None = None) -> None:
         """Итог синхронизации. Успех записывается под блокировкой хранилища,
         с настройкой, по которой собран снимок, и действующими правилами.
 
@@ -984,11 +1073,32 @@ class ProjectCatalog(SnapshotCatalog):
         status = StoreStatus.load(path)
         now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         status.last_attempt = now
+        project = self.project_of_store(store)
+        gated = bool(project.settings.get('projectionGate'))
+        status.approval = None
         if outcome == 'ok':
             if config is None:
                 raise SettingsRefused('Для успешной синхронизации нужна использованная настройка.')
             status.state = 'ok'
-            status.view_digest = self.content_digest(json.loads(config.read_text()), store)
+            settings = json.loads(config.read_bytes())
+            if settings.get('projectionGate', False) != gated:
+                raise SettingsRefused('Во время синхронизации изменился режим проверки.')
+            status.view_digest = self.content_digest(settings, store)
+            if gated:
+                # Для чата исходное имя профиля и права отличаются от тех,
+                # которые действительно получит гость.
+                active = next((p for p in self.active() if p.store == store), None)
+                if active is None or settings != active.settings:
+                    raise SettingsRefused('Назначение изменилось. Синхронизируйте заново.')
+                view = self.published_view(store)
+                if not view or not approval or settings.get('projectionGate') is not True:
+                    raise SettingsRefused('Нет разрешения на выдачу этой проекции.')
+                proof = json.loads(approval.read_bytes())
+                if not isinstance(proof, dict) or not git_projection.approved(
+                        self.store_public(store) / view / 'clean.git', proof, status.view_digest,
+                        [active.alias, active.guest_access()]):
+                    raise SettingsRefused('Не подтверждена проверка этой версии проекции.')
+                status.approval = proof
             status.last_success = now
             status.reason = ''
         elif outcome == 'revoked':
@@ -998,7 +1108,7 @@ class ProjectCatalog(SnapshotCatalog):
             if reason not in StoreStatus.REASONS or reason in ('', 'denied'):
                 reason = 'network'
             if status.state != 'revoked':
-                status.state = 'stale' if status.last_success else 'failed'
+                status.state = 'stale' if status.last_success and not gated else 'failed'
                 status.reason = reason
         status.save(path)
         self.publish()
@@ -1016,9 +1126,14 @@ class ProjectCatalog(SnapshotCatalog):
         enabled = not self.disabled_flag.exists()
         for project in self.active():
             status = StoreStatus.load(self.status_path(project.store))
+            view = self.published_view(project.store)
             served = (status.serves and enabled and (status.state == 'ok' or 'chatRefs' not in project.settings)
                       and status.view_digest == self.content_digest(project.settings, project.store)
-                      and self.published_view(project.store) is not None)
+                      and view is not None)
+            if served and view and project.settings.get('projectionGate'):
+                served = status.state == 'ok' and git_projection.approved(
+                    self.store_public(project.store) / view / 'clean.git', status.approval or {}, status.view_digest,
+                    [project.alias, project.guest_access()])
             rows.append((project, status, served, served and status.state == 'ok' and project.writable))
         return rows
 
@@ -1026,6 +1141,28 @@ class ProjectCatalog(SnapshotCatalog):
         """Пересобирает манифест шлюза и убирает хранилища снятых проектов."""
         with AtomicFile.locked(self.lock_path):
             self.write_manifest()
+
+    def projection_access(self, alias: str, generation: str, fingerprint: str) -> None:
+        """Повторная сверка по закрытому каталогу при каждом HTTP-запросе."""
+        with AtomicFile.locked(self.lock_path):
+            for project, status, served, writable in self.entries():
+                if project.alias != alias or not served or not project.settings.get('projectionGate'):
+                    continue
+                proof = public_proof(status.approval)
+                expected = request_digest(alias, project.store, proof, project.guest_access(),
+                                          writable, 'chatRefs' in project.settings)
+                if proof['generation'] == generation and expected == fingerprint:
+                    git_projection.projection_scanner.binary()
+                    return
+            snapshot = self.snapshots().get(alias)
+            if (snapshot and not self.disabled_flag.exists() and snapshot['origin'].get('projectionGate')
+                    and self.snapshot_approved(snapshot)):
+                proof = public_proof(snapshot.get('approval'))
+                expected = request_digest(alias, snapshot['store'], proof, snapshot['access'], True, False)
+                if proof['generation'] == generation and expected == fingerprint:
+                    git_projection.projection_scanner.binary()
+                    return
+        raise SettingsRefused('Нет разрешения на выдачу этой ревизии.')
 
     def set_delivery(self, enabled: bool) -> None:
         """Выключение снимает с выдачи все алиасы сразу и держится до явного включения."""
@@ -1040,17 +1177,35 @@ class ProjectCatalog(SnapshotCatalog):
         """Вызывается под блокировкой каталога. Манифест заменяется атомарно:
         шлюз видит либо прежний, либо новый набор алиасов целиком."""
         projects: dict[str, dict[str, object]] = {}
-        stores = {item.store for item in self.load()}
-        for project, _, served, writable in self.entries():
+        profiles = self.load()
+        stores = {item.store for item in profiles}
+        # Отдельная отметка хранилища блокирует также возврат старого
+        # манифеста вместе с прежним, ещё не проверенным current.
+        for item in profiles:
+            if item.settings.get('projectionGate'):
+                (self.store_public(item.store) / '.projection-required').touch()
+        for project, status, served, writable in self.entries():
             if served:
                 projects[project.alias] = {'store': project.store, 'write': writable, 'access': project.guest_access()}
                 if 'chatRefs' in project.settings:
                     projects[project.alias]['dedicated'] = True
+                if project.settings.get('projectionGate'):
+                    # Иначе старый шлюз мог бы проигнорировать добавочное поле.
+                    projects[project.alias]['store'] = 'checked-' + project.store
+                    projects[project.alias]['projection'] = public_proof(status.approval)
+                else:
+                    # Отмена через настройки вступает в силу только после
+                    # формирования новой публикации без строгого режима.
+                    (self.store_public(project.store) / '.projection-required').unlink(missing_ok=True)
         for alias, snapshot in self.snapshots().items():
             store = snapshot['store']
             stores.add(store)
-            if not self.disabled_flag.exists() and self.published_view(store):
+            if not self.disabled_flag.exists() and self.published_view(store) and self.snapshot_approved(snapshot):
                 projects[alias] = {'store': store, 'write': True, 'access': snapshot['access']}
+                if snapshot['origin'].get('projectionGate'):
+                    (self.store_public(store) / '.projection-required').touch()
+                    projects[alias]['store'] = 'checked-' + store
+                    projects[alias]['projection'] = public_proof(snapshot.get('approval'))
         AtomicFile.write_json(self.manifest_path, {'version': self.VERSION, 'projects': projects})
         self.collect_garbage(stores)
 
@@ -1110,7 +1265,8 @@ class ProjectCatalog(SnapshotCatalog):
 
     REASON_LABELS = {'network': 'upstream временно недоступен', 'timeout': 'upstream не ответил вовремя',
                      'tls': 'сертификат upstream не прошёл проверку', 'denied': 'провайдер подтвердил отказ',
-                     'publish': 'ошибка публикации на хосте'}
+                     'publish': 'ошибка публикации на хосте', 'branch': 'ветка недоступна',
+                     'projection': 'проекция не прошла обязательную проверку'}
 
     def status_text(self, writer_running: bool) -> str:
         labels = {'pending': 'ожидает первой синхронизации', 'ok': 'синхронизирован',
@@ -1136,6 +1292,10 @@ class ProjectCatalog(SnapshotCatalog):
                 lines.append('  Ветки чтения: ' + ','.join(f'{key}={value}'
                                                           for key, value in sorted(summary['readBranches'].items())))
             lines.append(f'  Состояние: {labels[status.state]}')
+            if project.settings.get('projectionGate'):
+                lines.append('  Проверка проекции обязательна. Для выдачи нужен обработчик хоста.')
+                if not writer_running:
+                    served = writable = False
             if status.reason and status.state != 'ok':
                 lines.append(f'  Причина: {self.REASON_LABELS[status.reason]}')
             if (self.store_private(project.store) / 'ca.pem').is_file():
@@ -1327,9 +1487,9 @@ class LegacyMigration:
         with AtomicFile.locked(self.private / 'publish.lock'):
             projects = catalog.load()
             if (len(projects) != 1 or projects[0].alias != Project.LEGACY_ALIAS or
-                    {'branchRules', 'profile'}.intersection(projects[0].settings)):
+                    {'branchRules', 'profile', 'projectionGate'}.intersection(projects[0].settings)):
                 raise SettingsRefused('Откат возможен, когда в каталоге остался только проект project '
-                                      'без branchRules и profile. Проверьте состав каталога и настройки.')
+                                      'без branchRules, profile и projectionGate. Проверьте настройки.')
             project = projects[0]
             if catalog.disabled_flag.exists():
                 raise SettingsRefused('Выдача проектов выключена. Включите её синхронизацией и повторите откат.')
@@ -1405,11 +1565,23 @@ class ProjectCommand:
         status.add_argument('--writer-running', action='store_true')
         stores = commands.add_parser('stores')
         stores.add_argument('--alias')
-        commands.add_parser('materialize').add_argument('store')
+        materialize = commands.add_parser('materialize')
+        materialize.add_argument('store')
+        materialize.add_argument('--begin-sync', action='store_true')
+        projection = commands.add_parser('projection')
+        projection.add_argument('store')
+        for field in ('config', 'engine', 'candidate', 'approval'):
+            projection.add_argument(field, type=Path)
+        projection.add_argument('--verify', action='store_true')
+        probe = commands.add_parser('projection-access')
+        for field in ('alias', 'generation', 'fingerprint'):
+            probe.add_argument(field)
+        commands.add_parser('check-rollback').add_argument('store')
         record = commands.add_parser('record')
         record.add_argument('store')
         record.add_argument('outcome', choices=('ok', 'failed', 'revoked'))
         record.add_argument('--config', type=Path)
+        record.add_argument('--approval', type=Path)
         record.add_argument('--reason', choices=[reason for reason in StoreStatus.REASONS if reason], default='')
         commands.add_parser('publish')
         commands.add_parser('store-of').add_argument('alias')
@@ -1478,9 +1650,17 @@ class ProjectCommand:
             for project in projects:
                 print(project.store, project.alias)
         elif command == 'materialize':
-            catalog.materialize(arguments.store)
+            catalog.materialize(arguments.store, arguments.begin_sync)
+        elif command == 'projection':
+            catalog.projection(arguments.store, arguments.config, arguments.engine, arguments.candidate,
+                               arguments.approval, arguments.verify)
+        elif command == 'projection-access':
+            catalog.projection_access(arguments.alias, arguments.generation, arguments.fingerprint)
+        elif command == 'check-rollback':
+            if catalog.project_of_store(arguments.store).settings.get('projectionGate'):
+                raise SettingsRefused('Старое поколение не проверено. Выполните синхронизацию с проверкой.')
         elif command == 'record':
-            catalog.record(arguments.store, arguments.outcome, arguments.config, arguments.reason)
+            catalog.record(arguments.store, arguments.outcome, arguments.config, arguments.reason, arguments.approval)
         elif command == 'publish':
             catalog.publish()
         elif command == 'store-of':
@@ -1495,7 +1675,7 @@ class ProjectCommand:
             else:
                 catalog.visual_decide(arguments.alias, arguments.action, self.read_request())
         elif command == 'has-writable':
-            if not any(project.writable for project in catalog.load()):
+            if not any(project.writable or project.settings.get('projectionGate') for project in catalog.load()):
                 raise SettingsRefused('Ни в одном проекте не задана ветка записи.')
         elif command in ('enable', 'disable'):
             catalog.set_delivery(command == 'enable')
@@ -1510,6 +1690,8 @@ if __name__ == '__main__':
     except SettingsRefused as refusal:
         print(refusal, file=sys.stderr)
         sys.exit(1)
-    except (OSError, ValueError):
+    except git_projection.Denied as denial:
+        sys.exit(f'Выдача Git запрещена ({denial}).')
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print('Не удалось обработать каталог Git-проектов.', file=sys.stderr)
         sys.exit(1)

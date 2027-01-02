@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const execute = promisify(execFile);
@@ -74,11 +75,17 @@ function readManifest(publishedRoot) {
     }
     const projects = new Map();
     for (const [alias, entry] of Object.entries(manifest.projects)) {
+        const checked = typeof entry?.store === 'string' && entry.store.startsWith('checked-');
+        const store = checked ? entry.store.slice(8) : entry?.store;
+        const proof = entry?.projection;
         if (!aliasPattern.test(alias) || entry === null || typeof entry !== 'object' ||
-            typeof entry.store !== 'string' || !storePattern.test(entry.store) || typeof entry.write !== 'boolean') {
+            typeof store !== 'string' || !storePattern.test(store) || typeof entry.write !== 'boolean' ||
+            checked !== Object.hasOwn(entry, 'projection') ||
+            (checked && (typeof proof?.generation !== 'string' || !/^view-[a-zA-Z0-9]{10}$/.test(proof.generation) ||
+                typeof proof.refsSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(proof.refsSha256)))) {
             throw new Error('Некорректный манифест проектов.');
         }
-        projects.set(alias, { store: entry.store, write: entry.write, access: entry.access, dedicated: entry.dedicated === true });
+        projects.set(alias, { store, proof, write: entry.write, access: entry.access, dedicated: entry.dedicated === true });
     }
     return projects;
 }
@@ -92,7 +99,7 @@ function publishedTarget(publishedRoot, alias) {
     }
     const entry = projects.get(alias);
     if (!entry) return undefined;
-    return { root: path.join(publishedRoot, 'projects', entry.store), write: entry.write, project: alias, dedicated: entry.dedicated };
+    return { ...entry, root: path.join(publishedRoot, 'projects', entry.store), project: alias };
 }
 
 // Имя ветки upstream: тот же шаблон, что UPSTREAM_BRANCH в git-mirror.py.
@@ -121,7 +128,7 @@ function readBranches(config) {
 
 function readRepository(path) {
     const config = JSON.parse(fs.readFileSync(path, 'utf8'));
-    if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    if (typeof config !== 'object' || config === null || Array.isArray(config) || 'projectionGate' in config) {
         throw new Error('Некорректная конфигурация Git-шлюза.');
     }
     const provider = config.provider === undefined ? 'github' : config.provider;
@@ -222,6 +229,32 @@ async function publishAvailable(socketPath, probe = 'ping') {
     }).catch(() => false);
 }
 
+function projectionProbe(alias, entry) {
+    // Сверяется с приватным каталогом. В проверку входят также возможности,
+    // которые сообщает гостю /atrice/capabilities.
+    const { generation, refsSha256 } = entry.proof;
+    const { base, read, write, taskBranch, workspace } = entry.access;
+    const data = [alias, entry.store, generation, refsSha256, entry.write, entry.dedicated,
+        base, read, write, taskBranch, workspace];
+    return 'projection-access ' + alias + ' ' + generation + ' ' +
+        createHash('sha256').update(JSON.stringify(data)).digest('hex');
+}
+
+function projectionMatches(root, view, proof) {
+    try {
+        if (!fs.lstatSync(path.join(root, '.projection-required')).isFile() || !proof) return false;
+    } catch (error) {
+        if (error.code !== 'ENOENT' || proof) throw error;
+    }
+    try {
+        const mark = fs.readFileSync(path.join(root, view, '.projection-required'), 'ascii');
+        return proof?.generation === view && mark === proof.refsSha256 + '\n';
+    } catch (error) {
+        if (error.code === 'ENOENT' && !proof) return true;
+        throw error;
+    }
+}
+
 async function serveCapabilities(root, socket, outgoing) {
     try {
         const ready = await publishAvailable(socket);
@@ -229,6 +262,11 @@ async function serveCapabilities(root, socket, outgoing) {
         if (!manifest) return outgoing.writeHead(404).end();
         const projects = [];
         for (const [alias, entry] of manifest) {
+            const store = path.join(root, 'projects', entry.store);
+            const view = publishedGeneration(store);
+            if (view && !projectionMatches(store, view, entry.proof)) continue;
+            if (entry.proof && (!ready || !view || !await publishAvailable(socket, projectionProbe(alias, entry)) ||
+                publishedGeneration(store) !== view)) continue;
             const { base, read, write, taskBranch, workspace } = entry.access;
             const valid = value => typeof value === 'string' && value.length <= 120 && branchPattern.test(value);
             const patterns = list => Array.isArray(list) && list.length <= 64 &&
@@ -251,13 +289,30 @@ function refusePush(outgoing, reason) {
     outgoing.end('Atrice: ' + reason + '\n');
 }
 
-async function preparePush(root, published, view) {
+// Для проверяемой проекции backend работает только с собственной копией
+// запроса. Подмена current/refs после сверки не меняет байты ответа.
+async function checkReplica(bare, proof, env) {
+    const git = async (...args) => (await execute('git', ['-C', bare, ...args],
+        { env, encoding: 'buffer', timeout: 20000 })).stdout;
+    const head = await git('symbolic-ref', '--no-recurse', 'HEAD');
+    const refs = await git('for-each-ref', '--sort=refname', '--format=%(refname) %(objectname) %(objecttype) %(symref)');
+    const actual = createHash('sha256').update(head).update(refs).digest('hex');
+    if (actual !== proof.refsSha256 || (await git('rev-parse', '--is-shallow-repository')).toString() !== 'false\n' ||
+        (await git('fsck', '--strict', '--full', '--no-reflogs', '--unreachable', '--no-progress')).length) {
+        throw new Error('Проекция изменилась.');
+    }
+}
+
+async function prepareReplica(root, published, view, proof, receiving) {
     const temporary = await fs.promises.mkdtemp(path.join(root, 'receive-'));
     const bare = path.join(temporary, 'clean.git');
     try {
-        const env = mirrorEnvironment(root);
-        await execute('git', ['clone', '-q', '--bare', '--no-hardlinks', '--no-tags', '--template=',
+        const env = { ...mirrorEnvironment(root), GIT_ALLOW_PROTOCOL: 'file', GIT_NO_REPLACE_OBJECTS: '1' };
+        const options = proof ? ['--no-local', '-c', 'transfer.fsckObjects=true'] : ['--no-hardlinks'];
+        await execute('git', ['clone', '-q', '--bare', ...options, '--no-tags', '--template=',
             path.join(published, view, 'clean.git'), bare], { env, timeout: 20000 });
+        if (proof) await checkReplica(bare, proof, env);
+        if (!receiving) return temporary;
         await execute('git', ['-C', bare, 'config', 'receive.maxInputSize', '256m'], { env, timeout: 5000 });
         await execute('git', ['-C', bare, 'config', 'receive.denyNonFastForwards', 'true'], { env, timeout: 5000 });
         const hooks = path.join(bare, 'hooks');
@@ -336,19 +391,38 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
             }
         }
         const view = location;
-        let pushHome;
-        if (storeRoot && writing && incoming.method === 'POST') {
+        const receiving = storeRoot && writing && incoming.method === 'POST';
+        let replica;
+        if (storeRoot) {
             try {
-                pushHome = await preparePush(root, storeRoot, location);
+                if ((target.proof && target.proof.generation !== view) ||
+                    !projectionMatches(storeRoot, view, target.proof)) return outgoing.writeHead(409).end();
             } catch {
                 return outgoing.writeHead(503).end();
             }
+        }
+        if (storeRoot && (receiving || target.proof)) {
+            try {
+                replica = await prepareReplica(root, storeRoot, location, target.proof, receiving);
+                if (target.proof) {
+                    const probe = projectionProbe(route.alias, target);
+                    if (!await publishAvailable(publishSocket, probe)) throw new Error('Нет разрешения хоста.');
+                    const current = publishedTarget(publishedRoot, route.alias);
+                    if (current?.root !== storeRoot || projectionProbe(route.alias, current) !== probe ||
+                        publishedGeneration(storeRoot) !== view) {
+                        throw new Error('Снимок изменился.');
+                    }
+                }
+            } catch {
+                if (replica) await fs.promises.rm(replica, { recursive: true, force: true });
+                return outgoing.writeHead(503).end();
+            }
             if (outgoing.destroyed || incoming.socket?.destroyed) {
-                await fs.promises.rm(pushHome, { recursive: true, force: true });
+                await fs.promises.rm(replica, { recursive: true, force: true });
                 return;
             }
             servingRoot = root;
-            location = path.basename(pushHome);
+            location = path.basename(replica);
         }
         const backendArgs = publishedRoot && writing
             ? ['-c', 'http.receivepack=true', 'http-backend']
@@ -367,12 +441,12 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
                 GIT_PROTOCOL: incoming.headers['git-protocol'] ?? '',
                 REMOTE_USER: 'agent',
                 REMOTE_ADDR: '127.0.0.1',
-                ...(pushHome ? {
+                ...(receiving ? {
                     AT_PUBLISH_HOOK: path.join(__dirname, 'host-push-hook.py'),
                     AT_PUBLISH_SOCKET: publishSocket,
                     AT_PUBLISHED_VIEW: view,
                     AT_PUBLISH_PROJECT: target.project,
-                    TMPDIR: pushHome,
+                    TMPDIR: replica,
                 } : {}),
             },
             stdio: ['pipe', 'pipe', 'ignore'],
@@ -390,8 +464,8 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
             exited = true;
             clearTimeout(deadline);
         });
-        if (pushHome) {
-            backend.once('close', () => fs.promises.rm(pushHome, { recursive: true, force: true }).catch(() => {}));
+        if (replica) {
+            backend.once('close', () => fs.promises.rm(replica, { recursive: true, force: true }).catch(() => {}));
         }
         backend.on('error', () => {
             clearTimeout(deadline);
@@ -417,7 +491,8 @@ function createGitHandler(repositoryConfig = process.env.GIT_MIRROR_CONFIG ?? co
     };
 }
 
-const capabilities = ['--host-publication', '--host-write', '--host-projects', '--host-branches', '--host-chat'];
+const capabilities = ['--host-publication', '--host-write', '--host-projects', '--host-branches', '--host-chat',
+    '--host-projection'];
 if (require.main === module && !capabilities.includes(process.argv[2])) {
     try {
         const settings = process.argv[2] === '--settings';

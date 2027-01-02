@@ -22,7 +22,8 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			choiceItem{"Отключить выдачу", "закрыть доступ ко всем проектам ВМ", "disable"},
 			choiceItem{"Заменить фрагмент", "скрыть текст во всей истории одного проекта", "replace"},
 			choiceItem{"Рабочая папка", "группа проектов и ветка задачи для worktree", "workspace"},
-			choiceItem{"PR, MR и CI", "проверить открытый запрос и последний запуск для ветки", "review"})
+			choiceItem{"PR, MR и CI", "проверить открытый запрос и последний запуск для ветки", "review"},
+			choiceItem{"Проверка проекции", "включить или отключить обязательный Gitleaks до выдачи", "projection"})
 	} else if gitProjectsEnabled(view.vm.Dir) {
 		items = append(items,
 			choiceItem{"Запустить в фоне", "подключить зеркало и запустить обмен снимками для всей ВМ", "handoff"},
@@ -46,7 +47,7 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 	action := items[index]
 	var project gitProject
 	switch action.target {
-	case "edit", "remove", "replace", "workspace", "review":
+	case "edit", "remove", "replace", "workspace", "review", "projection":
 		var choices []choiceItem
 		for _, p := range view.list.Projects {
 			choices = append(choices, choiceItem{clean(p.Alias), clean(p.Repository), p.Alias})
@@ -68,6 +69,8 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 		return screen.edit(feed, project)
 	case "replace":
 		return screen.replace(feed, project.Alias)
+	case "projection":
+		return screen.projection(feed, project)
 	}
 	title := action.label + " " + project.Alias
 	if ok, err := screen.confirm(feed, title, []string{action.detail}); !ok || err != nil {
@@ -92,6 +95,26 @@ func (screen gitProjectsScreen) actions(feed *keyFeed, view gitProjectsView) (st
 			_, err := call.manage(ctx, "vm-git-host-"+action.target, nil, nil, nil, nil)
 			return err
 		}
+	})
+}
+
+func (screen gitProjectsScreen) projection(feed *keyFeed, project gitProject) (string, error) {
+	enable := !project.ProjectionGate
+	title := "Включить проверку проекции для " + clean(project.Alias)
+	header := []string{
+		"Проверяются все выдаваемые ветки и история. Разрешены только поддерживаемые тексты до 2 МиБ.",
+		"Для доступа нужны закреплённый Gitleaks на хосте и фоновый обработчик Git.",
+	}
+	if !enable {
+		title = "Отключить проверку проекции для " + clean(project.Alias)
+		header = []string{"После синхронизации останется обычный аудит. Gitleaks и строгие ограничения выдачи будут отключены."}
+	}
+	header = append(header, "Выдача приостановится до новой синхронизации.")
+	if ok, err := screen.confirm(feed, title, header); !ok || err != nil {
+		return "", err
+	}
+	return screen.execute(feed, "Синхронизируйте зеркала для применения проверки.", func(ctx context.Context) error {
+		return screen.call.update(ctx, project.Alias, gitProjectRequest{ProjectionGate: &enable}, nil)
 	})
 }
 

@@ -74,7 +74,8 @@ class ChatExchange:
         with tempfile.TemporaryDirectory(dir=self.private) as scratch:
             candidate = Path(scratch) / 'candidate.pack'
             shutil.copyfile(pack, candidate)
-            diff = self.review(Path(scratch) / 'check.git', candidate, base, new)
+            diff = self.review(Path(scratch) / 'check.git', candidate, base, new,
+                               settings.get('projectionGate', False))
             with candidate.open('rb') as data:
                 digest = self.digest(data)
             request = {'generation': generation, 'old': old, 'new': new, 'branch': branch, 'alias': self.alias,
@@ -86,13 +87,18 @@ class ChatExchange:
             os.replace(candidate, self.pack)
             AtomicFile.write_json(self.pending, request)
 
-    def review(self, repo: Path, pack: Path, base: str, new: str) -> str:
+    def review(self, repo: Path, pack: Path, base: str, new: str, gated: bool = False) -> str:
         engine = self.engine
         engine.HostPush.import_pack(repo, pack)
         engine.git(repo, 'merge-base', '--is-ancestor', base, new)
         revisions = base + '..' + new
         if engine.output(repo, 'rev-list', '--merges', '--max-count=1', revisions):
             raise SettingsRefused('Для проверки нужна линейная история от выбранной ветки.')
+        if gated:
+            # В pending.json сохраняется сам diff для решения владельца.
+            # Проверка должна пройти до формирования этого предпросмотра.
+            engine.git(repo, 'update-ref', 'refs/heads/incoming', new)
+            engine.HostPush.check_projection(repo, new)
         engine.HostPush.audit(repo, base, new)
         with tempfile.TemporaryFile() as preview:
             subprocess.run(['git', '-C', str(repo), 'log', '--reverse', '-p', '--no-ext-diff',

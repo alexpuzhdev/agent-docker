@@ -576,7 +576,11 @@ def github_host(origin):
 
 
 def load_config() -> MirrorConfig:
-    return MirrorSettings.parse_config(json.loads(CONFIG.read_text()))
+    settings = json.loads(CONFIG.read_text())
+    if isinstance(settings, dict) and 'projectionGate' in settings and (
+            not HOST_DIRECT or not os.environ.get('GIT_HOST_STORE')):
+        raise Refused('Проверяемая проекция доступна только в каталоге хоста.')
+    return MirrorSettings.parse_config(settings)
 
 
 class MirrorSettings:
@@ -586,6 +590,8 @@ class MirrorSettings:
     def parse_config(config: object) -> MirrorConfig:
         if not isinstance(config, dict):
             raise ValueError('Некорректная конфигурация Git-шлюза.')
+        if 'projectionGate' in config and config['projectionGate'] is not True:
+            raise ValueError('Некорректная настройка проверки проекции.')
         token, write = config.get('token'), config.get('write')
         provider = config.get('provider', 'github')
         origin = config.get('origin', GITHUB if provider == 'github' else None)
@@ -1134,6 +1140,7 @@ class HostPush:
                 repo = Path(temporary) / 'incoming.git'
                 self.import_pack(repo, pack)
                 git(repo, 'update-ref', 'refs/heads/incoming', new)
+                self.check_projection(repo, new)
                 content_filter = ContentFilter(policy) if policy else None
                 if rules:
                     with ProjectionStore.open() as store:
@@ -1146,6 +1153,24 @@ class HostPush:
                 git(CLEAN, 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
                     str(repo), 'refs/heads/incoming:refs/heads/work')
                 save_state(state)
+
+    @staticmethod
+    def check_projection(repo: Path, new: str) -> None:
+        settings = json.loads(CONFIG.read_bytes())
+        if not settings.get('projectionGate'):
+            return
+        # Не отправлять в upstream изменения, которые обязательная проверка
+        # отклонит при повторной выдаче гостю. Раскрываем alternates локально.
+        from host.git_projection import Gate, Denied
+        draft = repo.parent / 'candidate.git'
+        env = clean_env(GIT_ALLOW_PROTOCOL='file', GIT_NO_REPLACE_OBJECTS='1')
+        git(ROOT, 'init', '-q', '--bare', '--template=', '--initial-branch=main', str(draft), env=env)
+        git(draft, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', str(repo),
+            'refs/heads/incoming:refs/heads/main', env=env)
+        try:
+            Gate(settings, CONFIG.parent, 'pre-push').inspect(draft, {'main': new}, 'main')
+        except Denied as denial:
+            raise Refused('Проекция изменений не прошла проверку.') from denial
 
     @staticmethod
     def import_pack(repo: Path, pack: Path) -> None:

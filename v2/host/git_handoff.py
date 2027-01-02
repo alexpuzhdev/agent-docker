@@ -10,11 +10,13 @@ from types import ModuleType
 from chat_contracts import SnapshotCatalog, SnapshotGit, SnapshotRecord
 from git_audit import GitAuditRepository
 from git_projects import (
+    AtomicFile,
     MirrorEngine,
     ProjectCatalog,
     ProjectReplacements,
     SettingsRefused,
 )
+from git_projection import Denied, Repository, check_source_modes
 from git_snapshot import CatalogPair, PublishedGit
 
 
@@ -37,7 +39,7 @@ class HandoffProjection:
             raise SettingsRefused('Передайте линейную серию коммитов от выбранной ветки.')
         return commits[::-1]
 
-    def project(self, incoming: Path, base: str, tip: str, private: Path) -> str:
+    def project(self, incoming: Path, base: str, tip: str, private: Path, gated: bool = False) -> str:
         engine = self.engine
         commits = self.chain(incoming, base, tip)
         ProjectReplacements.load(private)
@@ -47,6 +49,8 @@ class HandoffProjection:
                                     GIT_COMMITTER_DATE=engine.SNAPSHOT_DATE)
         clean = base
         for commit in commits:
+            if gated:
+                check_source_modes(Repository(incoming), commit)
             tree = engine.sanitized_tree(commit, policy)
             clean = engine.output(incoming, 'commit-tree', tree, '-p', clean, '-m', 'Изменения проекта', env=identity)
         rules = private / 'audit-rules.json'
@@ -79,9 +83,10 @@ class HandoffReceiver:
         if not match or old != self.engine.ZERO or not re.fullmatch('[a-f0-9]{40}', new):
             raise SettingsRefused('Нужна новая ветка обмена от выбранной ветки снимка.')
         with CatalogPair.locked(self.source, self.target):
-            record = self.target.snapshots()[alias]
+            snapshots = self.target.snapshots()
+            record = snapshots[alias]
             if (record['origin']['vm'] != self.source.vm_state.name or self.target.disabled_flag.exists()
-                    or generation != self.target.published_view(record['store'])):
+                    or generation != self.target.published_view(record['store']) or not self.target.snapshot_approved(record)):
                 raise SettingsRefused('Снимок изменился или снят с выдачи.')
             root = self.target.store_public(record['store'])
             self.engine.CLEAN = root / generation / 'clean.git'
@@ -90,20 +95,27 @@ class HandoffReceiver:
                 raise SettingsRefused('Результат уже передан.')
             base = refs[match[1]]
             private = self.policy(record)
-            self.publish(root, private, pack, refs, base, new, branch)
+            self.publish(root, private, pack, refs, base, new, branch, record)
+            if record['origin'].get('projectionGate'):
+                AtomicFile.write_json(self.target.private / 'snapshots.json', snapshots)
+                self.target.write_manifest()
 
     def publish(self, root: Path, private: Path, pack: Path, refs: dict[str, str], base: str,
-                new: str, branch: str) -> None:
+                new: str, branch: str, record: SnapshotRecord) -> None:
         engine = self.engine
         incoming = engine.ROOT / 'incoming.git'
         (engine.ROOT / 'tmp').mkdir()
         engine.SOURCE = incoming
         engine.HostPush.import_pack(incoming, pack)
-        refs[branch] = self.projection.project(incoming, base, new, private)
+        gated = record['origin'].get('projectionGate', False)
+        refs[branch] = self.projection.project(incoming, base, new, private, gated)
         view = 'view-' + secrets.token_hex(5)
         draft = engine.ROOT / view
         draft.mkdir()
         self.git.copy(incoming, draft / 'clean.git', refs)
+        if gated:
+            gate = self.target.snapshot_gate(record['origin'])
+            record['approval'] = gate.inspect(draft / 'clean.git', refs, 'main', record['access'])
         draft.rename(root / view)
         pointer = engine.ROOT / 'current'
         pointer.write_text(view + '\n')
@@ -127,5 +139,5 @@ if __name__ == '__main__':
                 receiver.receive(project_alias, version, previous, tip, Path(packet), ref)
             except mirror.Refused as denied:
                 raise SettingsRefused('Коммиты не прошли проверку.') from denied
-    except (SettingsRefused, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+    except (Denied, SettingsRefused, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         sys.exit('Ветка не принята локальным зеркалом.')

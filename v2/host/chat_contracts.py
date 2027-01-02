@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from .git_projects import Project, StoreStatus
+    from .git_projection import Gate
 
 
 class Catalog(Protocol):
@@ -38,13 +39,21 @@ class Claims(Protocol):
     def check(self, projects: list[Project]) -> None: ...
 
 
-class SnapshotOrigin(TypedDict):
+class OriginOptions(TypedDict, total=False):
+    projectionGate: bool
+
+
+class SnapshotOrigin(OriginOptions):
     vm: str
     store: str
     profile: str
 
 
-class SnapshotRecord(TypedDict):
+class SnapshotOptions(TypedDict, total=False):
+    approval: dict[str, Any]
+
+
+class SnapshotRecord(SnapshotOptions):
     store: str
     origin: SnapshotOrigin
     access: dict[str, Any]
@@ -57,6 +66,8 @@ class SnapshotCatalog(Catalog, Protocol):
 
     def store_public(self, store: str) -> Path: ...
     def snapshots(self) -> dict[str, SnapshotRecord]: ...
+    def snapshot_gate(self, origin: SnapshotOrigin) -> Gate: ...
+    def snapshot_approved(self, record: SnapshotRecord) -> bool: ...
 
 
 class SnapshotGit(Protocol):

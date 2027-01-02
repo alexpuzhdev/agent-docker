@@ -33,6 +33,7 @@ type branchRules struct {
 type gitProject struct {
 	Dedicated        bool
 	Assignment       string
+	ProjectionGate   bool              `json:"projectionGate"`
 	Workspace        string            `json:"workspace"`
 	TaskBranch       string            `json:"taskBranch"`
 	ReplacementCount int               `json:"replacementCount"`
@@ -65,18 +66,19 @@ type gitProjectList struct {
 
 // gitProjectRequest — запрос add и update. Пустые поля update не передаёт.
 type gitProjectRequest struct {
-	Workspace    *string           `json:"workspace,omitempty"`
-	TaskBranch   *string           `json:"taskBranch,omitempty"`
-	Profile      *string           `json:"profile,omitempty"`
-	Rules        *branchRules      `json:"branchRules,omitempty"`
-	BaseBranch   string            `json:"baseBranch,omitempty"`
-	Alias        string            `json:"alias,omitempty"`
-	Provider     string            `json:"provider,omitempty"`
-	Origin       string            `json:"origin,omitempty"`
-	Repository   string            `json:"repository,omitempty"`
-	Write        *bool             `json:"write,omitempty"`
-	WriteBranch  string            `json:"writeBranch,omitempty"`
-	ReadBranches map[string]string `json:"readBranches,omitempty"`
+	ProjectionGate *bool             `json:"projectionGate,omitempty"`
+	Workspace      *string           `json:"workspace,omitempty"`
+	TaskBranch     *string           `json:"taskBranch,omitempty"`
+	Profile        *string           `json:"profile,omitempty"`
+	Rules          *branchRules      `json:"branchRules,omitempty"`
+	BaseBranch     string            `json:"baseBranch,omitempty"`
+	Alias          string            `json:"alias,omitempty"`
+	Provider       string            `json:"provider,omitempty"`
+	Origin         string            `json:"origin,omitempty"`
+	Repository     string            `json:"repository,omitempty"`
+	Write          *bool             `json:"write,omitempty"`
+	WriteBranch    string            `json:"writeBranch,omitempty"`
+	ReadBranches   map[string]string `json:"readBranches,omitempty"`
 }
 
 var (
@@ -89,12 +91,13 @@ var (
 		"revoked": "доступ отозван провайдером, выдача выключена",
 	}
 	gitProjectReason = map[string]string{
-		"network": "сеть или ответ сервера",
-		"timeout": "тайм-аут",
-		"tls":     "сертификат не прошёл проверку",
-		"denied":  "провайдер подтвердил отказ",
-		"publish": "ошибка публикации на хосте",
-		"branch":  "недоступна базовая ветка",
+		"network":    "сеть или ответ сервера",
+		"timeout":    "тайм-аут",
+		"tls":        "сертификат не прошёл проверку",
+		"denied":     "провайдер подтвердил отказ",
+		"publish":    "ошибка публикации на хосте",
+		"branch":     "недоступна базовая ветка",
+		"projection": "обязательная проверка проекции не пройдена",
 	}
 )
 
@@ -186,6 +189,9 @@ func gitProjectLines(list gitProjectList) []string {
 		}
 		if list.WriterRunning != nil && !*list.WriterRunning {
 			project.WriteOpen = false
+			if project.ProjectionGate {
+				project.Served = false
+			}
 		}
 		server := "GitHub"
 		if project.Provider == "gitlab" {
@@ -197,6 +203,12 @@ func gitProjectLines(list gitProjectList) []string {
 			"  гостю: "+clean(gitProjectAccess(project))+", "+clean(project.GuestURL))
 		if branches := gitProjectBranches(project); branches != "" {
 			lines = append(lines, "  ветки: "+branches)
+		}
+		if project.ProjectionGate {
+			lines = append(lines, "  проверка проекции: обязательна (Gitleaks, только текст до 2 МиБ)")
+			if list.WriterRunning != nil && !*list.WriterRunning {
+				lines = append(lines, "  для чтения нужен обработчик хоста. Выберите «Запустить в фоне».")
+			}
 		}
 		if project.Dedicated {
 			lines = append(lines, "  Профиль чата. Ветки и папка задаются в /git.")

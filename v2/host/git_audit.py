@@ -825,12 +825,23 @@ class HostAuditCommand:
                 json.dump({'domains': [], 'markers': [], 'ignored_paths': []}, output, indent=2)
                 output.write('\n')
         saved = json.loads(self.rules.read_text())
-        rules = AuditRules.load(saved, json.loads(self.settings.read_text()))
+        settings = json.loads(self.settings.read_text())
+        self.aggregate_only = settings.get('projectionGate') is True
+        rules = AuditRules.load(saved, settings)
         if candidate is not None:
             rules = rules.strict()
         return generation, candidate or (self.public / generation / 'clean.git'), rules
 
     def write(self, generation: str, result: dict[str, object]) -> None:
+        if self.aggregate_only:
+            # Не выводить пути, части файлов, имена авторов или веток даже
+            # при ручном аудите после смены правил или подмены ревизии.
+            result = {
+                'commits': result['commits'], 'branches': len(result['heads']),
+                'authors': len(result['authors']), 'ignored': result['ignored'],
+                'findings': dict(Counter(item['rule'] for item in result['findings'])),
+                'skipped': [{'reason': item['reason']} for item in result['skipped']],
+            }
         result['generation'] = generation
         with tempfile.NamedTemporaryFile(
             mode='w', encoding='utf8', dir=self.report.parent, delete=False,
@@ -838,6 +849,9 @@ class HostAuditCommand:
             json.dump(result, draft, ensure_ascii=False, indent=2)
             draft.write('\n')
         os.replace(draft.name, self.report)
+        if self.aggregate_only:
+            print(f"Проекция Git. Коммитов {result['commits']}, пропущено версий {len(result['skipped'])}.")
+            return
         keys = Counter((row['path'], row['rule']) for row in result['findings'])
         print('Ветки:', ', '.join(result['heads']))
         print(f"Авторов в доступной истории: {len(result['authors'])}.")
