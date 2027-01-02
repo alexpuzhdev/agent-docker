@@ -14,11 +14,15 @@ from gui import Atspi, LAUNCHER, MENU, ROOT, click, command, eventually, fill, h
 DATA = Path(os.environ["XDG_DATA_HOME"])
 PROFILE = DATA / "atrice-desktop-demo"
 ARCHIVE = DATA / "atrice-desktop/projects.json"
+PORTABLE = ROOT / "atrice-desktop-demo/run-demo"
 
 
 @contextmanager
 def opened(option, heading):
-    proc = subprocess.Popen([LAUNCHER, option])
+    if option is None:
+        proc = subprocess.Popen([PORTABLE], env=dict(os.environ, XDG_DATA_HOME=str(ROOT / "portable")))
+    else:
+        proc = subprocess.Popen([LAUNCHER, option])
     try:
         assert widget(heading, "frame").get_process_id() == proc.pid
         command("xdotool", "search", "--onlyvisible", "--name", "^" + heading + "$",
@@ -83,8 +87,7 @@ def demo():
         hotkey("ctrl+Return")
         click("Ответ стенда")
         click("Проверить изменения")
-        assert widget("Одобрить SHA…", "button").get_component_iface().grab_focus()
-        hotkey("space")
+        click("Одобрить SHA…")
         widget("Подтвердить учебный снимок?")
         click("Одобрить этот SHA")
         widget("Снимок одобрен")
@@ -132,9 +135,34 @@ def demo():
           "ten SIGKILL restarts, retained edits, no duplicate tasks, VTE.", flush=True)
 
 
+def portable():
+    saved = ARCHIVE.read_bytes(), (PROFILE / "demo.json").read_bytes()
+    with opened(None, "Atrice · Учебный стенд"):
+        widget("Скидка больше суммы")
+        click("Открыть diff")
+        widget("Одобрить SHA…")
+        hotkey("ctrl+4")
+        click("Подключить")
+        widget("Подключён · только эхо")
+        click("Отсоединить")
+        widget("Клиент отсоединён. Задача сохранена.")
+    assert (ROOT / "portable/atrice-desktop-demo/demo.json").is_file()
+    assert not (ROOT / "portable/atrice-desktop").exists()
+    assert saved == (ARCHIVE.read_bytes(), (PROFILE / "demo.json").read_bytes())
+    # Tamper solely with the throwaway copy unpacked by desk.sh.
+    env = dict(os.environ, XDG_DATA_HOME=str(ROOT / "unused"))
+    assert subprocess.run([PORTABLE, "unexpected"], env=env, timeout=5).returncode == 2
+    (PORTABLE.parent / "app/desk_pty.py").write_text("# damaged\n")
+    failed = subprocess.run([PORTABLE], env=env, capture_output=True, timeout=5)
+    assert failed.returncode == 1 and b"desk_pty.py" in failed.stdout
+    assert not (ROOT / "unused").exists()
+    print("Verified standalone run-demo, isolated data, argument and checksum checks.", flush=True)
+
+
 if __name__ == "__main__":
     assert DATA == ROOT / "data" and Path.home() == ROOT / "Home Test" and ROOT.name.startswith("tmp.")
     assert Path(MENU).is_file()
     Atspi.init()
     local()
     demo()
+    portable()

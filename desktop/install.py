@@ -25,7 +25,8 @@ def require(condition, text):
 
 def verify():
     checks = (SOURCE / "MANIFEST.sha256").read_text().splitlines()
-    expected = {"install.py", "install.sh", "README.md"} | {"app/" + name for name in FILES}
+    expected = {"install.py", "install.sh", "README.md", "WORKSPACE.md", "DESKTOP_DEMO.md"}
+    expected |= {"app/" + name for name in FILES}
     for line in checks:
         digest, _, name = line.partition("  ")
         path = SOURCE / name

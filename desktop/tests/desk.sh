@@ -8,6 +8,7 @@ tests=$(cd -- "$(dirname -- "$0")" && pwd -P)
 profile=$(mktemp -d)
 trap 'rm -rf -- "$profile"' EXIT
 mkdir -m 700 "$profile"/{run,config,data,cache,"Home Test"}
+bash "$tests/../demo-package.sh" "$profile"
 env -i PATH="$PATH" LANG=C.UTF-8 HOME="$profile/Home Test" TMPDIR="$profile" \
     XDG_RUNTIME_DIR="$profile/run" XDG_CONFIG_HOME="$profile/config" \
     XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" \
@@ -17,6 +18,7 @@ env -i PATH="$PATH" LANG=C.UTF-8 HOME="$profile/Home Test" TMPDIR="$profile" \
     dbus-run-session -- bash -euo pipefail -c '
         cd "$TMPDIR"
         tar xzf "$1"
+        tar xzf atrice-desktop-demo.tar.gz
         cd atrice-desktop-*-linux-amd64
         ./install.sh
         xfwm4 --compositor=off > "$TMPDIR/wm.log" 2>&1 &
